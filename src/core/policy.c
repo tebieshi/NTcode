@@ -121,7 +121,9 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         strcmp(tool_name, "fs_grep") == 0 ||
         strcmp(tool_name, "reg_query") == 0 ||
         strcmp(tool_name, "sys_inspect") == 0 ||
-        strcmp(tool_name, "com_inspect") == 0) {
+        strcmp(tool_name, "com_inspect") == 0 ||
+        strcmp(tool_name, "a11y_tree") == 0 ||
+        strcmp(tool_name, "screen_capture") == 0) {
         set_reason(reason_out, reason_len, "read-only tool");
         return NT_DECISION_ALLOW;
     }
@@ -228,6 +230,12 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
     if (strcmp(tool_name, "win32_ui") == 0) {
         if (doc) yyjson_doc_free(doc);
         set_reason(reason_out, reason_len, "Win32 UI interaction requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
+    if (strcmp(tool_name, "input_send") == 0) {
+        if (doc) yyjson_doc_free(doc);
+        set_reason(reason_out, reason_len, "synthetic mouse/keyboard input requires confirmation");
         return NT_DECISION_ASK;
     }
 

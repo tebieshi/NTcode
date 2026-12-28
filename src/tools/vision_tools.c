@@ -1,0 +1,467 @@
+#include "tools/vision_tools.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+#define STBI_WRITE_NO_STDIO
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+#include "platform/utf.h"
+#include "tools/fs_tools.h"
+#include "yyjson.h"
+
+#ifndef KEYEVENTF_UNICODE
+#define KEYEVENTF_UNICODE 0x0004
+#endif
+
+#define MAX_ATTACH_PNG_BYTES (1024u * 1024u)
+
+static char *make_vis_error(const char *msg) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", false);
+    yyjson_mut_obj_add_str(doc, root, "error", msg ? msg : "vision_tools error");
+    char *s = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return s;
+}
+
+static void png_write_cb(void *ctx, void *data, int size) {
+    if (ctx && data && size > 0) {
+        nt_sb_append((NtStrBuf *)ctx, (const char *)data, (size_t)size);
+    }
+}
+
+static int parse_opt_hwnd(yyjson_val *v, HWND *out) {
+    if (!v || !out) return 0;
+    uintptr_t raw = 0;
+    if (yyjson_is_uint(v)) {
+        raw = (uintptr_t)yyjson_get_uint(v);
+    } else if (yyjson_is_str(v)) {
+        const char *s = yyjson_get_str(v);
+        if (!s || !*s) return 0;
+        char *endp = NULL;
+        unsigned long long p = strtoull(s, &endp, 0);
+        if (endp == s) return -1;
+        raw = (uintptr_t)p;
+    } else {
+        return -1;
+    }
+    HWND h = (HWND)raw;
+    if (!h || !IsWindow(h)) return -1;
+    *out = h;
+    return 1;
+}
+
+/* Simple area-average / nearest RGB downscaler for crisp compact screenshots. */
+static unsigned char *downscale_rgb(const unsigned char *src, int sw, int sh,
+                                    int dw, int dh) {
+    unsigned char *dst = (unsigned char *)malloc((size_t)dw * (size_t)dh * 3u);
+    if (!dst) return NULL;
+
+    for (int y = 0; y < dh; ++y) {
+        int y0 = (y * sh) / dh;
+        int y1 = ((y + 1) * sh) / dh;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int x = 0; x < dw; ++x) {
+            int x0 = (x * sw) / dw;
+            int x1 = ((x + 1) * sw) / dw;
+            if (x1 <= x0) x1 = x0 + 1;
+
+            unsigned long r = 0, g = 0, b = 0, n = 0;
+            for (int sy = y0; sy < y1; ++sy) {
+                const unsigned char *row = src + ((size_t)sy * (size_t)sw * 3u);
+                for (int sx = x0; sx < x1; ++sx) {
+                    const unsigned char *px = row + ((size_t)sx * 3u);
+                    r += px[0];
+                    g += px[1];
+                    b += px[2];
+                    ++n;
+                }
+            }
+            unsigned char *op = dst + (((size_t)y * (size_t)dw + (size_t)x) * 3u);
+            op[0] = (unsigned char)(r / n);
+            op[1] = (unsigned char)(g / n);
+            op[2] = (unsigned char)(b / n);
+        }
+    }
+    return dst;
+}
+
+char *nt_tool_screen_capture(const char *args_json,
+                             NtStrBuf *attached_image_url_out,
+                             char *attached_label_out,
+                             size_t attached_label_sz) {
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "{}", args_json ? strlen(args_json) : 2, 0);
+    if (!doc) return make_vis_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+
+    HWND target = NULL;
+    int hr = parse_opt_hwnd(yyjson_obj_get(root, "hwnd"), &target);
+    if (hr < 0) {
+        yyjson_doc_free(doc);
+        return make_vis_error("invalid hwnd");
+    }
+
+    yyjson_val *spv = yyjson_obj_get(root, "save_path");
+    char save_path[MAX_PATH * 2];
+    if (yyjson_is_str(spv) && yyjson_get_len(spv) > 0) {
+        snprintf(save_path, sizeof(save_path), "%s", yyjson_get_str(spv));
+    } else {
+        snprintf(save_path, sizeof(save_path), ".ntcode\\cap_%lu.png", (unsigned long)GetTickCount());
+    }
+
+    yyjson_val *mwv = yyjson_obj_get(root, "max_width");
+    int max_width = (yyjson_is_int(mwv) && yyjson_get_int(mwv) >= 160) ? (int)yyjson_get_int(mwv) : 1024;
+    if (max_width > 1920) max_width = 1920;
+
+    yyjson_val *av = yyjson_obj_get(root, "attach_image");
+    int attach = yyjson_is_bool(av) ? (yyjson_get_bool(av) ? 1 : 0) : 1;
+
+    int scr_w = GetSystemMetrics(SM_CXSCREEN);
+    int scr_h = GetSystemMetrics(SM_CYSCREEN);
+    if (scr_w <= 0 || scr_h <= 0) {
+        yyjson_doc_free(doc);
+        return make_vis_error("GetSystemMetrics failed");
+    }
+
+    int cap_x = 0, cap_y = 0, cap_w = scr_w, cap_h = scr_h;
+    if (target) {
+        RECT rc;
+        if (GetWindowRect(target, &rc)) {
+            if (rc.left < 0) rc.left = 0;
+            if (rc.top < 0) rc.top = 0;
+            if (rc.right > scr_w) rc.right = scr_w;
+            if (rc.bottom > scr_h) rc.bottom = scr_h;
+            if (rc.right > rc.left && rc.bottom > rc.top) {
+                cap_x = rc.left;
+                cap_y = rc.top;
+                cap_w = rc.right - rc.left;
+                cap_h = rc.bottom - rc.top;
+            }
+        }
+    }
+
+    HDC hScreen = GetDC(NULL);
+    if (!hScreen) {
+        yyjson_doc_free(doc);
+        return make_vis_error("GetDC(NULL) failed");
+    }
+    HDC hMem = CreateCompatibleDC(hScreen);
+    HBITMAP hBmp = CreateCompatibleBitmap(hScreen, cap_w, cap_h);
+    if (!hMem || !hBmp) {
+        if (hBmp) DeleteObject(hBmp);
+        if (hMem) DeleteDC(hMem);
+        ReleaseDC(NULL, hScreen);
+        yyjson_doc_free(doc);
+        return make_vis_error("CreateCompatibleBitmap failed");
+    }
+
+    HGDIOBJ old = SelectObject(hMem, hBmp);
+    BOOL blt_ok = BitBlt(hMem, 0, 0, cap_w, cap_h, hScreen, cap_x, cap_y, SRCCOPY);
+    SelectObject(hMem, old);
+
+    if (!blt_ok) {
+        DeleteObject(hBmp);
+        DeleteDC(hMem);
+        ReleaseDC(NULL, hScreen);
+        yyjson_doc_free(doc);
+        return make_vis_error("BitBlt failed");
+    }
+
+    /* Extract top-down 32-bit BGRA DIB (always DWORD-aligned rows on Win2K). */
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = cap_w;
+    bi.bmiHeader.biHeight = -cap_h; /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    unsigned char *bgra = (unsigned char *)malloc((size_t)cap_w * (size_t)cap_h * 4u);
+    unsigned char *rgb = (unsigned char *)malloc((size_t)cap_w * (size_t)cap_h * 3u);
+    if (!bgra || !rgb) {
+        free(bgra);
+        free(rgb);
+        DeleteObject(hBmp);
+        DeleteDC(hMem);
+        ReleaseDC(NULL, hScreen);
+        yyjson_doc_free(doc);
+        return make_vis_error("out of memory capturing screen");
+    }
+
+    int lines = GetDIBits(hMem, hBmp, 0, (UINT)cap_h, bgra, &bi, DIB_RGB_COLORS);
+    DeleteObject(hBmp);
+    DeleteDC(hMem);
+    ReleaseDC(NULL, hScreen);
+
+    if (lines != cap_h) {
+        free(bgra);
+        free(rgb);
+        yyjson_doc_free(doc);
+        return make_vis_error("GetDIBits failed");
+    }
+
+    size_t npix = (size_t)cap_w * (size_t)cap_h;
+    for (size_t i = 0; i < npix; ++i) {
+        rgb[i * 3 + 0] = bgra[i * 4 + 2]; /* R */
+        rgb[i * 3 + 1] = bgra[i * 4 + 1]; /* G */
+        rgb[i * 3 + 2] = bgra[i * 4 + 0]; /* B */
+    }
+    free(bgra);
+
+    int out_w = cap_w, out_h = cap_h;
+    unsigned char *out_rgb = rgb;
+    if (cap_w > max_width) {
+        out_w = max_width;
+        out_h = (cap_h * max_width) / cap_w;
+        if (out_h < 1) out_h = 1;
+        unsigned char *scaled = downscale_rgb(rgb, cap_w, cap_h, out_w, out_h);
+        if (scaled) {
+            free(rgb);
+            out_rgb = scaled;
+        } else {
+            out_w = cap_w;
+            out_h = cap_h;
+        }
+    }
+
+    NtStrBuf png;
+    nt_sb_init(&png);
+    int enc_ok = stbi_write_png_to_func(png_write_cb, &png, out_w, out_h, 3, out_rgb, out_w * 3);
+    free(out_rgb);
+    yyjson_doc_free(doc);
+
+    if (!enc_ok || png.len == 0) {
+        nt_sb_free(&png);
+        return make_vis_error("PNG encoding failed");
+    }
+
+    int saved = (nt_fs_write_raw(save_path, png.data, png.len) == 0);
+    int attached = 0;
+    if (attach && attached_image_url_out && png.len <= MAX_ATTACH_PNG_BYTES) {
+        nt_sb_clear(attached_image_url_out);
+        nt_sb_append_str(attached_image_url_out, "data:image/png;base64,");
+        if (nt_base64_encode(png.data, png.len, attached_image_url_out) == 0) {
+            attached = 1;
+            if (attached_label_out && attached_label_sz > 0) {
+                snprintf(attached_label_out, attached_label_sz,
+                         "Screenshot captured (%dx%d PNG, saved to %s).", out_w, out_h, save_path);
+            }
+        }
+    }
+
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, mroot);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "ok", true);
+    yyjson_mut_obj_add_str(mdoc, mroot, "path", saved ? save_path : "");
+    yyjson_mut_obj_add_int(mdoc, mroot, "width", out_w);
+    yyjson_mut_obj_add_int(mdoc, mroot, "height", out_h);
+    yyjson_mut_obj_add_int(mdoc, mroot, "src_width", cap_w);
+    yyjson_mut_obj_add_int(mdoc, mroot, "src_height", cap_h);
+    yyjson_mut_obj_add_uint(mdoc, mroot, "bytes", (uint64_t)png.len);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "attached", attached != 0);
+    nt_sb_free(&png);
+
+    char *res = yyjson_mut_write(mdoc, 0, NULL);
+    yyjson_mut_doc_free(mdoc);
+    return res;
+}
+
+/* --- Tier 4: SendInput mouse & keyboard synthesis --- */
+
+static void send_mouse_abs(int x, int y, DWORD extra_flags) {
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    if (sw <= 1) sw = 2;
+    if (sh <= 1) sh = 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= sw) x = sw - 1;
+    if (y >= sh) y = sh - 1;
+
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dx = (LONG)(((long long)x * 65535LL) / (long long)(sw - 1));
+    in.mi.dy = (LONG)(((long long)y * 65535LL) / (long long)(sh - 1));
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | extra_flags;
+    SendInput(1, &in, sizeof(in));
+}
+
+static void send_mouse_flag(DWORD flags) {
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flags;
+    SendInput(1, &in, sizeof(in));
+}
+
+static WORD name_to_vk(const char *s) {
+    if (!s || !*s) return 0;
+    if (strlen(s) == 1) {
+        char c = (char)toupper((unsigned char)s[0]);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return (WORD)c;
+    }
+    if (nt_stricmp(s, "enter") == 0 || nt_stricmp(s, "return") == 0) return VK_RETURN;
+    if (nt_stricmp(s, "tab") == 0) return VK_TAB;
+    if (nt_stricmp(s, "esc") == 0 || nt_stricmp(s, "escape") == 0) return VK_ESCAPE;
+    if (nt_stricmp(s, "space") == 0) return VK_SPACE;
+    if (nt_stricmp(s, "backspace") == 0 || nt_stricmp(s, "bs") == 0) return VK_BACK;
+    if (nt_stricmp(s, "delete") == 0 || nt_stricmp(s, "del") == 0) return VK_DELETE;
+    if (nt_stricmp(s, "insert") == 0 || nt_stricmp(s, "ins") == 0) return VK_INSERT;
+    if (nt_stricmp(s, "home") == 0) return VK_HOME;
+    if (nt_stricmp(s, "end") == 0) return VK_END;
+    if (nt_stricmp(s, "pageup") == 0 || nt_stricmp(s, "pgup") == 0) return VK_PRIOR;
+    if (nt_stricmp(s, "pagedown") == 0 || nt_stricmp(s, "pgdn") == 0) return VK_NEXT;
+    if (nt_stricmp(s, "up") == 0) return VK_UP;
+    if (nt_stricmp(s, "down") == 0) return VK_DOWN;
+    if (nt_stricmp(s, "left") == 0) return VK_LEFT;
+    if (nt_stricmp(s, "right") == 0) return VK_RIGHT;
+    if (nt_stricmp(s, "ctrl") == 0 || nt_stricmp(s, "control") == 0) return VK_CONTROL;
+    if (nt_stricmp(s, "alt") == 0) return VK_MENU;
+    if (nt_stricmp(s, "shift") == 0) return VK_SHIFT;
+    if (nt_stricmp(s, "win") == 0 || nt_stricmp(s, "lwin") == 0) return VK_LWIN;
+    if (s[0] == 'F' || s[0] == 'f') {
+        int fn = atoi(s + 1);
+        if (fn >= 1 && fn <= 12) return (WORD)(VK_F1 + fn - 1);
+    }
+    return 0;
+}
+
+static void send_vk(WORD vk, int up) {
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+    SendInput(1, &in, sizeof(in));
+}
+
+static int send_key_chord(const char *combo) {
+    if (!combo || !*combo) return -1;
+    WORD vks[8];
+    int count = 0;
+
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", combo);
+    char *tok = strtok(buf, "+");
+    while (tok && count < 8) {
+        while (*tok == ' ') ++tok;
+        WORD vk = name_to_vk(tok);
+        if (vk == 0) return -1;
+        vks[count++] = vk;
+        tok = strtok(NULL, "+");
+    }
+    if (count == 0) return -1;
+
+    for (int i = 0; i < count; ++i) send_vk(vks[i], 0);
+    Sleep(20);
+    for (int i = count - 1; i >= 0; --i) send_vk(vks[i], 1);
+    return 0;
+}
+
+static int send_unicode_text(const char *utf8) {
+    wchar_t *ws = nt_utf8_to_utf16(utf8);
+    if (!ws) return -1;
+    for (const wchar_t *p = ws; *p; ++p) {
+        if (*p == L'\r') continue;
+        if (*p == L'\n') {
+            send_vk(VK_RETURN, 0);
+            send_vk(VK_RETURN, 1);
+        } else if (*p == L'\t') {
+            send_vk(VK_TAB, 0);
+            send_vk(VK_TAB, 1);
+        } else {
+            INPUT in[2];
+            memset(in, 0, sizeof(in));
+            in[0].type = INPUT_KEYBOARD;
+            in[0].ki.wScan = *p;
+            in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+            in[1].type = INPUT_KEYBOARD;
+            in[1].ki.wScan = *p;
+            in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            SendInput(2, in, sizeof(INPUT));
+        }
+    }
+    free(ws);
+    return 0;
+}
+
+char *nt_tool_input_send(const char *args_json) {
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_vis_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *av = yyjson_obj_get(root, "action");
+    if (!yyjson_is_str(av)) {
+        yyjson_doc_free(doc);
+        return make_vis_error("missing required string parameter: action");
+    }
+    const char *action = yyjson_get_str(av);
+    yyjson_val *xv = yyjson_obj_get(root, "x");
+    yyjson_val *yv = yyjson_obj_get(root, "y");
+    int has_xy = (yyjson_is_num(xv) && yyjson_is_num(yv));
+    int x = has_xy ? (int)yyjson_get_num(xv) : 0;
+    int y = has_xy ? (int)yyjson_get_num(yv) : 0;
+
+    int ok = 0;
+    const char *err = NULL;
+
+    if (strcmp(action, "move") == 0) {
+        if (!has_xy) err = "move requires numeric x and y";
+        else { send_mouse_abs(x, y, 0); ok = 1; }
+    } else if (strcmp(action, "click") == 0) {
+        if (has_xy) send_mouse_abs(x, y, 0);
+        send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
+        send_mouse_flag(MOUSEEVENTF_LEFTUP);
+        ok = 1;
+    } else if (strcmp(action, "double_click") == 0) {
+        if (has_xy) send_mouse_abs(x, y, 0);
+        send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
+        send_mouse_flag(MOUSEEVENTF_LEFTUP);
+        Sleep(40);
+        send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
+        send_mouse_flag(MOUSEEVENTF_LEFTUP);
+        ok = 1;
+    } else if (strcmp(action, "right_click") == 0) {
+        if (has_xy) send_mouse_abs(x, y, 0);
+        send_mouse_flag(MOUSEEVENTF_RIGHTDOWN);
+        send_mouse_flag(MOUSEEVENTF_RIGHTUP);
+        ok = 1;
+    } else if (strcmp(action, "key") == 0) {
+        yyjson_val *kv = yyjson_obj_get(root, "keys");
+        if (!yyjson_is_str(kv) || send_key_chord(yyjson_get_str(kv)) != 0) {
+            err = "key requires valid keys chord (e.g. Enter, Alt+F4, Ctrl+S)";
+        } else {
+            ok = 1;
+        }
+    } else if (strcmp(action, "type") == 0) {
+        yyjson_val *tv = yyjson_obj_get(root, "text");
+        if (!yyjson_is_str(tv) || send_unicode_text(yyjson_get_str(tv)) != 0) {
+            err = "type requires string text";
+        } else {
+            ok = 1;
+        }
+    } else {
+        err = "unknown action (use move, click, double_click, right_click, key, type)";
+    }
+
+    yyjson_doc_free(doc);
+    if (!ok) return make_vis_error(err ? err : "input_send failed");
+
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, mroot);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "ok", true);
+    yyjson_mut_obj_add_str(mdoc, mroot, "action", action);
+    char *res = yyjson_mut_write(mdoc, 0, NULL);
+    yyjson_mut_doc_free(mdoc);
+    return res;
+}

@@ -21,6 +21,7 @@ typedef struct NtMessage {
     char role[16]; /* "system", "user", "assistant", "tool" */
     NtStrBuf content;
     NtStrBuf reasoning_content;
+    NtStrBuf image_data_url; /* Optional data:image/png;base64,... for user messages */
     char tool_call_id[128];
     NtToolCall *tool_calls;
     size_t tool_call_count;

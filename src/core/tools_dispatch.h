@@ -2,6 +2,7 @@
 #define NTCODE_TOOLS_DISPATCH_H
 
 #include "core/store.h"
+#include "core/strbuf.h"
 #include "platform/os_caps.h"
 
 #ifdef __cplusplus
@@ -14,6 +15,8 @@ typedef struct NtToolExecCtx {
     int turn_id;
     int mutation_seq;
     const NtOsCaps *caps;
+    NtStrBuf attached_image_url;
+    char attached_image_label[256];
 } NtToolExecCtx;
 
 /* OpenAI function-calling tools JSON array covering all 6 M1 built-in tools. */

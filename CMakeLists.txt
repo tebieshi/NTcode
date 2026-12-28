@@ -94,16 +94,19 @@ add_executable(ntcode
     src/tools/wmi_query.cpp
     src/tools/win32_ui.c
     src/tools/com_tools.cpp
+    src/tools/a11y_tools.cpp
+    src/tools/vision_tools.c
     src/applets/applets.c
 )
 
-set_source_files_properties(src/tools/wmi_query.cpp src/tools/com_tools.cpp PROPERTIES
+set_source_files_properties(src/tools/wmi_query.cpp src/tools/com_tools.cpp src/tools/a11y_tools.cpp PROPERTIES
     COMPILE_OPTIONS "-fno-exceptions;-fno-rtti;-nostdinc++"
 )
 
 target_include_directories(ntcode PRIVATE
     src
     "${TP_DIR}/pcre2/src"
+    "${TP_DIR}/stb"
     "${CMAKE_BINARY_DIR}/pcre2"
 )
 
@@ -132,6 +135,7 @@ target_link_libraries(ntcode PRIVATE
     oleaut32
     wbemuuid
     uuid
+    gdi32
 )
 
 target_link_options(ntcode PRIVATE

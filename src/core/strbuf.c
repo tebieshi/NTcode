@@ -311,3 +311,33 @@ int nt_is_opaque_reasoning(const char *s, size_t len) {
     }
     return 1;
 }
+
+int nt_base64_encode(const void *data, size_t len, NtStrBuf *out) {
+    static const char B64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!out) return -1;
+    if (len == 0) return nt_sb_append(out, "", 0);
+    if (!data) return -1;
+
+    size_t out_len = ((len + 2u) / 3u) * 4u;
+    if (nt_sb_reserve(out, out_len) != 0) return -1;
+
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i = 0;
+    while (i < len) {
+        size_t rem = len - i;
+        uint32_t a = p[i];
+        uint32_t b = (rem > 1) ? p[i + 1] : 0;
+        uint32_t c = (rem > 2) ? p[i + 2] : 0;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+
+        char quad[4];
+        quad[0] = B64[(triple >> 18) & 0x3fu];
+        quad[1] = B64[(triple >> 12) & 0x3fu];
+        quad[2] = (rem > 1) ? B64[(triple >> 6) & 0x3fu] : '=';
+        quad[3] = (rem > 2) ? B64[triple & 0x3fu] : '=';
+        nt_sb_append(out, quad, 4);
+        i += 3;
+    }
+    return 0;
+}

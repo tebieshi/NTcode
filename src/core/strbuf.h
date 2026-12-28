@@ -41,6 +41,9 @@ int nt_normalize_line_endings(const char *src, size_t src_len, int to_crlf, NtSt
 /* Return 1 if reasoning_content looks like an opaque/encrypted ciphertext blob (e.g. rt1.1.<b64>). */
 int nt_is_opaque_reasoning(const char *s, size_t len);
 
+/* Standard RFC 4648 base64 encoder (appends encoded ASCII to out). */
+int nt_base64_encode(const void *data, size_t len, NtStrBuf *out);
+
 #ifdef __cplusplus
 }
 #endif

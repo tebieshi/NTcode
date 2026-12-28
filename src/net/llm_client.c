@@ -25,6 +25,7 @@ void nt_message_init(NtMessage *m, const char *role, int user_turn_idx) {
     copy_cstr(m->role, sizeof(m->role), role ? role : "user");
     nt_sb_init(&m->content);
     nt_sb_init(&m->reasoning_content);
+    nt_sb_init(&m->image_data_url);
     m->user_turn_idx = user_turn_idx;
 }
 
@@ -32,6 +33,7 @@ void nt_message_free(NtMessage *m) {
     if (!m) return;
     nt_sb_free(&m->content);
     nt_sb_free(&m->reasoning_content);
+    nt_sb_free(&m->image_data_url);
     for (size_t i = 0; i < m->tool_call_count; ++i) {
         nt_sb_free(&m->tool_calls[i].arguments);
     }
@@ -191,6 +193,22 @@ char *nt_llm_build_request_json(const NtConfig *cfg,
         } else if (strcmp(m->role, "tool") == 0) {
             yyjson_mut_obj_add_str(doc, jm, "tool_call_id", m->tool_call_id);
             yyjson_mut_obj_add_strncpy(doc, jm, "content", content_s, m->content.len);
+        } else if (strcmp(m->role, "user") == 0 && m->image_data_url.len > 0 &&
+                   m->user_turn_idx == current_user_turn) {
+            yyjson_mut_val *parts = yyjson_mut_arr(doc);
+            yyjson_mut_val *tp = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, tp, "type", "text");
+            yyjson_mut_obj_add_strncpy(doc, tp, "text", content_s, m->content.len);
+            yyjson_mut_arr_append(parts, tp);
+
+            yyjson_mut_val *ip = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, ip, "type", "image_url");
+            yyjson_mut_val *iu = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strncpy(doc, iu, "url", m->image_data_url.data, m->image_data_url.len);
+            yyjson_mut_obj_add_val(doc, ip, "image_url", iu);
+            yyjson_mut_arr_append(parts, ip);
+
+            yyjson_mut_obj_add_val(doc, jm, "content", parts);
         } else {
             yyjson_mut_obj_add_strncpy(doc, jm, "content", content_s, m->content.len);
         }

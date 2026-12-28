@@ -5,10 +5,12 @@
 
 #include "yyjson.h"
 
+#include "tools/a11y_tools.h"
 #include "tools/com_tools.h"
 #include "tools/fs_tools.h"
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
+#include "tools/vision_tools.h"
 #include "tools/win32_ui.h"
 
 static const char *const TOOLS_SCHEMA_JSON =
@@ -234,6 +236,57 @@ static const char *const TOOLS_SCHEMA_JSON =
 "        \"required\": [\"action\"]"
 "      }"
 "    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"a11y_tree\","
+"      \"description\": \"Tier 3 accessibility tree walk via MSAA (oleacc.dll, Win2K/XP) or UI Automation (Win7+). Useful for owner-drawn controls, toolbars, and IE DOM.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"hwnd\": {\"type\": \"string\", \"description\": \"Optional target window handle (defaults to foreground window).\"},"
+"          \"backend\": {\"type\": \"string\", \"enum\": [\"auto\", \"msaa\", \"uia\"], \"description\": \"Backend (default: auto).\"},"
+"          \"max_depth\": {\"type\": \"integer\", \"description\": \"Maximum tree depth (default 5).\"},"
+"          \"max_nodes\": {\"type\": \"integer\", \"description\": \"Maximum nodes returned (default 120).\"},"
+"          \"include_invisible\": {\"type\": \"boolean\"}"
+"        }"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"screen_capture\","
+"      \"description\": \"Tier 4 screenshot capture via Win2K-native BitBlt to PNG. Attaches the PNG as a multimodal image on the next turn when attach_image is true.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"hwnd\": {\"type\": \"string\", \"description\": \"Optional window handle to crop to (defaults to full screen).\"},"
+"          \"save_path\": {\"type\": \"string\", \"description\": \"Optional PNG output path.\"},"
+"          \"max_width\": {\"type\": \"integer\", \"description\": \"Downscale width cap (default 1024).\"},"
+"          \"attach_image\": {\"type\": \"boolean\", \"description\": \"Attach PNG to next model turn as image_url (default true).\"}"
+"        }"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"input_send\","
+"      \"description\": \"Tier 4 synthetic mouse and keyboard input via Win32 SendInput (last resort after COM/Win32/MSAA).\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"action\": {\"type\": \"string\", \"enum\": [\"move\", \"click\", \"double_click\", \"right_click\", \"key\", \"type\"]},"
+"          \"x\": {\"type\": \"integer\", \"description\": \"Screen X pixel coordinate for mouse actions.\"},"
+"          \"y\": {\"type\": \"integer\", \"description\": \"Screen Y pixel coordinate for mouse actions.\"},"
+"          \"keys\": {\"type\": \"string\", \"description\": \"Key chord for action='key', e.g. 'Enter', 'Alt+F4', 'Ctrl+S', 'Win+R'.\"},"
+"          \"text\": {\"type\": \"string\", \"description\": \"Unicode text to type for action='type'.\"}"
+"        },"
+"        \"required\": [\"action\"]"
+"      }"
+"    }"
 "  }"
 "]";
 
@@ -262,6 +315,14 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
     if (strcmp(name, "com_inspect") == 0) return nt_tool_com_inspect(args_json);
     if (strcmp(name, "com_eval") == 0)    return nt_tool_com_eval(args_json);
     if (strcmp(name, "win32_ui") == 0)    return nt_tool_win32_ui(args_json);
+    if (strcmp(name, "a11y_tree") == 0)   return nt_tool_a11y_tree(args_json, caps);
+    if (strcmp(name, "screen_capture") == 0) {
+        return nt_tool_screen_capture(args_json,
+                                      ctx ? &ctx->attached_image_url : NULL,
+                                      ctx ? ctx->attached_image_label : NULL,
+                                      ctx ? sizeof(ctx->attached_image_label) : 0);
+    }
+    if (strcmp(name, "input_send") == 0)  return nt_tool_input_send(args_json);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);

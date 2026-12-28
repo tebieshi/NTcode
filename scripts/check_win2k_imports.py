@@ -35,6 +35,7 @@ FORBIDDEN_DLL_PATTERNS = [
     "libstdc++*",
     "vcruntime*.dll",
     "msvcp*.dll",
+    "uiautomationcore.dll",
     "msvcr7*.dll",
     "msvcr8*.dll",
     "msvcr9*.dll",
@@ -108,6 +109,8 @@ FORBIDDEN_SYMBOL_PATTERNS = [
     "EventRegister",
     "EventWrite*",
     "EventUnregister",
+    # user32.dll (XP+ / Vista+)
+    "PrintWindow",
     # iphlpapi.dll (XP SP2+ / Vista+)
     "GetExtendedTcpTable",
     "GetExtendedUdpTable",

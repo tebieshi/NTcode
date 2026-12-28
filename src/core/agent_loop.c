@@ -18,7 +18,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "0.1.0-m3 (i686-nt5.0)"
+#define AGENT_VERSION "0.1.0-m4 (i686-nt5.0)"
 
 static int combined_restore_cb(const char *kind,
                                const char *target_path,
@@ -170,7 +170,7 @@ static void add_system_prompt(AgentState *st) {
         "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo.\n"
         "- fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
         "- Use sys_inspect(kind='services'|'ports'|'processes'|'wmi') to inspect OS state and harden services/registry safely.\n"
-        "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), falling back to Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs).\n"
+        "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
         "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
         "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
@@ -293,6 +293,29 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
                      yyjson_is_str(act) ? yyjson_get_str(act) : "done");
         }
         nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "a11y_tree") == 0) {
+        yyjson_val *be = yyjson_obj_get(root, "backend");
+        yyjson_val *ct = yyjson_obj_get(root, "count");
+        snprintf(line, sizeof(line), "  -> OK (%s: %lld node(s))",
+                 yyjson_is_str(be) ? yyjson_get_str(be) : "a11y",
+                 yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "screen_capture") == 0) {
+        yyjson_val *wv = yyjson_obj_get(root, "width");
+        yyjson_val *hv = yyjson_obj_get(root, "height");
+        yyjson_val *bv = yyjson_obj_get(root, "bytes");
+        yyjson_val *av = yyjson_obj_get(root, "attached");
+        snprintf(line, sizeof(line), "  -> OK (%dx%d PNG, %llu bytes%s)",
+                 yyjson_is_int(wv) ? (int)yyjson_get_int(wv) : 0,
+                 yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
+                 yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
+                 (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "");
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "input_send") == 0) {
+        yyjson_val *act = yyjson_obj_get(root, "action");
+        snprintf(line, sizeof(line), "  -> OK (%s)",
+                 yyjson_is_str(act) ? yyjson_get_str(act) : "sent");
+        nt_ui_println(ui, NT_COL_GREEN, line);
     } else {
         nt_ui_println(ui, NT_COL_GREEN, "  -> OK");
     }
@@ -309,11 +332,13 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
     }
 
     NtToolExecCtx tctx;
+    memset(&tctx, 0, sizeof(tctx));
     tctx.store = st->store;
     tctx.session_id = st->session_id;
     tctx.turn_id = st->user_turn;
     tctx.mutation_seq = 0;
     tctx.caps = st->caps;
+    nt_sb_init(&tctx.attached_image_url);
 
     int allow_turn = 0;
     for (int step = 0; step < st->cfg->max_turns; ++step) {
@@ -350,6 +375,7 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
             snprintf(msg, sizeof(msg), "[ERROR] %s", err[0] ? err : "request failed");
             nt_ui_println(&st->ui, NT_COL_RED, msg);
             nt_message_free(&reply);
+            nt_sb_free(&tctx.attached_image_url);
             return -1;
         }
 
@@ -367,6 +393,7 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         NtMessage *slot = nt_history_push(&st->hist, "assistant", st->user_turn);
         if (!slot) {
             nt_message_free(&reply);
+            nt_sb_free(&tctx.attached_image_url);
             return -1;
         }
         nt_message_free(slot);
@@ -379,6 +406,7 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         }
 
         if (slot->tool_call_count == 0) {
+            nt_sb_free(&tctx.attached_image_url);
             return 0;
         }
 
@@ -468,8 +496,21 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         free(ids);
         free(names);
         free(args);
+
+        /* If screen_capture produced a PNG data URL, attach it as a multimodal user turn. */
+        if (tctx.attached_image_url.len > 0) {
+            NtMessage *imgm = nt_history_push(&st->hist, "user", st->user_turn);
+            if (imgm) {
+                nt_sb_append_str(&imgm->content,
+                                 tctx.attached_image_label[0] ? tctx.attached_image_label : "Attached screenshot.");
+                nt_sb_append(&imgm->image_data_url, tctx.attached_image_url.data, tctx.attached_image_url.len);
+            }
+            nt_sb_clear(&tctx.attached_image_url);
+            tctx.attached_image_label[0] = '\0';
+        }
     }
 
+    nt_sb_free(&tctx.attached_image_url);
     nt_ui_println(&st->ui, NT_COL_RED, "[ERROR] reached max_turns limit without final response");
     return -1;
 }

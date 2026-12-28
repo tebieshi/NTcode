@@ -29,6 +29,17 @@ static int test_sha256(void) {
     return 0;
 }
 
+static int test_base64(void) {
+    NtStrBuf out;
+    nt_sb_init(&out);
+    CHECK(nt_base64_encode("foobar", 6, &out) == 0 && strcmp(out.data, "Zm9vYmFy") == 0, "b64 foobar");
+    nt_sb_clear(&out);
+    CHECK(nt_base64_encode("foob", 4, &out) == 0 && strcmp(out.data, "Zm9vYg==") == 0, "b64 padding");
+    nt_sb_free(&out);
+    printf("[PASS] base64\n");
+    return 0;
+}
+
 static int test_request_json(void) {
     NtConfig cfg;
     nt_config_init(&cfg);
@@ -50,6 +61,7 @@ static int test_request_json(void) {
 
     NtMessage *m2 = nt_history_push(&hist, "user", 2);
     nt_sb_append_str(&m2->content, "inspect files");
+    nt_sb_append_str(&m2->image_data_url, "data:image/png;base64,AAAA");
     NtMessage *a2 = nt_history_push(&hist, "assistant", 2);
     nt_sb_append_str(&a2->reasoning_content, "interleaved thought kept");
     nt_message_add_tool_call(a2, "call_1", "fs_read", "{\"path\":\"a.txt\"}");
@@ -77,6 +89,12 @@ static int test_request_json(void) {
     CHECK(yyjson_obj_get(root, "chat_template_kwargs") != NULL, "extra_body merge missing");
 
     yyjson_val *msgs = yyjson_obj_get(root, "messages");
+    yyjson_val *jm2 = yyjson_arr_get(msgs, 2);
+    yyjson_val *jm2_content = yyjson_obj_get(jm2, "content");
+    CHECK(yyjson_is_arr(jm2_content) && yyjson_arr_size(jm2_content) == 2, "multimodal user content array");
+    yyjson_val *img_part = yyjson_arr_get(jm2_content, 1);
+    CHECK(strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(img_part, "image_url"), "url")),
+                 "data:image/png;base64,AAAA") == 0, "image_url payload");
     yyjson_val *ja1 = yyjson_arr_get(msgs, 1);
     yyjson_val *ja2 = yyjson_arr_get(msgs, 3);
     CHECK(yyjson_obj_get(ja1, "reasoning_content") == NULL, "turn 1 reasoning_content should be trimmed in interleaved mode");
@@ -278,6 +296,12 @@ static int test_policy(void) {
           "win32_ui click denied in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "com_eval", "{\"script\":\"NT.print(1)\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
           "com_eval denied in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "a11y_tree", "{}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "a11y_tree allowed in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "screen_capture", "{}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "screen_capture allowed in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "input_send", "{\"action\":\"click\",\"x\":10,\"y\":10}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "input_send denied in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "fs_write", "{\"path\":\"a.c\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
           "fs_write denied in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "reg_write", "{\"key\":\"HKCU\\\\Test\",\"value\":\"x\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
@@ -301,6 +325,8 @@ static int test_policy(void) {
           "com_eval must ask in confirm");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "win32_ui", "{\"action\":\"menu_cmd\",\"hwnd\":\"0x1\",\"cmd_id\":1}", reason, sizeof(reason)) == NT_DECISION_ASK,
           "win32_ui menu_cmd must ask in confirm");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "input_send", "{\"action\":\"key\",\"keys\":\"Enter\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "input_send must ask in confirm");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir /b\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
           "safe dir allowed");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir & del foo\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
@@ -321,6 +347,7 @@ static int test_policy(void) {
 int main(void) {
     int fails = 0;
     fails += test_sha256();
+    fails += test_base64();
     fails += test_line_endings();
     fails += test_opaque_reasoning();
     fails += test_request_json();
@@ -328,7 +355,7 @@ int main(void) {
     fails += test_store_undo();
     fails += test_policy();
     if (fails == 0) {
-        printf("All 7 M3 host tests PASSED.\n");
+        printf("All 8 M4 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);
