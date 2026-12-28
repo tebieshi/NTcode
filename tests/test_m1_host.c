@@ -344,6 +344,78 @@ static int test_policy(void) {
     return 0;
 }
 
+static int cancel_always_cb(void *ctx) {
+    (void)ctx;
+    return 1;
+}
+
+static int test_config_save_roundtrip(void) {
+    const char *path = "/tmp/ntcode_test_cfg.json";
+    NtConfig src;
+    nt_config_init(&src);
+    strcpy(src.base_url, "http://127.0.0.1:11434/v1");
+    strcpy(src.api_key, "sk-test-123");
+    strcpy(src.model, "qwen3:8b");
+    strcpy(src.reasoning_effort, "high");
+    src.approval_mode = NT_APPROVAL_COWBOY;
+    src.trust_cwd = 1;
+    src.verify_tls = 0;
+    src.has_max_tokens = 1;
+    src.max_tokens = 4096;
+    src.has_temperature = 1;
+    src.temperature = 0.25;
+    src.extra_body_json = nt_strdup("{\"top_p\":0.9}");
+
+    char err[128] = {0};
+    CHECK(nt_config_save_file(&src, path, err, sizeof(err)) == 0, "config save failed");
+
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL, "saved config missing");
+    char buf[2048];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    CHECK(n > 0 && strstr(buf, "\r\n") != NULL, "saved config must contain CRLF");
+    for (size_t i = 0; i < n; ++i) {
+        if (buf[i] == '\n') {
+            CHECK(i > 0 && buf[i - 1] == '\r', "saved config must not contain bare LF");
+        }
+    }
+
+    NtConfig dst;
+    nt_config_init(&dst);
+    CHECK(nt_config_load_file(&dst, path, err, sizeof(err)) == 0, "config reload failed");
+    CHECK(strcmp(dst.base_url, src.base_url) == 0, "base_url roundtrip");
+    CHECK(strcmp(dst.api_key, src.api_key) == 0, "api_key roundtrip");
+    CHECK(strcmp(dst.model, src.model) == 0, "model roundtrip");
+    CHECK(strcmp(dst.reasoning_effort, "high") == 0, "reasoning_effort roundtrip");
+    CHECK(dst.approval_mode == NT_APPROVAL_COWBOY, "approval_mode roundtrip");
+    CHECK(dst.trust_cwd == 1 && dst.verify_tls == 0, "bool flags roundtrip");
+    CHECK(dst.has_max_tokens && dst.max_tokens == 4096, "max_tokens roundtrip");
+    CHECK(dst.has_temperature && dst.temperature > 0.24 && dst.temperature < 0.26, "temperature roundtrip");
+    CHECK(dst.extra_body_json && strstr(dst.extra_body_json, "top_p") != NULL, "extra_body roundtrip");
+
+    nt_config_free(&src);
+    nt_config_free(&dst);
+    remove(path);
+    printf("[PASS] config_save_roundtrip\n");
+    return 0;
+}
+
+static int test_sse_cancel(void) {
+    NtStreamCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.should_cancel = cancel_always_cb;
+
+    NtLlmStreamAcc acc;
+    nt_llm_stream_init(&acc, 1, &cbs);
+    const char *chunk = "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}";
+    CHECK(nt_llm_stream_feed_sse(&acc, chunk, strlen(chunk)) == -1, "expected cancel return -1");
+    nt_llm_stream_free(&acc);
+    printf("[PASS] sse_cancel\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -354,8 +426,10 @@ int main(void) {
     fails += test_chunked_sse_parallel_tools();
     fails += test_store_undo();
     fails += test_policy();
+    fails += test_config_save_roundtrip();
+    fails += test_sse_cancel();
     if (fails == 0) {
-        printf("All 8 M4 host tests PASSED.\n");
+        printf("All 10 M5 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

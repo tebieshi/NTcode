@@ -1,14 +1,52 @@
 #ifndef NTCODE_AGENT_LOOP_H
 #define NTCODE_AGENT_LOOP_H
 
+#include <stddef.h>
+
 #include "core/config.h"
+#include "net/llm_client.h"
+#include "platform/console_ui.h"
 #include "platform/os_caps.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Run interactive REPL or one-shot prompt (-p). Returns process exit code. */
+typedef struct NtAgentCallbacks {
+    void (*on_text)(NtColor color, const char *text, size_t len, void *ctx);
+    void (*on_usage)(const NtUsage *u, void *ctx);
+    NtApprovalReply (*on_ask_approval)(const char *tool_name,
+                                       const char *args_preview,
+                                       const char *reason,
+                                       void *ctx);
+    void (*on_mode_changed)(NtApprovalMode mode, void *ctx);
+    void (*on_status)(const char *status_text, void *ctx);
+    int  (*should_cancel)(void *ctx);
+    void *ctx;
+} NtAgentCallbacks;
+
+typedef struct NtAgentSession NtAgentSession;
+
+NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtAgentCallbacks *cbs);
+void nt_session_destroy(NtAgentSession *s);
+
+/* Run one user turn (may loop over tool calls up to max_turns). Returns 0=ok, -1=error. */
+int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive);
+
+/* Execute a slash command. Returns 1 for /quit|/exit|/q, 0 otherwise. */
+int nt_session_handle_slash(NtAgentSession *s, const char *line);
+
+/* Restore files/registry from last mutated turn. Returns 0=ok, non-zero=error/empty. */
+int nt_session_undo(NtAgentSession *s, char *summary_out, size_t summary_len);
+
+void nt_session_clear(NtAgentSession *s);
+void nt_session_set_thinking(NtAgentSession *s, int show);
+int  nt_session_get_thinking(const NtAgentSession *s);
+const char *nt_session_cwd(const NtAgentSession *s);
+const NtUsage *nt_session_total_usage(const NtAgentSession *s);
+const char *nt_session_version(void);
+
+/* Run interactive console REPL or one-shot prompt (-p). Returns process exit code. */
 int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_prompt);
 
 #ifdef __cplusplus

@@ -7,6 +7,11 @@
 
 #include "yyjson.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include "platform/utf.h"
+#endif
+
 static void copy_str(char *dst, size_t dst_sz, const char *src) {
     if (!dst || dst_sz == 0) return;
     if (!src) {
@@ -274,4 +279,114 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         return -1;
     }
     return 0;
+}
+
+int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, size_t errlen) {
+    if (!cfg || !path || !path[0]) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid config save path");
+        return -1;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "out of memory");
+        return -1;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_obj_add_str(doc, root, "base_url", cfg->base_url);
+    yyjson_mut_obj_add_str(doc, root, "api_key", cfg->api_key);
+    yyjson_mut_obj_add_str(doc, root, "model", cfg->model);
+    if (cfg->reasoning_effort[0]) {
+        yyjson_mut_obj_add_str(doc, root, "reasoning_effort", cfg->reasoning_effort);
+    }
+    yyjson_mut_obj_add_str(doc, root, "reasoning_history",
+                           nt_config_reasoning_history_name(cfg->reasoning_history));
+    yyjson_mut_obj_add_bool(doc, root, "parallel_tool_calls", cfg->parallel_tool_calls ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "include_usage", cfg->include_usage ? true : false);
+    yyjson_mut_obj_add_str(doc, root, "prompt_cache_key", cfg->prompt_cache_key);
+    yyjson_mut_obj_add_str(doc, root, "approval_mode", nt_config_mode_name(cfg->approval_mode));
+    yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "verify_tls", cfg->verify_tls ? true : false);
+    yyjson_mut_obj_add_uint(doc, root, "timeout_ms", (uint64_t)cfg->timeout_ms);
+    yyjson_mut_obj_add_int(doc, root, "max_turns", (int64_t)cfg->max_turns);
+    if (cfg->db_path[0]) {
+        yyjson_mut_obj_add_str(doc, root, "db_path", cfg->db_path);
+    }
+    if (cfg->plain_ui) {
+        yyjson_mut_obj_add_bool(doc, root, "plain_ui", true);
+    }
+    if (cfg->has_max_tokens && cfg->max_tokens > 0) {
+        yyjson_mut_obj_add_int(doc, root, "max_tokens", (int64_t)cfg->max_tokens);
+    }
+    if (cfg->has_temperature) {
+        yyjson_mut_obj_add_real(doc, root, "temperature", cfg->temperature);
+    }
+
+    yyjson_doc *extra_doc = NULL;
+    if (cfg->extra_body_json && cfg->extra_body_json[0]) {
+        extra_doc = yyjson_read(cfg->extra_body_json, strlen(cfg->extra_body_json), 0);
+        if (extra_doc && yyjson_is_obj(yyjson_doc_get_root(extra_doc))) {
+            yyjson_mut_val *ev = yyjson_val_mut_copy(doc, yyjson_doc_get_root(extra_doc));
+            if (ev) yyjson_mut_obj_add_val(doc, root, "extra_body", ev);
+        }
+    }
+
+    size_t raw_len = 0;
+    char *raw = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY_TWO_SPACES, &raw_len);
+    if (extra_doc) yyjson_doc_free(extra_doc);
+    yyjson_mut_doc_free(doc);
+    if (!raw) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "failed to serialize config JSON");
+        return -1;
+    }
+
+    NtStrBuf crlf;
+    nt_sb_init(&crlf);
+    nt_normalize_line_endings(raw, raw_len, 1, &crlf);
+    free(raw);
+    if (crlf.len == 0 || crlf.data[crlf.len - 1] != '\n') {
+        nt_sb_append_str(&crlf, "\r\n");
+    }
+
+    int rc = 0;
+#ifdef _WIN32
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid UTF-8 path: %s", path);
+        nt_sb_free(&crlf);
+        return -1;
+    }
+    HANDLE h = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "cannot create %s (err %lu)", path, (unsigned long)GetLastError());
+        }
+        nt_sb_free(&crlf);
+        return -1;
+    }
+    DWORD written = 0;
+    if (!WriteFile(h, crlf.data, (DWORD)crlf.len, &written, NULL) || written != (DWORD)crlf.len) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "short write to %s", path);
+        rc = -1;
+    }
+    CloseHandle(h);
+#else
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot create %s", path);
+        nt_sb_free(&crlf);
+        return -1;
+    }
+    size_t w2 = fwrite(crlf.data, 1, crlf.len, f);
+    fclose(f);
+    if (w2 != crlf.len) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "short write to %s", path);
+        rc = -1;
+    }
+#endif
+    nt_sb_free(&crlf);
+    return rc;
 }

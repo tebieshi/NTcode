@@ -318,7 +318,11 @@ static void mark_tool_started(NtLlmStreamAcc *acc, size_t idx, const char *id, c
 }
 
 int nt_llm_stream_feed_sse(NtLlmStreamAcc *acc, const char *data, size_t len) {
-    if (!acc || !data || len == 0) return 0;
+    if (!acc) return 0;
+    if (acc->cbs.should_cancel && acc->cbs.should_cancel(acc->cbs.ctx)) {
+        return -1;
+    }
+    if (!data || len == 0) return 0;
 
     yyjson_doc *doc = yyjson_read(data, len, 0);
     if (!doc) {
@@ -472,6 +476,9 @@ int nt_llm_stream_feed_sse(NtLlmStreamAcc *acc, const char *data, size_t len) {
 
 static int sse_adapter_cb(const char *data, size_t len, void *ctx) {
     NtLlmStreamAcc *acc = (NtLlmStreamAcc *)ctx;
+    if (acc && acc->cbs.should_cancel && acc->cbs.should_cancel(acc->cbs.ctx)) {
+        return -1;
+    }
     return nt_llm_stream_feed_sse(acc, data, len);
 }
 

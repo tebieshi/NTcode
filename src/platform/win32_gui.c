@@ -1,0 +1,1797 @@
+#include "platform/win32_gui.h"
+
+#ifdef _WIN32
+
+#include <windows.h>
+#include <commctrl.h>
+#include <richedit.h>
+#include <shellapi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "core/agent_loop.h"
+#include "core/strbuf.h"
+#include "platform/utf.h"
+#include "tools/fs_tools.h"
+
+#ifndef EM_EXLIMITTEXT
+#define EM_EXLIMITTEXT (WM_USER + 53)
+#endif
+#ifndef EM_SETBKGNDCOLOR
+#define EM_SETBKGNDCOLOR (WM_USER + 67)
+#endif
+#ifndef EM_SETTEXTEX
+/* not needed */
+#endif
+#ifndef NOTIFYICONDATAW_V1_SIZE
+#define NOTIFYICONDATAW_V1_SIZE FIELD_OFFSET(NOTIFYICONDATAW, szTip[64])
+#endif
+
+/* Window class names */
+#define NTCODE_MAIN_CLASS     L"NTcodeMainWnd"
+#define NTCODE_APPROVAL_CLASS L"NTcodeApprovalDlg"
+#define NTCODE_SETTINGS_CLASS L"NTcodeSettingsDlg"
+
+/* Custom messages */
+#define WM_APP_APPEND     (WM_APP + 1)
+#define WM_APP_USAGE      (WM_APP + 2)
+#define WM_APP_STATUS     (WM_APP + 3)
+#define WM_APP_MODE       (WM_APP + 4)
+#define WM_APP_APPROVAL   (WM_APP + 5)
+#define WM_APP_TURN_DONE  (WM_APP + 6)
+#define WM_APP_TRAY       (WM_APP + 7)
+
+#define NTCODE_TRAY_ID    1
+
+/* Control & menu IDs */
+enum {
+    ID_TREE = 1001,
+    ID_MODE_COMBO,
+    ID_BTN_UNDO,
+    ID_BTN_CLEAR,
+    ID_BTN_REFRESH,
+    ID_BTN_CAPS,
+    ID_TRANSCRIPT,
+    ID_INPUT,
+    ID_BTN_SEND,
+    ID_BTN_STOP,
+    ID_STATUSBAR,
+    ID_LBL_WORKSPACE,
+    ID_LBL_MODE,
+
+    /* Menu commands */
+    IDM_FILE_SETTINGS = 2001,
+    IDM_FILE_OPEN_CONFIG,
+    IDM_FILE_SAVE_TRANSCRIPT,
+    IDM_FILE_HIDE_TRAY,
+    IDM_FILE_EXIT,
+
+    IDM_MODE_AUDIT,
+    IDM_MODE_CONFIRM,
+    IDM_MODE_COWBOY,
+    IDM_MODE_TRUST_CWD,
+
+    IDM_TOOLS_UNDO,
+    IDM_TOOLS_CLEAR,
+    IDM_TOOLS_THINKING,
+    IDM_TOOLS_CAPS,
+    IDM_TOOLS_REFRESH,
+
+    IDM_HELP_COMMANDS,
+    IDM_HELP_ABOUT,
+
+    /* Tray popup menu */
+    IDM_TRAY_SHOW,
+    IDM_TRAY_UNDO,
+    IDM_TRAY_EXIT,
+
+    /* Approval dialog controls */
+    ID_APPR_YES = 3001,
+    ID_APPR_TURN,
+    ID_APPR_COWBOY,
+    ID_APPR_NO,
+
+    /* Settings dialog controls */
+    ID_SET_BASE_URL = 3101,
+    ID_SET_API_KEY,
+    ID_SET_SHOW_KEY,
+    ID_SET_MODEL,
+    ID_SET_EFFORT,
+    ID_SET_TRUST_CWD,
+    ID_SET_SAVE,
+    ID_SET_OK,
+    ID_SET_CANCEL
+};
+
+typedef struct ApprovalReq {
+    const char *tool_name;
+    const char *args_preview;
+    const char *reason;
+} ApprovalReq;
+
+typedef struct ApprovalState {
+    NtApprovalReply reply;
+    int done;
+} ApprovalState;
+
+typedef struct SettingsState {
+    NtConfig *cfg;
+    HWND h_base_url;
+    HWND h_api_key;
+    HWND h_show_key;
+    HWND h_model;
+    HWND h_effort;
+    HWND h_trust;
+    int ok_pressed;
+    int done;
+} SettingsState;
+
+typedef struct WorkerTask {
+    struct GuiState *g;
+    int is_slash;
+    char *text;
+} WorkerTask;
+
+typedef struct GuiState {
+    HINSTANCE hinst;
+    HWND hwnd;
+    HMENU hmenu;
+    HMODULE h_riched;
+    int use_riched;
+    UINT wm_taskbar_created;
+    int tray_added;
+
+    HFONT font_ui;
+    HFONT font_bold;
+    HFONT font_mono;
+
+    HWND h_lbl_ws;
+    HWND h_tree;
+    HWND h_lbl_mode;
+    HWND h_mode_combo;
+    HWND h_btn_undo;
+    HWND h_btn_clear;
+    HWND h_btn_refresh;
+    HWND h_btn_caps;
+    HWND h_transcript;
+    HWND h_input;
+    HWND h_btn_send;
+    HWND h_btn_stop;
+    HWND h_status;
+
+    WNDPROC orig_input_proc;
+
+    NtConfig *cfg;
+    const NtOsCaps *caps;
+    NtAgentSession *session;
+    NtStrBuf transcript_log;
+    NtUsage last_total_usage;
+
+    HANDLE h_worker;
+    volatile LONG cancel_flag;
+    int is_busy;
+    int closing;
+    char status_text[128];
+} GuiState;
+
+static GuiState *g_state = NULL;
+
+/* --- Utility helpers --- */
+
+static void copy_wstr_trunc(wchar_t *dst, size_t dst_chars, const char *utf8) {
+    if (!dst || dst_chars == 0) return;
+    dst[0] = L'\0';
+    if (!utf8 || !utf8[0]) return;
+    wchar_t *w = nt_utf8_to_utf16(utf8);
+    if (!w) return;
+    size_t n = wcslen(w);
+    if (n >= dst_chars) n = dst_chars - 1;
+    memcpy(dst, w, n * sizeof(wchar_t));
+    dst[n] = L'\0';
+    free(w);
+}
+
+static void set_window_utf8(HWND hwnd, const char *utf8) {
+    if (!hwnd) return;
+    wchar_t *w = nt_utf8_to_utf16(utf8 ? utf8 : "");
+    if (!w) return;
+    SetWindowTextW(hwnd, w);
+    free(w);
+}
+
+static char *get_window_utf8(HWND hwnd) {
+    if (!hwnd) return nt_strdup("");
+    int len = GetWindowTextLengthW(hwnd);
+    if (len < 0) len = 0;
+    wchar_t *w = (wchar_t *)calloc((size_t)len + 1, sizeof(wchar_t));
+    if (!w) return nt_strdup("");
+    if (len > 0) GetWindowTextW(hwnd, w, len + 1);
+    char *u = nt_utf16_to_utf8(w);
+    free(w);
+    return u ? u : nt_strdup("");
+}
+
+static void center_on_owner(HWND hwnd, HWND owner, int w, int h) {
+    RECT r;
+    if (owner && IsWindow(owner) && IsWindowVisible(owner)) {
+        GetWindowRect(owner, &r);
+    } else {
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &r, 0)) {
+            r.left = 0; r.top = 0;
+            r.right = GetSystemMetrics(SM_CXSCREEN);
+            r.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+    }
+    RECT wa;
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        wa.left = 0; wa.top = 0;
+        wa.right = GetSystemMetrics(SM_CXSCREEN);
+        wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    int x = r.left + ((r.right - r.left) - w) / 2;
+    int y = r.top + ((r.bottom - r.top) - h) / 2;
+    if (x + w > wa.right) x = wa.right - w;
+    if (y + h > wa.bottom) y = wa.bottom - h;
+    if (x < wa.left) x = wa.left;
+    if (y < wa.top) y = wa.top;
+    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void color_to_style(NtColor col, COLORREF *fg, int *bold) {
+    *bold = 0;
+    switch (col) {
+        case NT_COL_BRIGHT:  *fg = RGB(0, 0, 0);     *bold = 1; break;
+        case NT_COL_DIM:     *fg = RGB(110, 110, 110); break;
+        case NT_COL_CYAN:    *fg = RGB(0, 88, 138);  *bold = 1; break;
+        case NT_COL_YELLOW:  *fg = RGB(148, 92, 0);  *bold = 1; break;
+        case NT_COL_GREEN:   *fg = RGB(0, 118, 0);   break;
+        case NT_COL_RED:     *fg = RGB(185, 0, 0);   *bold = 1; break;
+        case NT_COL_MAGENTA: *fg = RGB(128, 0, 128); *bold = 1; break;
+        default:             *fg = RGB(20, 20, 20);  break;
+    }
+}
+
+static void append_transcript(GuiState *g, NtColor col, const char *utf8) {
+    if (!g || !g->h_transcript || !utf8 || !utf8[0]) return;
+
+    NtStrBuf crlf;
+    nt_sb_init(&crlf);
+    nt_normalize_line_endings(utf8, strlen(utf8), 1, &crlf);
+    if (crlf.len == 0) {
+        nt_sb_free(&crlf);
+        return;
+    }
+
+    nt_sb_append(&g->transcript_log, crlf.data, crlf.len);
+
+    wchar_t *w = nt_utf8_to_utf16(crlf.data);
+    nt_sb_free(&crlf);
+    if (!w) return;
+
+    /* Move selection to end without disturbing read-only protection */
+    int text_len = GetWindowTextLengthW(g->h_transcript);
+    SendMessageW(g->h_transcript, EM_SETSEL, (WPARAM)text_len, (LPARAM)text_len);
+
+    if (g->use_riched) {
+        COLORREF fg = RGB(20, 20, 20);
+        int bold = 0;
+        color_to_style(col, &fg, &bold);
+
+        CHARFORMATW cf;
+        memset(&cf, 0, sizeof(cf));
+        cf.cbSize = sizeof(CHARFORMATW);
+        cf.dwMask = CFM_COLOR | CFM_BOLD | CFM_FACE | CFM_SIZE;
+        cf.crTextColor = fg;
+        cf.dwEffects = bold ? CFE_BOLD : 0;
+        cf.yHeight = 180; /* 9pt in twips */
+        wcscpy(cf.szFaceName, L"Courier New");
+        SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
+    }
+
+    SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
+    free(w);
+    SendMessageW(g->h_transcript, WM_VSCROLL, (WPARAM)SB_BOTTOM, 0);
+}
+
+static void append_transcript_line(GuiState *g, NtColor col, const char *utf8) {
+    append_transcript(g, col, utf8 ? utf8 : "");
+    append_transcript(g, col, "\n");
+}
+
+/* --- Status bar & tray icon --- */
+
+static void update_title(GuiState *g) {
+    if (!g || !g->hwnd) return;
+    char title[256];
+    snprintf(title, sizeof(title), "NTcode - %s [%s]",
+             g->cfg->model[0] ? g->cfg->model : "(no model)",
+             nt_config_mode_name(g->cfg->approval_mode));
+    set_window_utf8(g->hwnd, title);
+}
+
+static void update_tray_tooltip(GuiState *g) {
+    if (!g || !g->hwnd || !g->tray_added) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = NOTIFYICONDATAW_V1_SIZE;
+    nid.hWnd = g->hwnd;
+    nid.uID = NTCODE_TRAY_ID;
+    nid.uFlags = NIF_TIP;
+    char tip[160];
+    snprintf(tip, sizeof(tip), "NTcode - %s", g->status_text[0] ? g->status_text : "Ready");
+    copy_wstr_trunc(nid.szTip, 64, tip);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void add_tray_icon(GuiState *g) {
+    if (!g || !g->hwnd) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = NOTIFYICONDATAW_V1_SIZE;
+    nid.hWnd = g->hwnd;
+    nid.uID = NTCODE_TRAY_ID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    char tip[160];
+    snprintf(tip, sizeof(tip), "NTcode - %s", g->status_text[0] ? g->status_text : "Ready");
+    copy_wstr_trunc(nid.szTip, 64, tip);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        g->tray_added = 1;
+    }
+}
+
+static void remove_tray_icon(GuiState *g) {
+    if (!g || !g->hwnd || !g->tray_added) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = NOTIFYICONDATAW_V1_SIZE;
+    nid.hWnd = g->hwnd;
+    nid.uID = NTCODE_TRAY_ID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g->tray_added = 0;
+}
+
+static void update_status_bar(GuiState *g) {
+    if (!g || !g->h_status) return;
+    char part0[96];
+    char part1[160];
+    char part2[64];
+    char part3[192];
+
+    snprintf(part0, sizeof(part0), "%s", g->caps ? g->caps->os_name : "Windows");
+    snprintf(part1, sizeof(part1), "%s", g->cfg->model[0] ? g->cfg->model : "(no model)");
+    snprintf(part2, sizeof(part2), "Mode: %s", nt_config_mode_name(g->cfg->approval_mode));
+
+    if (g->last_total_usage.has_usage) {
+        snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)",
+                 g->status_text[0] ? g->status_text : "Ready",
+                 (unsigned long)g->last_total_usage.total_tokens,
+                 (unsigned long)g->last_total_usage.cached_tokens);
+    } else {
+        snprintf(part3, sizeof(part3), "%s", g->status_text[0] ? g->status_text : "Ready");
+    }
+
+    const char *parts[4] = { part0, part1, part2, part3 };
+    for (int i = 0; i < 4; ++i) {
+        wchar_t *w = nt_utf8_to_utf16(parts[i]);
+        if (w) {
+            SendMessageW(g->h_status, SB_SETTEXTW, (WPARAM)i, (LPARAM)w);
+            free(w);
+        }
+    }
+    update_tray_tooltip(g);
+}
+
+static void set_status_text(GuiState *g, const char *text) {
+    if (!g) return;
+    snprintf(g->status_text, sizeof(g->status_text), "%s", text ? text : "Ready");
+    update_status_bar(g);
+}
+
+static void sync_mode_ui(GuiState *g) {
+    if (!g) return;
+    int idx = 1; /* confirm */
+    if (g->cfg->approval_mode == NT_APPROVAL_AUDIT) idx = 0;
+    else if (g->cfg->approval_mode == NT_APPROVAL_COWBOY) idx = 2;
+    if (g->h_mode_combo) {
+        SendMessageW(g->h_mode_combo, CB_SETCURSEL, (WPARAM)idx, 0);
+    }
+    if (g->hmenu) {
+        CheckMenuRadioItem(g->hmenu, IDM_MODE_AUDIT, IDM_MODE_COWBOY,
+                           IDM_MODE_AUDIT + idx, MF_BYCOMMAND);
+        CheckMenuItem(g->hmenu, IDM_MODE_TRUST_CWD,
+                      MF_BYCOMMAND | (g->cfg->trust_cwd ? MF_CHECKED : MF_UNCHECKED));
+        int th = g->session ? nt_session_get_thinking(g->session) : 1;
+        CheckMenuItem(g->hmenu, IDM_TOOLS_THINKING,
+                      MF_BYCOMMAND | (th ? MF_CHECKED : MF_UNCHECKED));
+    }
+    update_title(g);
+    update_status_bar(g);
+}
+
+static void set_busy_ui(GuiState *g, int busy) {
+    g->is_busy = busy ? 1 : 0;
+    BOOL idle = busy ? FALSE : TRUE;
+    EnableWindow(g->h_btn_send, idle);
+    EnableWindow(g->h_btn_stop, busy ? TRUE : FALSE);
+    EnableWindow(g->h_btn_undo, idle);
+    EnableWindow(g->h_btn_clear, idle);
+    EnableWindow(g->h_btn_caps, idle);
+    EnableWindow(g->h_mode_combo, idle);
+    if (g->hmenu) {
+        UINT mf = MF_BYCOMMAND | (idle ? MF_ENABLED : MF_GRAYED);
+        EnableMenuItem(g->hmenu, IDM_FILE_SETTINGS, mf);
+        EnableMenuItem(g->hmenu, IDM_MODE_AUDIT, mf);
+        EnableMenuItem(g->hmenu, IDM_MODE_CONFIRM, mf);
+        EnableMenuItem(g->hmenu, IDM_MODE_COWBOY, mf);
+        EnableMenuItem(g->hmenu, IDM_MODE_TRUST_CWD, mf);
+        EnableMenuItem(g->hmenu, IDM_TOOLS_UNDO, mf);
+        EnableMenuItem(g->hmenu, IDM_TOOLS_CLEAR, mf);
+        EnableMenuItem(g->hmenu, IDM_TOOLS_CAPS, mf);
+    }
+}
+
+/* --- Workspace SysTreeView32 --- */
+
+typedef struct DirItem {
+    char *name;
+    int is_dir;
+} DirItem;
+
+static int cmp_dir_item(const void *a, const void *b) {
+    const DirItem *da = (const DirItem *)a;
+    const DirItem *db = (const DirItem *)b;
+    if (da->is_dir != db->is_dir) return db->is_dir - da->is_dir;
+    return nt_stricmp(da->name, db->name);
+}
+
+static HTREEITEM tv_insert_node(HWND h_tree, HTREEITEM parent, const char *label, const char *rel_path, int add_dummy) {
+    wchar_t *wl = nt_utf8_to_utf16(label ? label : "");
+    if (!wl) return NULL;
+    TVINSERTSTRUCTW tvi;
+    memset(&tvi, 0, sizeof(tvi));
+    tvi.hParent = parent;
+    tvi.hInsertAfter = TVI_LAST;
+    tvi.item.mask = TVIF_TEXT | TVIF_PARAM;
+    tvi.item.pszText = wl;
+    tvi.item.lParam = rel_path ? (LPARAM)(intptr_t)nt_strdup(rel_path) : 0;
+    HTREEITEM h = (HTREEITEM)SendMessageW(h_tree, TVM_INSERTITEMW, 0, (LPARAM)&tvi);
+    free(wl);
+
+    if (h && add_dummy) {
+        TVINSERTSTRUCTW dum;
+        memset(&dum, 0, sizeof(dum));
+        dum.hParent = h;
+        dum.hInsertAfter = TVI_LAST;
+        dum.item.mask = TVIF_TEXT | TVIF_PARAM;
+        dum.item.pszText = L"";
+        dum.item.lParam = 0; /* sentinel: unloaded placeholder */
+        SendMessageW(h_tree, TVM_INSERTITEMW, 0, (LPARAM)&dum);
+    }
+    return h;
+}
+
+static void populate_tree_dir(GuiState *g, HTREEITEM parent, const char *rel_dir) {
+    if (!g || !g->h_tree) return;
+    const char *cwd = g->session ? nt_session_cwd(g->session) : ".";
+    char full_pat[MAX_PATH * 2];
+    if (rel_dir && rel_dir[0]) {
+        snprintf(full_pat, sizeof(full_pat), "%s\\%s\\*", cwd, rel_dir);
+    } else {
+        snprintf(full_pat, sizeof(full_pat), "%s\\*", cwd);
+    }
+
+    wchar_t *wp = nt_utf8_to_utf16(full_pat);
+    if (!wp) return;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (hf == INVALID_HANDLE_VALUE) return;
+
+    DirItem items[200];
+    int count = 0;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        char *name = nt_utf16_to_utf8(fd.cFileName);
+        if (!name) continue;
+        if (nt_stricmp(name, ".git") == 0) {
+            free(name);
+            continue;
+        }
+        if (count < 200) {
+            items[count].name = name;
+            items[count].is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+            ++count;
+        } else {
+            free(name);
+            break;
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+
+    if (count > 1) {
+        qsort(items, (size_t)count, sizeof(DirItem), cmp_dir_item);
+    }
+
+    for (int i = 0; i < count; ++i) {
+        char child_rel[MAX_PATH * 2];
+        if (rel_dir && rel_dir[0]) {
+            snprintf(child_rel, sizeof(child_rel), "%s\\%s", rel_dir, items[i].name);
+        } else {
+            snprintf(child_rel, sizeof(child_rel), "%s", items[i].name);
+        }
+        tv_insert_node(g->h_tree, parent, items[i].name, child_rel, items[i].is_dir);
+        free(items[i].name);
+    }
+}
+
+static void refresh_workspace_tree(GuiState *g) {
+    if (!g || !g->h_tree) return;
+    SendMessageW(g->h_tree, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g->h_tree, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT);
+
+    const char *cwd = g->session ? nt_session_cwd(g->session) : ".";
+    const char *leaf = strrchr(cwd, '\\');
+    const char *label = (leaf && leaf[1]) ? (leaf + 1) : cwd;
+    HTREEITEM root = tv_insert_node(g->h_tree, TVI_ROOT, label, "", 0);
+    if (root) {
+        populate_tree_dir(g, root, "");
+        SendMessageW(g->h_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)root);
+    }
+    SendMessageW(g->h_tree, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g->h_tree, NULL, TRUE);
+}
+
+static void on_tree_expanding(GuiState *g, NMTREEVIEWW *tv) {
+    if (!g || !tv || tv->action != TVE_EXPAND) return;
+    HTREEITEM h_item = tv->itemNew.hItem;
+    HTREEITEM h_child = (HTREEITEM)SendMessageW(g->h_tree, TVM_GETNEXTITEM, TVGN_CHILD, (LPARAM)h_item);
+    if (!h_child) return;
+
+    TVITEMW ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.mask = TVIF_PARAM;
+    ci.hItem = h_child;
+    if (!SendMessageW(g->h_tree, TVM_GETITEMW, 0, (LPARAM)&ci)) return;
+    if (ci.lParam != 0) return; /* already populated */
+
+    TVITEMW pi;
+    memset(&pi, 0, sizeof(pi));
+    pi.mask = TVIF_PARAM;
+    pi.hItem = h_item;
+    if (!SendMessageW(g->h_tree, TVM_GETITEMW, 0, (LPARAM)&pi)) return;
+    const char *rel = (const char *)(intptr_t)pi.lParam;
+    if (!rel || !rel[0]) return;
+
+    SendMessageW(g->h_tree, TVM_DELETEITEM, 0, (LPARAM)h_child);
+    populate_tree_dir(g, h_item, rel);
+}
+
+static void on_tree_dblclk(GuiState *g) {
+    if (!g || !g->h_tree || !g->h_input) return;
+    HTREEITEM h_sel = (HTREEITEM)SendMessageW(g->h_tree, TVM_GETNEXTITEM, TVGN_CARET, 0);
+    if (!h_sel) return;
+    TVITEMW item;
+    memset(&item, 0, sizeof(item));
+    item.mask = TVIF_PARAM;
+    item.hItem = h_sel;
+    if (!SendMessageW(g->h_tree, TVM_GETITEMW, 0, (LPARAM)&item)) return;
+    const char *rel = (const char *)(intptr_t)item.lParam;
+    if (!rel || !rel[0]) return;
+
+    /* Skip folders on double-click so user can still expand them cleanly. */
+    const char *cwd = g->session ? nt_session_cwd(g->session) : ".";
+    char full[MAX_PATH * 2];
+    snprintf(full, sizeof(full), "%s\\%s", cwd, rel);
+    wchar_t *wf = nt_utf8_to_utf16(full);
+    if (wf) {
+        DWORD attr = GetFileAttributesW(wf);
+        free(wf);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return;
+        }
+    }
+
+    char ins[MAX_PATH * 2 + 4];
+    snprintf(ins, sizeof(ins), "%s ", rel);
+    wchar_t *wi = nt_utf8_to_utf16(ins);
+    if (wi) {
+        SendMessageW(g->h_input, EM_REPLACESEL, TRUE, (LPARAM)wi);
+        free(wi);
+        SetFocus(g->h_input);
+    }
+}
+
+/* --- Agent callbacks (invoked on worker thread) --- */
+
+static void gui_cb_text(NtColor color, const char *text, size_t len, void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd || !text || len == 0) return;
+    char *dup = nt_strndup(text, len);
+    if (dup) {
+        PostMessageW(g->hwnd, WM_APP_APPEND, (WPARAM)color, (LPARAM)dup);
+    }
+}
+
+static void gui_cb_usage(const NtUsage *u, void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd || !u) return;
+    NtUsage *copy = (NtUsage *)malloc(sizeof(NtUsage));
+    if (copy) {
+        *copy = *u;
+        PostMessageW(g->hwnd, WM_APP_USAGE, 0, (LPARAM)copy);
+    }
+}
+
+static NtApprovalReply gui_cb_ask_approval(const char *tool_name,
+                                           const char *args_preview,
+                                           const char *reason,
+                                           void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd || g->closing || InterlockedCompareExchange(&g->cancel_flag, 0, 0) != 0) {
+        return NT_REPLY_NO;
+    }
+    ApprovalReq req;
+    req.tool_name = tool_name ? tool_name : "";
+    req.args_preview = args_preview ? args_preview : "";
+    req.reason = reason ? reason : "";
+    return (NtApprovalReply)SendMessageW(g->hwnd, WM_APP_APPROVAL, 0, (LPARAM)&req);
+}
+
+static void gui_cb_mode_changed(NtApprovalMode mode, void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd) return;
+    PostMessageW(g->hwnd, WM_APP_MODE, (WPARAM)mode, 0);
+}
+
+static void gui_cb_status(const char *status_text, void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd) return;
+    char *dup = nt_strdup(status_text ? status_text : "Ready");
+    if (dup) {
+        PostMessageW(g->hwnd, WM_APP_STATUS, 0, (LPARAM)dup);
+    }
+}
+
+static int gui_cb_should_cancel(void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g) return 0;
+    return InterlockedCompareExchange(&g->cancel_flag, 0, 0) != 0 ? 1 : 0;
+}
+
+/* --- Worker thread --- */
+
+static DWORD WINAPI worker_thread_proc(LPVOID param) {
+    WorkerTask *task = (WorkerTask *)param;
+    GuiState *g = task->g;
+    if (task->is_slash) {
+        int want_exit = nt_session_handle_slash(g->session, task->text);
+        free(task->text);
+        free(task);
+        PostMessageW(g->hwnd, WM_APP_TURN_DONE, (WPARAM)want_exit, 0);
+        return 0;
+    }
+
+    nt_session_run_turn(g->session, task->text, 1);
+    free(task->text);
+    free(task);
+    PostMessageW(g->hwnd, WM_APP_TURN_DONE, 0, 0);
+    return 0;
+}
+
+static void start_worker(GuiState *g, const char *text, int is_slash) {
+    if (!g || g->is_busy || !text || !text[0]) return;
+    WorkerTask *task = (WorkerTask *)calloc(1, sizeof(WorkerTask));
+    if (!task) return;
+    task->g = g;
+    task->is_slash = is_slash;
+    task->text = nt_strdup(text);
+    if (!task->text) {
+        free(task);
+        return;
+    }
+
+    InterlockedExchange(&g->cancel_flag, 0);
+    set_busy_ui(g, 1);
+    set_status_text(g, is_slash ? "Running command..." : "Thinking...");
+
+    DWORD tid = 0;
+    g->h_worker = CreateThread(NULL, 0, worker_thread_proc, task, 0, &tid);
+    if (!g->h_worker) {
+        free(task->text);
+        free(task);
+        set_busy_ui(g, 0);
+        set_status_text(g, "Ready");
+        append_transcript_line(g, NT_COL_RED, "[ERROR] failed to create worker thread");
+    }
+}
+
+static void send_prompt_from_input(GuiState *g) {
+    if (!g || g->is_busy) return;
+    char *raw = get_window_utf8(g->h_input);
+    if (!raw) return;
+
+    char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
+        p[--len] = '\0';
+    }
+    if (len == 0) {
+        free(raw);
+        return;
+    }
+
+    SetWindowTextW(g->h_input, L"");
+
+    if (p[0] == '/') {
+        append_transcript_line(g, NT_COL_CYAN, "");
+        char echo[512];
+        snprintf(echo, sizeof(echo), "> %s", p);
+        append_transcript_line(g, NT_COL_CYAN, echo);
+        start_worker(g, p, 1);
+    } else {
+        append_transcript(g, NT_COL_CYAN, "\nYou> ");
+        append_transcript_line(g, NT_COL_DEFAULT, p);
+        start_worker(g, p, 0);
+    }
+    free(raw);
+}
+
+/* --- Modal approval dialog --- */
+
+static LRESULT CALLBACK approval_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ApprovalState *as = (ApprovalState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!as) break;
+            int id = LOWORD(wp);
+            if (id == ID_APPR_YES)    { as->reply = NT_REPLY_YES; as->done = 1; return 0; }
+            if (id == ID_APPR_TURN)   { as->reply = NT_REPLY_ALLOW_TURN; as->done = 1; return 0; }
+            if (id == ID_APPR_COWBOY) { as->reply = NT_REPLY_COWBOY; as->done = 1; return 0; }
+            if (id == ID_APPR_NO || id == IDCANCEL) { as->reply = NT_REPLY_NO; as->done = 1; return 0; }
+            break;
+        }
+        case WM_CLOSE:
+            if (as) {
+                as->reply = NT_REPLY_NO;
+                as->done = 1;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req) {
+    if (!g || !req || g->closing) return NT_REPLY_NO;
+
+    ApprovalState as;
+    as.reply = NT_REPLY_NO;
+    as.done = 0;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        NTCODE_APPROVAL_CLASS,
+        L"NTcode - Approve Tool Call",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 500, 290,
+        g->hwnd, NULL, g->hinst, &as);
+    if (!dlg) return NT_REPLY_NO;
+
+    char head[320];
+    snprintf(head, sizeof(head), "Tool: %s\nReason: %s",
+             req->tool_name ? req->tool_name : "?",
+             (req->reason && req->reason[0]) ? req->reason : "requires confirmation");
+
+    wchar_t *wh = nt_utf8_to_utf16(head);
+    HWND h_head = CreateWindowExW(0, L"STATIC", wh ? wh : L"",
+                                  WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                  14, 12, 464, 34, dlg, NULL, g->hinst, NULL);
+    free(wh);
+    SendMessageW(h_head, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    HWND h_lbl = CreateWindowExW(0, L"STATIC", L"Arguments:",
+                                 WS_CHILD | WS_VISIBLE,
+                                 14, 52, 120, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(h_lbl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    NtStrBuf args_crlf;
+    nt_sb_init(&args_crlf);
+    const char *ap = req->args_preview ? req->args_preview : "{}";
+    nt_normalize_line_endings(ap, strlen(ap), 1, &args_crlf);
+    wchar_t *wa = nt_utf8_to_utf16(args_crlf.data ? args_crlf.data : "{}");
+    nt_sb_free(&args_crlf);
+
+    HWND h_args = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", wa ? wa : L"{}",
+                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                                  14, 70, 464, 140, dlg, NULL, g->hinst, NULL);
+    free(wa);
+    SendMessageW(h_args, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
+
+    const wchar_t *btexts[4] = { L"&Yes", L"Allow &Turn", L"&Cowboy", L"&No" };
+    int bids[4] = { ID_APPR_YES, ID_APPR_TURN, ID_APPR_COWBOY, ID_APPR_NO };
+    int bx = 14;
+    for (int i = 0; i < 4; ++i) {
+        DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ((i == 0) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON);
+        int bw = (i == 1) ? 100 : 88;
+        HWND hb = CreateWindowExW(0, L"BUTTON", btexts[i], style,
+                                  bx, 224, bw, 26, dlg, (HMENU)(intptr_t)bids[i], g->hinst, NULL);
+        SendMessageW(hb, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+        bx += bw + 10;
+    }
+
+    center_on_owner(dlg, g->hwnd, 500, 290);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(GetDlgItem(dlg, ID_APPR_NO));
+
+    MSG msg;
+    while (!as.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            as.reply = NT_REPLY_NO;
+            as.done = 1;
+            break;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+    return as.reply;
+}
+
+/* --- Modal settings dialog --- */
+
+static void settings_apply_to_cfg(SettingsState *ss) {
+    char *bu = get_window_utf8(ss->h_base_url);
+    char *ak = get_window_utf8(ss->h_api_key);
+    char *md = get_window_utf8(ss->h_model);
+    char *ef = get_window_utf8(ss->h_effort);
+
+    if (bu) { snprintf(ss->cfg->base_url, sizeof(ss->cfg->base_url), "%s", bu); free(bu); }
+    if (ak) { snprintf(ss->cfg->api_key, sizeof(ss->cfg->api_key), "%s", ak); free(ak); }
+    if (md) { snprintf(ss->cfg->model, sizeof(ss->cfg->model), "%s", md); free(md); }
+    if (ef) {
+        if (nt_stricmp(ef, "(none)") == 0 || nt_stricmp(ef, "none") == 0) {
+            ss->cfg->reasoning_effort[0] = '\0';
+        } else {
+            snprintf(ss->cfg->reasoning_effort, sizeof(ss->cfg->reasoning_effort), "%s", ef);
+        }
+        free(ef);
+    }
+    ss->cfg->trust_cwd = (SendMessageW(ss->h_trust, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+}
+
+static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    SettingsState *ss = (SettingsState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!ss) break;
+            int id = LOWORD(wp);
+            if (id == ID_SET_SHOW_KEY) {
+                int show = (SendMessageW(ss->h_show_key, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                SendMessageW(ss->h_api_key, EM_SETPASSWORDCHAR, (WPARAM)(show ? 0 : L'*'), 0);
+                InvalidateRect(ss->h_api_key, NULL, TRUE);
+                return 0;
+            }
+            if (id == ID_SET_SAVE) {
+                settings_apply_to_cfg(ss);
+                const char *path = ss->cfg->config_path[0] ? ss->cfg->config_path : "ntcode.json";
+                char err[256] = {0};
+                if (nt_config_save_file(ss->cfg, path, err, sizeof(err)) == 0) {
+                    snprintf(ss->cfg->config_path, sizeof(ss->cfg->config_path), "%s", path);
+                    char okmsg[320];
+                    snprintf(okmsg, sizeof(okmsg), "Saved settings to %s", path);
+                    wchar_t *wm = nt_utf8_to_utf16(okmsg);
+                    MessageBoxW(hwnd, wm ? wm : L"Saved.", L"NTcode Settings", MB_OK | MB_ICONINFORMATION);
+                    free(wm);
+                    ss->ok_pressed = 1;
+                } else {
+                    wchar_t *we = nt_utf8_to_utf16(err[0] ? err : "Failed to save config.");
+                    MessageBoxW(hwnd, we ? we : L"Save failed.", L"NTcode Settings", MB_OK | MB_ICONERROR);
+                    free(we);
+                }
+                return 0;
+            }
+            if (id == ID_SET_OK) {
+                settings_apply_to_cfg(ss);
+                ss->ok_pressed = 1;
+                ss->done = 1;
+                return 0;
+            }
+            if (id == ID_SET_CANCEL || id == IDCANCEL) {
+                ss->done = 1;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (ss) ss->done = 1;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_settings_dialog(GuiState *g) {
+    if (!g || g->is_busy) return;
+
+    SettingsState ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.cfg = g->cfg;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        NTCODE_SETTINGS_CLASS,
+        L"NTcode - Settings / Connection",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 470, 260,
+        g->hwnd, NULL, g->hinst, &ss);
+    if (!dlg) return;
+
+    int y = 16;
+    HWND hl;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Base URL:", WS_CHILD | WS_VISIBLE,
+                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_base_url = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                    114, y, 336, 22, dlg, (HMENU)(intptr_t)ID_SET_BASE_URL, g->hinst, NULL);
+    SendMessageW(ss.h_base_url, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_base_url, g->cfg->base_url);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"API Key:", WS_CHILD | WS_VISIBLE,
+                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_api_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                                   114, y, 274, 22, dlg, (HMENU)(intptr_t)ID_SET_API_KEY, g->hinst, NULL);
+    SendMessageW(ss.h_api_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_api_key, g->cfg->api_key);
+    ss.h_show_key = CreateWindowExW(0, L"BUTTON", L"Show",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                    396, y + 2, 54, 18, dlg, (HMENU)(intptr_t)ID_SET_SHOW_KEY, g->hinst, NULL);
+    SendMessageW(ss.h_show_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Model:", WS_CHILD | WS_VISIBLE,
+                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_model = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                 114, y, 336, 22, dlg, (HMENU)(intptr_t)ID_SET_MODEL, g->hinst, NULL);
+    SendMessageW(ss.h_model, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_model, g->cfg->model);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Reasoning Effort:", WS_CHILD | WS_VISIBLE,
+                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_effort = CreateWindowExW(0, L"COMBOBOX", L"",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                  114, y, 140, 140, dlg, (HMENU)(intptr_t)ID_SET_EFFORT, g->hinst, NULL);
+    SendMessageW(ss.h_effort, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    const wchar_t *efforts[5] = { L"(none)", L"low", L"medium", L"high", L"xhigh" };
+    int esel = 0;
+    for (int i = 0; i < 5; ++i) {
+        SendMessageW(ss.h_effort, CB_ADDSTRING, 0, (LPARAM)efforts[i]);
+    }
+    if (nt_stricmp(g->cfg->reasoning_effort, "low") == 0) esel = 1;
+    else if (nt_stricmp(g->cfg->reasoning_effort, "medium") == 0) esel = 2;
+    else if (nt_stricmp(g->cfg->reasoning_effort, "high") == 0) esel = 3;
+    else if (nt_stricmp(g->cfg->reasoning_effort, "xhigh") == 0) esel = 4;
+    SendMessageW(ss.h_effort, CB_SETCURSEL, (WPARAM)esel, 0);
+    y += 32;
+
+    ss.h_trust = CreateWindowExW(0, L"BUTTON", L"Trust current directory (auto-allow edits inside CWD)",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                 114, y, 336, 20, dlg, (HMENU)(intptr_t)ID_SET_TRUST_CWD, g->hinst, NULL);
+    SendMessageW(ss.h_trust, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_trust, BM_SETCHECK, g->cfg->trust_cwd ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 42;
+
+    HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save to ntcode.json",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   14, y, 148, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
+    SendMessageW(hb_save, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&OK",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 278, y, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
+    SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    HWND hb_cancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     368, y, 82, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
+    SendMessageW(hb_cancel, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    center_on_owner(dlg, g->hwnd, 470, 260);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(ss.h_base_url);
+
+    MSG msg;
+    while (!ss.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            ss.done = 1;
+            break;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+
+    if (ss.ok_pressed) {
+        sync_mode_ui(g);
+    }
+}
+
+/* --- File actions --- */
+
+static void save_transcript(GuiState *g) {
+    if (!g) return;
+    nt_fs_mkdirs(".ntcode");
+    char path[128];
+    snprintf(path, sizeof(path), ".ntcode\\transcript_%lu.txt", (unsigned long)time(NULL));
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) return;
+
+    HANDLE h = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        append_transcript_line(g, NT_COL_RED, "[ERROR] failed to save transcript file.");
+        return;
+    }
+    DWORD written = 0;
+    if (g->transcript_log.data && g->transcript_log.len > 0) {
+        WriteFile(h, g->transcript_log.data, (DWORD)g->transcript_log.len, &written, NULL);
+    }
+    CloseHandle(h);
+
+    char msg[192];
+    snprintf(msg, sizeof(msg), "Saved transcript to %s (%lu bytes)", path, (unsigned long)written);
+    append_transcript_line(g, NT_COL_GREEN, msg);
+}
+
+static void open_config_in_notepad(GuiState *g) {
+    if (!g) return;
+    const char *path = g->cfg->config_path[0] ? g->cfg->config_path : "ntcode.json";
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) return;
+    if (GetFileAttributesW(wp) == INVALID_FILE_ATTRIBUTES) {
+        char err[256] = {0};
+        nt_config_write_starter(path, err, sizeof(err));
+    }
+    wchar_t cmd[640];
+    _snwprintf(cmd, 639, L"notepad.exe \"%s\"", wp);
+    cmd[639] = L'\0';
+    free(wp);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        append_transcript_line(g, NT_COL_RED, "[ERROR] failed to launch notepad.exe");
+    }
+}
+
+static void do_undo_action(GuiState *g) {
+    if (!g || g->is_busy || !g->session) return;
+    char sum[512];
+    int rc = nt_session_undo(g->session, sum, sizeof(sum));
+    append_transcript_line(g, rc == 0 ? NT_COL_GREEN : NT_COL_RED,
+                           sum[0] ? sum : "Nothing to undo.");
+    refresh_workspace_tree(g);
+}
+
+static void do_clear_action(GuiState *g) {
+    if (!g || g->is_busy || !g->session) return;
+    nt_session_clear(g->session);
+    nt_sb_clear(&g->transcript_log);
+    SetWindowTextW(g->h_transcript, L"");
+    append_transcript_line(g, NT_COL_GREEN, "Conversation cleared.");
+}
+
+/* --- Subclassed input box (Ctrl+Enter sends) --- */
+
+static LRESULT CALLBACK input_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GuiState *g = g_state;
+    if (!g) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    if (msg == WM_KEYDOWN && wp == VK_RETURN && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        send_prompt_from_input(g);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == '\r' || wp == '\n') && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        return 0; /* swallow Ctrl+Enter newline & beep */
+    }
+    return CallWindowProcW(g->orig_input_proc, hwnd, msg, wp, lp);
+}
+
+/* --- Menu bar --- */
+
+static HMENU build_menu_bar(void) {
+    HMENU mbar = CreateMenu();
+
+    HMENU m_file = CreatePopupMenu();
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_SETTINGS, L"&Settings / Connection...");
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN_CONFIG, L"&Open Config in Notepad");
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_SAVE_TRANSCRIPT, L"Save &Transcript");
+    AppendMenuW(m_file, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_HIDE_TRAY, L"Minimize to &Tray");
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_EXIT, L"E&xit");
+    AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_file, L"&File");
+
+    HMENU m_mode = CreatePopupMenu();
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_AUDIT, L"&Audit (read-only)");
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_CONFIRM, L"&Confirm (ask on mutations)");
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_COWBOY, L"Co&wboy (auto-approve + /undo)");
+    AppendMenuW(m_mode, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_TRUST_CWD, L"&Trust Current Directory");
+    AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_mode, L"&Mode");
+
+    HMENU m_tools = CreatePopupMenu();
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_UNDO, L"&Undo Last Turn");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CLEAR, L"&Clear Conversation");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_THINKING, L"Show &Thinking Tokens");
+    AppendMenuW(m_tools, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CAPS, L"&System Capabilities (/caps)");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_REFRESH, L"&Refresh Workspace Tree");
+    AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_tools, L"&Tools");
+
+    HMENU m_help = CreatePopupMenu();
+    AppendMenuW(m_help, MF_STRING, IDM_HELP_COMMANDS, L"&Slash Commands (/help)");
+    AppendMenuW(m_help, MF_STRING, IDM_HELP_ABOUT, L"&About NTcode...");
+    AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_help, L"&Help");
+
+    return mbar;
+}
+
+/* --- Layout --- */
+
+static void layout_controls(GuiState *g, int cw, int ch) {
+    if (!g || !g->h_status) return;
+    SendMessageW(g->h_status, WM_SIZE, 0, 0);
+
+    RECT sr;
+    GetWindowRect(g->h_status, &sr);
+    int sh = sr.bottom - sr.top;
+
+    /* Status bar 4 parts */
+    int w0 = (cw * 24) / 100; if (w0 < 140) w0 = 140;
+    int w1 = (cw * 28) / 100; if (w1 < 140) w1 = 140;
+    int w2 = 104;
+    int parts[4] = { w0, w0 + w1, w0 + w1 + w2, -1 };
+    SendMessageW(g->h_status, SB_SETPARTS, 4, (LPARAM)parts);
+
+    int pad = 8;
+    int side_w = 216;
+    int usable_h = ch - sh;
+    if (usable_h < 200) usable_h = 200;
+
+    /* Left sidebar */
+    MoveWindow(g->h_lbl_ws, pad, pad, side_w, 16, TRUE);
+
+    int btn_h = 24;
+    int btn_w = (side_w - 6) / 2;
+    int bottom_row2_y = usable_h - pad - btn_h;
+    int bottom_row1_y = bottom_row2_y - 6 - btn_h;
+    int mode_y = bottom_row1_y - 8 - 22;
+    int tree_y = pad + 18;
+    int tree_h = mode_y - 8 - tree_y;
+    if (tree_h < 60) tree_h = 60;
+
+    MoveWindow(g->h_tree, pad, tree_y, side_w, tree_h, TRUE);
+    MoveWindow(g->h_lbl_mode, pad, mode_y + 4, 40, 16, TRUE);
+    MoveWindow(g->h_mode_combo, pad + 42, mode_y, side_w - 42, 120, TRUE);
+
+    MoveWindow(g->h_btn_undo, pad, bottom_row1_y, btn_w, btn_h, TRUE);
+    MoveWindow(g->h_btn_clear, pad + btn_w + 6, bottom_row1_y, btn_w, btn_h, TRUE);
+    MoveWindow(g->h_btn_refresh, pad, bottom_row2_y, btn_w, btn_h, TRUE);
+    MoveWindow(g->h_btn_caps, pad + btn_w + 6, bottom_row2_y, btn_w, btn_h, TRUE);
+
+    /* Right main pane */
+    int rx = pad + side_w + pad;
+    int rw = cw - rx - pad;
+    if (rw < 200) rw = 200;
+
+    int input_h = 74;
+    int send_w = 78;
+    int input_y = usable_h - pad - input_h;
+    int trans_h = input_y - pad - pad;
+    if (trans_h < 80) trans_h = 80;
+
+    MoveWindow(g->h_transcript, rx, pad, rw, trans_h, TRUE);
+    MoveWindow(g->h_input, rx, input_y, rw - send_w - 6, input_h, TRUE);
+
+    int bx = rx + rw - send_w;
+    MoveWindow(g->h_btn_send, bx, input_y, send_w, 34, TRUE);
+    MoveWindow(g->h_btn_stop, bx, input_y + 40, send_w, 34, TRUE);
+}
+
+static void show_tray_menu(GuiState *g) {
+    POINT pt;
+    GetCursorPos(&pt);
+    HMENU pm = CreatePopupMenu();
+    AppendMenuW(pm, MF_STRING, IDM_TRAY_SHOW, IsWindowVisible(g->hwnd) ? L"&Hide Window" : L"&Show Window");
+    AppendMenuW(pm, MF_STRING | (g->is_busy ? MF_GRAYED : MF_ENABLED), IDM_TRAY_UNDO, L"&Undo Last Turn");
+    AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(pm, MF_STRING, IDM_TRAY_EXIT, L"E&xit");
+
+    /* KB135788: ensure popup menu dismisses properly on click-outside */
+    SetForegroundWindow(g->hwnd);
+    TrackPopupMenu(pm, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g->hwnd, NULL);
+    PostMessageW(g->hwnd, WM_NULL, 0, 0);
+    DestroyMenu(pm);
+}
+
+static void restore_from_tray(GuiState *g) {
+    ShowWindow(g->hwnd, SW_SHOW);
+    if (IsIconic(g->hwnd)) ShowWindow(g->hwnd, SW_RESTORE);
+    SetForegroundWindow(g->hwnd);
+}
+
+static void request_exit(GuiState *g) {
+    if (!g) return;
+    if (g->is_busy) {
+        g->closing = 1;
+        InterlockedExchange(&g->cancel_flag, 1);
+        set_status_text(g, "Stopping...");
+        EnableWindow(g->h_btn_stop, FALSE);
+        return;
+    }
+    DestroyWindow(g->hwnd);
+}
+
+static void print_welcome_banner(GuiState *g) {
+    char line[512];
+    snprintf(line, sizeof(line), "NTcode %s  |  %s",
+             nt_session_version(), g->caps ? g->caps->os_name : "Windows");
+    append_transcript_line(g, NT_COL_CYAN, line);
+
+    snprintf(line, sizeof(line), "CWD:   %s", g->session ? nt_session_cwd(g->session) : ".");
+    append_transcript_line(g, NT_COL_DIM, line);
+
+    snprintf(line, sizeof(line), "Model: %s  |  Mode: %s  |  Ctrl+Enter to send",
+             g->cfg->model[0] ? g->cfg->model : "(none)",
+             nt_config_mode_name(g->cfg->approval_mode));
+    append_transcript_line(g, NT_COL_DIM, line);
+
+    if (!g->cfg->api_key[0]) {
+        append_transcript_line(g, NT_COL_YELLOW,
+            "\n[tip] No API key configured yet. Use File -> Settings / Connection... "
+            "or edit ntcode.json (for local Ollama/llama.cpp you can leave it blank).");
+    }
+    append_transcript_line(g, NT_COL_DEFAULT, "");
+}
+
+/* --- Main Window Procedure --- */
+
+static void create_main_controls(GuiState *g) {
+    g->h_lbl_ws = CreateWindowExW(0, L"STATIC", L"Workspace",
+                                  WS_CHILD | WS_VISIBLE,
+                                  0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_WORKSPACE, g->hinst, NULL);
+    SendMessageW(g->h_lbl_ws, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    g->h_tree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS,
+                                0, 0, 100, 100, g->hwnd, (HMENU)(intptr_t)ID_TREE, g->hinst, NULL);
+    SendMessageW(g->h_tree, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_lbl_mode = CreateWindowExW(0, L"STATIC", L"Mode:",
+                                    WS_CHILD | WS_VISIBLE,
+                                    0, 0, 40, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_MODE, g->hinst, NULL);
+    SendMessageW(g->h_lbl_mode, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_mode_combo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                      0, 0, 120, 100, g->hwnd, (HMENU)(intptr_t)ID_MODE_COMBO, g->hinst, NULL);
+    SendMessageW(g->h_mode_combo, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"audit");
+    SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"confirm");
+    SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"cowboy");
+
+    g->h_btn_undo = CreateWindowExW(0, L"BUTTON", L"Undo",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                    0, 0, 80, 24, g->hwnd, (HMENU)(intptr_t)ID_BTN_UNDO, g->hinst, NULL);
+    g->h_btn_clear = CreateWindowExW(0, L"BUTTON", L"Clear",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     0, 0, 80, 24, g->hwnd, (HMENU)(intptr_t)ID_BTN_CLEAR, g->hinst, NULL);
+    g->h_btn_refresh = CreateWindowExW(0, L"BUTTON", L"Refresh",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                       0, 0, 80, 24, g->hwnd, (HMENU)(intptr_t)ID_BTN_REFRESH, g->hinst, NULL);
+    g->h_btn_caps = CreateWindowExW(0, L"BUTTON", L"Caps",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                    0, 0, 80, 24, g->hwnd, (HMENU)(intptr_t)ID_BTN_CAPS, g->hinst, NULL);
+    SendMessageW(g->h_btn_undo, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_btn_clear, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_btn_refresh, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_btn_caps, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    /* Transcript pane: RichEdit20W if available, fallback to multiline EDIT */
+    const wchar_t *tcls = g->use_riched ? RICHEDIT_CLASSW : L"EDIT";
+    g->h_transcript = CreateWindowExW(
+        WS_EX_CLIENTEDGE, tcls, L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        0, 0, 200, 200, g->hwnd, (HMENU)(intptr_t)ID_TRANSCRIPT, g->hinst, NULL);
+    if (g->use_riched) {
+        SendMessageW(g->h_transcript, EM_SETBKGNDCOLOR, 0, (LPARAM)RGB(255, 255, 255));
+        SendMessageW(g->h_transcript, EM_EXLIMITTEXT, 0, (LPARAM)(4 * 1024 * 1024));
+    } else {
+        SendMessageW(g->h_transcript, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
+        SendMessageW(g->h_transcript, EM_LIMITTEXT, (WPARAM)(4 * 1024 * 1024), 0);
+    }
+
+    /* Multiline prompt input box */
+    g->h_input = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        0, 0, 200, 60, g->hwnd, (HMENU)(intptr_t)ID_INPUT, g->hinst, NULL);
+    SendMessageW(g->h_input, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    g->orig_input_proc = (WNDPROC)(intptr_t)SetWindowLongW(g->h_input, GWL_WNDPROC,
+                                                           (LONG)(intptr_t)input_subclass_proc);
+
+    g->h_btn_send = CreateWindowExW(0, L"BUTTON", L"&Send",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                    0, 0, 78, 34, g->hwnd, (HMENU)(intptr_t)ID_BTN_SEND, g->hinst, NULL);
+    g->h_btn_stop = CreateWindowExW(0, L"BUTTON", L"S&top",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                    0, 0, 78, 34, g->hwnd, (HMENU)(intptr_t)ID_BTN_STOP, g->hinst, NULL);
+    SendMessageW(g->h_btn_send, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+    SendMessageW(g->h_btn_stop, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    EnableWindow(g->h_btn_stop, FALSE);
+
+    g->h_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"",
+                                  WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+                                  0, 0, 0, 0, g->hwnd, (HMENU)(intptr_t)ID_STATUSBAR, g->hinst, NULL);
+    SendMessageW(g->h_status, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+}
+
+static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GuiState *g = g_state;
+    if (g && g->wm_taskbar_created && msg == g->wm_taskbar_created) {
+        g->tray_added = 0;
+        add_tray_icon(g);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_CREATE:
+            g->hwnd = hwnd;
+            create_main_controls(g);
+            return 0;
+
+        case WM_SIZE:
+            if (g && wp != SIZE_MINIMIZED) {
+                layout_controls(g, LOWORD(lp), HIWORD(lp));
+            }
+            return 0;
+
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO *mmi = (MINMAXINFO *)lp;
+            mmi->ptMinTrackSize.x = 620;
+            mmi->ptMinTrackSize.y = 440;
+            return 0;
+        }
+
+        case WM_NOTIFY: {
+            NMHDR *nh = (NMHDR *)lp;
+            if (nh && nh->idFrom == ID_TREE) {
+                if (nh->code == TVN_ITEMEXPANDINGW) {
+                    on_tree_expanding(g, (NMTREEVIEWW *)lp);
+                    return 0;
+                }
+                if (nh->code == TVN_DELETEITEMW) {
+                    NMTREEVIEWW *tv = (NMTREEVIEWW *)lp;
+                    if (tv->itemOld.lParam != 0) {
+                        free((void *)(intptr_t)tv->itemOld.lParam);
+                    }
+                    return 0;
+                }
+                if (nh->code == NM_DBLCLK) {
+                    on_tree_dblclk(g);
+                    return 0;
+                }
+            }
+            break;
+        }
+
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+
+            if (id == ID_MODE_COMBO && code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(g->h_mode_combo, CB_GETCURSEL, 0, 0);
+                if (sel == 0) g->cfg->approval_mode = NT_APPROVAL_AUDIT;
+                else if (sel == 2) g->cfg->approval_mode = NT_APPROVAL_COWBOY;
+                else g->cfg->approval_mode = NT_APPROVAL_CONFIRM;
+                sync_mode_ui(g);
+                char mmsg[96];
+                snprintf(mmsg, sizeof(mmsg), "Approval mode: %s", nt_config_mode_name(g->cfg->approval_mode));
+                append_transcript_line(g, NT_COL_GREEN, mmsg);
+                return 0;
+            }
+
+            switch (id) {
+                case ID_BTN_SEND:
+                    send_prompt_from_input(g);
+                    return 0;
+                case ID_BTN_STOP:
+                    if (g->is_busy) {
+                        InterlockedExchange(&g->cancel_flag, 1);
+                        set_status_text(g, "Stopping...");
+                    }
+                    return 0;
+                case ID_BTN_UNDO:
+                case IDM_TOOLS_UNDO:
+                case IDM_TRAY_UNDO:
+                    do_undo_action(g);
+                    return 0;
+                case ID_BTN_CLEAR:
+                case IDM_TOOLS_CLEAR:
+                    do_clear_action(g);
+                    return 0;
+                case ID_BTN_REFRESH:
+                case IDM_TOOLS_REFRESH:
+                    refresh_workspace_tree(g);
+                    return 0;
+                case ID_BTN_CAPS:
+                case IDM_TOOLS_CAPS:
+                    if (!g->is_busy) {
+                        append_transcript_line(g, NT_COL_CYAN, "\n> /caps");
+                        start_worker(g, "/caps", 1);
+                    }
+                    return 0;
+                case IDM_HELP_COMMANDS:
+                    if (!g->is_busy) {
+                        append_transcript_line(g, NT_COL_CYAN, "\n> /help");
+                        start_worker(g, "/help", 1);
+                    }
+                    return 0;
+                case IDM_HELP_ABOUT: {
+                    char about[320];
+                    snprintf(about, sizeof(about),
+                             "NTcode %s\n\n"
+                             "Native AI coding & legacy OS automation harness\n"
+                             "for Windows 2000 SP4 through Windows 7 SP1.\n\n"
+                             "OS: %s\n"
+                             "Transcript control: %s",
+                             nt_session_version(),
+                             g->caps ? g->caps->os_name : "Windows",
+                             g->use_riched ? "RichEdit20W" : "Classic EDIT fallback");
+                    wchar_t *wa = nt_utf8_to_utf16(about);
+                    MessageBoxW(hwnd, wa ? wa : L"NTcode", L"About NTcode", MB_OK | MB_ICONINFORMATION);
+                    free(wa);
+                    return 0;
+                }
+                case IDM_FILE_SETTINGS:
+                    show_settings_dialog(g);
+                    return 0;
+                case IDM_FILE_OPEN_CONFIG:
+                    open_config_in_notepad(g);
+                    return 0;
+                case IDM_FILE_SAVE_TRANSCRIPT:
+                    save_transcript(g);
+                    return 0;
+                case IDM_FILE_HIDE_TRAY:
+                    ShowWindow(hwnd, SW_HIDE);
+                    return 0;
+                case IDM_FILE_EXIT:
+                case IDM_TRAY_EXIT:
+                    request_exit(g);
+                    return 0;
+                case IDM_TRAY_SHOW:
+                    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) ShowWindow(hwnd, SW_HIDE);
+                    else restore_from_tray(g);
+                    return 0;
+                case IDM_MODE_AUDIT:
+                    if (!g->is_busy) {
+                        g->cfg->approval_mode = NT_APPROVAL_AUDIT;
+                        sync_mode_ui(g);
+                        append_transcript_line(g, NT_COL_GREEN, "Approval mode: audit");
+                    }
+                    return 0;
+                case IDM_MODE_CONFIRM:
+                    if (!g->is_busy) {
+                        g->cfg->approval_mode = NT_APPROVAL_CONFIRM;
+                        sync_mode_ui(g);
+                        append_transcript_line(g, NT_COL_GREEN, "Approval mode: confirm");
+                    }
+                    return 0;
+                case IDM_MODE_COWBOY:
+                    if (!g->is_busy) {
+                        g->cfg->approval_mode = NT_APPROVAL_COWBOY;
+                        sync_mode_ui(g);
+                        append_transcript_line(g, NT_COL_GREEN, "Approval mode: cowboy");
+                    }
+                    return 0;
+                case IDM_MODE_TRUST_CWD:
+                    if (!g->is_busy) {
+                        g->cfg->trust_cwd = !g->cfg->trust_cwd;
+                        sync_mode_ui(g);
+                        append_transcript_line(g, NT_COL_GREEN,
+                            g->cfg->trust_cwd ? "trust_cwd: enabled" : "trust_cwd: disabled");
+                    }
+                    return 0;
+                case IDM_TOOLS_THINKING:
+                    if (g->session) {
+                        int next = !nt_session_get_thinking(g->session);
+                        nt_session_set_thinking(g->session, next);
+                        sync_mode_ui(g);
+                        append_transcript_line(g, NT_COL_GREEN,
+                            next ? "Thinking display: on" : "Thinking display: hidden");
+                    }
+                    return 0;
+            }
+            break;
+        }
+
+        case WM_APP_APPEND: {
+            char *text = (char *)lp;
+            if (text) {
+                append_transcript(g, (NtColor)wp, text);
+                free(text);
+            }
+            return 0;
+        }
+
+        case WM_APP_USAGE: {
+            NtUsage *u = (NtUsage *)lp;
+            if (u) {
+                const NtUsage *tot = g->session ? nt_session_total_usage(g->session) : NULL;
+                if (tot && tot->has_usage) {
+                    g->last_total_usage = *tot;
+                }
+                char line[160];
+                snprintf(line, sizeof(line),
+                         "[tokens: in=%lu (cached=%lu) out=%lu (reason=%lu) total=%lu]",
+                         (unsigned long)u->prompt_tokens,
+                         (unsigned long)u->cached_tokens,
+                         (unsigned long)u->completion_tokens,
+                         (unsigned long)u->reasoning_tokens,
+                         (unsigned long)u->total_tokens);
+                append_transcript_line(g, NT_COL_DIM, line);
+                update_status_bar(g);
+                free(u);
+            }
+            return 0;
+        }
+
+        case WM_APP_STATUS: {
+            char *st = (char *)lp;
+            if (st) {
+                set_status_text(g, st);
+                free(st);
+            }
+            return 0;
+        }
+
+        case WM_APP_MODE:
+            sync_mode_ui(g);
+            return 0;
+
+        case WM_APP_APPROVAL: {
+            const ApprovalReq *req = (const ApprovalReq *)lp;
+            return (LRESULT)show_approval_dialog(g, req);
+        }
+
+        case WM_APP_TURN_DONE: {
+            if (g->h_worker) {
+                WaitForSingleObject(g->h_worker, 2000);
+                CloseHandle(g->h_worker);
+                g->h_worker = NULL;
+            }
+            set_busy_ui(g, 0);
+            refresh_workspace_tree(g);
+            sync_mode_ui(g);
+            set_status_text(g, "Ready");
+            if (g->closing || wp != 0) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            SetFocus(g->h_input);
+            return 0;
+        }
+
+        case WM_APP_TRAY:
+            if (lp == WM_LBUTTONDBLCLK || lp == WM_LBUTTONUP) {
+                restore_from_tray(g);
+            } else if (lp == WM_RBUTTONUP) {
+                show_tray_menu(g);
+            }
+            return 0;
+
+        case WM_CLOSE:
+            request_exit(g);
+            return 0;
+
+        case WM_DESTROY:
+            remove_tray_icon(g);
+            PostQuitMessage(0);
+            return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
+    if (!cfg || !caps) return 1;
+
+    if (!keep_console) {
+        FreeConsole();
+    }
+
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    GuiState g;
+    memset(&g, 0, sizeof(g));
+    g.hinst = GetModuleHandleW(NULL);
+    g.cfg = cfg;
+    g.caps = caps;
+    strcpy(g.status_text, "Ready");
+    nt_sb_init(&g.transcript_log);
+
+    g.h_riched = LoadLibraryW(L"riched20.dll");
+    g.use_riched = g.h_riched ? 1 : 0;
+
+    g.font_ui = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+    g.font_bold = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+    g.font_mono = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN, L"Courier New");
+
+    g.wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    g_state = &g;
+
+    /* Register main, approval, and settings window classes */
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = main_wnd_proc;
+    wc.hInstance = g.hinst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wc.lpszClassName = NTCODE_MAIN_CLASS;
+    if (!RegisterClassW(&wc)) {
+        return 1;
+    }
+
+    WNDCLASSW wca;
+    memset(&wca, 0, sizeof(wca));
+    wca.lpfnWndProc = approval_wnd_proc;
+    wca.hInstance = g.hinst;
+    wca.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wca.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_QUESTION);
+    wca.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wca.lpszClassName = NTCODE_APPROVAL_CLASS;
+    RegisterClassW(&wca);
+
+    WNDCLASSW wcs;
+    memset(&wcs, 0, sizeof(wcs));
+    wcs.lpfnWndProc = settings_wnd_proc;
+    wcs.hInstance = g.hinst;
+    wcs.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcs.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wcs.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wcs.lpszClassName = NTCODE_SETTINGS_CLASS;
+    RegisterClassW(&wcs);
+
+    g.hmenu = build_menu_bar();
+
+    int win_w = 880;
+    int win_h = 620;
+    RECT wa;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        int max_w = (wa.right - wa.left) - 24;
+        int max_h = (wa.bottom - wa.top) - 24;
+        if (win_w > max_w && max_w >= 620) win_w = max_w;
+        if (win_h > max_h && max_h >= 440) win_h = max_h;
+    }
+
+    HWND hwnd = CreateWindowExW(
+        0, NTCODE_MAIN_CLASS, L"NTcode",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
+        NULL, g.hmenu, g.hinst, NULL);
+    if (!hwnd) {
+        if (g.h_riched) FreeLibrary(g.h_riched);
+        return 1;
+    }
+
+    center_on_owner(hwnd, NULL, win_w, win_h);
+    add_tray_icon(&g);
+
+    NtAgentCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_text = gui_cb_text;
+    cbs.on_usage = gui_cb_usage;
+    cbs.on_ask_approval = gui_cb_ask_approval;
+    cbs.on_mode_changed = gui_cb_mode_changed;
+    cbs.on_status = gui_cb_status;
+    cbs.should_cancel = gui_cb_should_cancel;
+    cbs.ctx = &g;
+
+    g.session = nt_session_create(cfg, caps, &cbs);
+    sync_mode_ui(&g);
+    refresh_workspace_tree(&g);
+    print_welcome_banner(&g);
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetFocus(g.h_input);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g.h_worker) {
+        InterlockedExchange(&g.cancel_flag, 1);
+        WaitForSingleObject(g.h_worker, 3000);
+        CloseHandle(g.h_worker);
+        g.h_worker = NULL;
+    }
+    if (g.session) {
+        nt_session_destroy(g.session);
+        g.session = NULL;
+    }
+    nt_sb_free(&g.transcript_log);
+    if (g.font_ui) DeleteObject(g.font_ui);
+    if (g.font_bold) DeleteObject(g.font_bold);
+    if (g.font_mono) DeleteObject(g.font_mono);
+    if (g.h_riched) FreeLibrary(g.h_riched);
+    g_state = NULL;
+    return (int)msg.wParam;
+}
+
+#else
+
+int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
+    (void)cfg;
+    (void)caps;
+    (void)keep_console;
+    return 1;
+}
+
+#endif /* _WIN32 */

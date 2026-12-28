@@ -78,6 +78,7 @@ add_executable(ntcode
     src/platform/utf.c
     src/platform/os_caps.c
     src/platform/console_ui.c
+    src/platform/win32_gui.c
     src/net/tls_sock.c
     src/net/http_sse.c
     src/net/llm_client.c
@@ -136,6 +137,7 @@ target_link_libraries(ntcode PRIVATE
     wbemuuid
     uuid
     gdi32
+    comctl32
 )
 
 target_link_options(ntcode PRIVATE

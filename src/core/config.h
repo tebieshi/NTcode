@@ -67,6 +67,9 @@ const char *nt_config_reasoning_history_name(NtReasoningHistory rh);
 /* Write a clean starter ntcode.json file. */
 int nt_config_write_starter(const char *path, char *errbuf, size_t errlen);
 
+/* Serialize cfg to JSON with CRLF line endings (Win2K Notepad-safe). */
+int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

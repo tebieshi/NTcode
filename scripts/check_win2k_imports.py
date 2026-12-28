@@ -22,6 +22,7 @@ ALLOWED_DLLS = {
     "ole32.dll",
     "oleaut32.dll",
     "gdi32.dll",
+    "comctl32.dll",
     "ntdll.dll",
 }
 
@@ -111,6 +112,14 @@ FORBIDDEN_SYMBOL_PATTERNS = [
     "EventUnregister",
     # user32.dll (XP+ / Vista+)
     "PrintWindow",
+    # comctl32.dll (XP/Vista v6+ only)
+    "TaskDialog",
+    "TaskDialogIndirect",
+    "SetWindowSubclass",
+    "DefSubclassProc",
+    "RemoveWindowSubclass",
+    "LoadIconMetric",
+    "LoadIconWithScaleDown",
     # iphlpapi.dll (XP SP2+ / Vista+)
     "GetExtendedTcpTable",
     "GetExtendedUdpTable",

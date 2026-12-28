@@ -18,7 +18,11 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "0.1.0-m4 (i686-nt5.0)"
+#define AGENT_VERSION "0.1.0-m5 (i686-nt5.0)"
+
+const char *nt_session_version(void) {
+    return AGENT_VERSION;
+}
 
 static int combined_restore_cb(const char *kind,
                                const char *target_path,
@@ -32,10 +36,10 @@ static int combined_restore_cb(const char *kind,
     return nt_fs_restore_cb(target_path, before_existed, blob_data, blob_len, ctx);
 }
 
-typedef struct AgentState {
+struct NtAgentSession {
     NtConfig *cfg;
     const NtOsCaps *caps;
-    NtConsoleUI ui;
+    NtAgentCallbacks cbs;
     NtStore *store;
     NtChatHistory hist;
     char session_id[48];
@@ -43,10 +47,39 @@ typedef struct AgentState {
     int user_turn;
     int show_thinking;
     NtUsage total_usage;
-} AgentState;
+};
+
+static void emit_write(NtAgentSession *s, NtColor color, const char *text, size_t len) {
+    if (!s || !text || len == 0) return;
+    if (s->cbs.on_text) {
+        s->cbs.on_text(color, text, len, s->cbs.ctx);
+    }
+}
+
+static void emit_print(NtAgentSession *s, NtColor color, const char *text) {
+    if (!text || !text[0]) return;
+    emit_write(s, color, text, strlen(text));
+}
+
+static void emit_println(NtAgentSession *s, NtColor color, const char *text) {
+    if (text && text[0]) {
+        emit_write(s, color, text, strlen(text));
+    }
+    emit_write(s, color, "\n", 1);
+}
+
+static void emit_status(NtAgentSession *s, const char *text) {
+    if (s && s->cbs.on_status) {
+        s->cbs.on_status(text ? text : "Ready", s->cbs.ctx);
+    }
+}
+
+static int is_cancelled(NtAgentSession *s) {
+    return (s && s->cbs.should_cancel && s->cbs.should_cancel(s->cbs.ctx)) ? 1 : 0;
+}
 
 typedef struct StreamUiCtx {
-    NtConsoleUI *ui;
+    NtAgentSession *sess;
     int show_thinking;
     int in_reasoning;
     int reasoning_mode; /* 0=probing, 1=streaming plain, 2=suppressed opaque, 3=hidden by user */
@@ -61,8 +94,8 @@ static void finish_reasoning_display(StreamUiCtx *sc) {
         if (nt_is_opaque_reasoning(sc->reason_probe.data, sc->reason_probe.len)) {
             sc->reasoning_mode = 2;
         } else {
-            nt_ui_println(sc->ui, NT_COL_DIM, "[thinking]");
-            nt_ui_write(sc->ui, NT_COL_DIM, sc->reason_probe.data, sc->reason_probe.len);
+            emit_println(sc->sess, NT_COL_DIM, "[thinking]");
+            emit_write(sc->sess, NT_COL_DIM, sc->reason_probe.data, sc->reason_probe.len);
             sc->reasoning_mode = 1;
         }
     }
@@ -70,14 +103,14 @@ static void finish_reasoning_display(StreamUiCtx *sc) {
         char note[96];
         snprintf(note, sizeof(note), "[thinking: opaque token, %lu bytes]",
                  (unsigned long)sc->reasoning_bytes);
-        nt_ui_println(sc->ui, NT_COL_DIM, note);
+        emit_println(sc->sess, NT_COL_DIM, note);
     } else if (sc->reasoning_mode == 3) {
         char note[96];
         snprintf(note, sizeof(note), "[thinking: hidden, %lu bytes]",
                  (unsigned long)sc->reasoning_bytes);
-        nt_ui_println(sc->ui, NT_COL_DIM, note);
+        emit_println(sc->sess, NT_COL_DIM, note);
     } else if (sc->reasoning_mode == 1) {
-        nt_ui_println(sc->ui, NT_COL_DEFAULT, "");
+        emit_println(sc->sess, NT_COL_DEFAULT, "");
     }
     sc->in_reasoning = 0;
     nt_sb_free(&sc->reason_probe);
@@ -94,7 +127,7 @@ static void on_stream_reasoning(const char *delta, size_t len, void *ctx) {
     }
     if (sc->reasoning_mode == 2) return;
     if (sc->reasoning_mode == 1) {
-        nt_ui_write(sc->ui, NT_COL_DIM, delta, len);
+        emit_write(sc->sess, NT_COL_DIM, delta, len);
         return;
     }
 
@@ -104,8 +137,8 @@ static void on_stream_reasoning(const char *delta, size_t len, void *ctx) {
             sc->reasoning_mode = 2;
             nt_sb_free(&sc->reason_probe);
         } else {
-            nt_ui_println(sc->ui, NT_COL_DIM, "[thinking]");
-            nt_ui_write(sc->ui, NT_COL_DIM, sc->reason_probe.data, sc->reason_probe.len);
+            emit_println(sc->sess, NT_COL_DIM, "[thinking]");
+            emit_write(sc->sess, NT_COL_DIM, sc->reason_probe.data, sc->reason_probe.len);
             nt_sb_free(&sc->reason_probe);
             sc->reasoning_mode = 1;
         }
@@ -118,7 +151,7 @@ static void on_stream_content(const char *delta, size_t len, void *ctx) {
         finish_reasoning_display(sc);
     }
     sc->in_content = 1;
-    nt_ui_write(sc->ui, NT_COL_BRIGHT, delta, len);
+    emit_write(sc->sess, NT_COL_BRIGHT, delta, len);
 }
 
 static void on_stream_tool_start(size_t index, const char *id, const char *name, void *ctx) {
@@ -128,9 +161,14 @@ static void on_stream_tool_start(size_t index, const char *id, const char *name,
     StreamUiCtx *sc = (StreamUiCtx *)ctx;
     if (sc->in_reasoning) finish_reasoning_display(sc);
     if (sc->in_content) {
-        nt_ui_println(sc->ui, NT_COL_DEFAULT, "");
+        emit_println(sc->sess, NT_COL_DEFAULT, "");
         sc->in_content = 0;
     }
+}
+
+static int on_stream_cancel(void *ctx) {
+    StreamUiCtx *sc = (StreamUiCtx *)ctx;
+    return is_cancelled(sc->sess);
 }
 
 static void make_session_id(char out[48]) {
@@ -153,9 +191,9 @@ static void ensure_db_parent_dir(const char *db_path) {
     }
 }
 
-static void add_system_prompt(AgentState *st) {
-    char *caps_json = nt_os_caps_to_json(st->caps);
-    NtMessage *sys = nt_history_push(&st->hist, "system", 0);
+static void add_system_prompt(NtAgentSession *s) {
+    char *caps_json = nt_os_caps_to_json(s->caps);
+    NtMessage *sys = nt_history_push(&s->hist, "system", 0);
     if (!sys) {
         free(caps_json);
         return;
@@ -174,21 +212,21 @@ static void add_system_prompt(AgentState *st) {
         "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
         "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
-        st->caps->os_name,
-        st->cwd,
-        nt_config_mode_name(st->cfg->approval_mode),
+        s->caps->os_name,
+        s->cwd,
+        nt_config_mode_name(s->cfg->approval_mode),
         caps_json ? caps_json : "{}");
     free(caps_json);
 }
 
-static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const char *res_json) {
+static void print_tool_result_summary(NtAgentSession *s, const char *name, const char *res_json) {
     if (!res_json) {
-        nt_ui_println(ui, NT_COL_RED, "  -> (null result)");
+        emit_println(s, NT_COL_RED, "  -> (null result)");
         return;
     }
     yyjson_doc *doc = yyjson_read(res_json, strlen(res_json), 0);
     if (!doc) {
-        nt_ui_println(ui, NT_COL_DEFAULT, "  -> done");
+        emit_println(s, NT_COL_DEFAULT, "  -> done");
         return;
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
@@ -199,35 +237,35 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
     if (!ok) {
         yyjson_val *ev = yyjson_obj_get(root, "error");
         snprintf(line, sizeof(line), "  -> FAIL: %s", yyjson_is_str(ev) ? yyjson_get_str(ev) : "error");
-        nt_ui_println(ui, NT_COL_RED, line);
+        emit_println(s, NT_COL_RED, line);
     } else if (strcmp(name, "fs_read") == 0) {
         yyjson_val *tl = yyjson_obj_get(root, "total_lines");
         yyjson_val *tr = yyjson_obj_get(root, "truncated");
         snprintf(line, sizeof(line), "  -> OK (%lld lines%s)",
                  yyjson_is_int(tl) ? (long long)yyjson_get_int(tl) : 0LL,
                  (yyjson_is_bool(tr) && yyjson_get_bool(tr)) ? ", truncated" : "");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "fs_edit") == 0) {
         yyjson_val *rp = yyjson_obj_get(root, "replacements");
         yyjson_val *bu = yyjson_obj_get(root, "backed_up");
         snprintf(line, sizeof(line), "  -> OK (%llu edit(s), backup=%s)",
                  yyjson_is_uint(rp) ? (unsigned long long)yyjson_get_uint(rp) : 0ULL,
                  (yyjson_is_bool(bu) && yyjson_get_bool(bu)) ? "yes" : "no");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "fs_write") == 0) {
         yyjson_val *by = yyjson_obj_get(root, "bytes");
         yyjson_val *bu = yyjson_obj_get(root, "backed_up");
         snprintf(line, sizeof(line), "  -> OK (%llu bytes, backup=%s)",
                  yyjson_is_uint(by) ? (unsigned long long)yyjson_get_uint(by) : 0ULL,
                  (yyjson_is_bool(bu) && yyjson_get_bool(bu)) ? "yes" : "no");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "fs_glob") == 0 || strcmp(name, "fs_grep") == 0) {
         yyjson_val *ct = yyjson_obj_get(root, "count");
         yyjson_val *tr = yyjson_obj_get(root, "truncated");
         snprintf(line, sizeof(line), "  -> OK (%lld matches%s)",
                  yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL,
                  (yyjson_is_bool(tr) && yyjson_get_bool(tr)) ? ", truncated" : "");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "proc_exec") == 0) {
         yyjson_val *ec = yyjson_obj_get(root, "exit_code");
         yyjson_val *ov = yyjson_obj_get(root, "output");
@@ -235,7 +273,7 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
         snprintf(line, sizeof(line), "  -> OK (exit=%llu, %lu bytes)",
                  yyjson_is_uint(ec) ? (unsigned long long)yyjson_get_uint(ec) : 0ULL,
                  (unsigned long)olen);
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "reg_query") == 0) {
         yyjson_val *sk = yyjson_obj_get(root, "subkeys");
         yyjson_val *vl = yyjson_obj_get(root, "values");
@@ -247,40 +285,40 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
             yyjson_val *tv = yyjson_obj_get(root, "type");
             snprintf(line, sizeof(line), "  -> OK (%s)", yyjson_is_str(tv) ? yyjson_get_str(tv) : "value");
         }
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "reg_write") == 0) {
         yyjson_val *act = yyjson_obj_get(root, "action");
         yyjson_val *bu = yyjson_obj_get(root, "backed_up");
         snprintf(line, sizeof(line), "  -> OK (%s, backup=%s)",
                  yyjson_is_str(act) ? yyjson_get_str(act) : "write",
                  (yyjson_is_bool(bu) && yyjson_get_bool(bu)) ? "yes" : "no");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "svc_manage") == 0) {
         yyjson_val *ps = yyjson_obj_get(root, "prev_state");
         yyjson_val *ns = yyjson_obj_get(root, "new_state");
         snprintf(line, sizeof(line), "  -> OK (%s -> %s)",
                  yyjson_is_str(ps) ? yyjson_get_str(ps) : "?",
                  yyjson_is_str(ns) ? yyjson_get_str(ns) : "?");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "sys_inspect") == 0) {
         yyjson_val *kd = yyjson_obj_get(root, "kind");
         yyjson_val *ct = yyjson_obj_get(root, "count");
         snprintf(line, sizeof(line), "  -> OK (%s: %lld item(s))",
                  yyjson_is_str(kd) ? yyjson_get_str(kd) : "?",
                  yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "com_inspect") == 0) {
         yyjson_val *src = yyjson_obj_get(root, "source");
         yyjson_val *ct = yyjson_obj_get(root, "count");
         snprintf(line, sizeof(line), "  -> OK (%s: %lld item(s))",
                  yyjson_is_str(src) ? yyjson_get_str(src) : "ROT",
                  yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "com_eval") == 0) {
         yyjson_val *ov = yyjson_obj_get(root, "output");
         size_t olen = yyjson_is_str(ov) ? yyjson_get_len(ov) : 0;
         snprintf(line, sizeof(line), "  -> OK (%lu bytes output)", (unsigned long)olen);
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "win32_ui") == 0) {
         yyjson_val *act = yyjson_obj_get(root, "action");
         yyjson_val *ct = yyjson_obj_get(root, "count");
@@ -292,14 +330,14 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
             snprintf(line, sizeof(line), "  -> OK (%s)",
                      yyjson_is_str(act) ? yyjson_get_str(act) : "done");
         }
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "a11y_tree") == 0) {
         yyjson_val *be = yyjson_obj_get(root, "backend");
         yyjson_val *ct = yyjson_obj_get(root, "count");
         snprintf(line, sizeof(line), "  -> OK (%s: %lld node(s))",
                  yyjson_is_str(be) ? yyjson_get_str(be) : "a11y",
                  yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "screen_capture") == 0) {
         yyjson_val *wv = yyjson_obj_get(root, "width");
         yyjson_val *hv = yyjson_obj_get(root, "height");
@@ -310,48 +348,158 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
                  yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
                  yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
                  (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "input_send") == 0) {
         yyjson_val *act = yyjson_obj_get(root, "action");
         snprintf(line, sizeof(line), "  -> OK (%s)",
                  yyjson_is_str(act) ? yyjson_get_str(act) : "sent");
-        nt_ui_println(ui, NT_COL_GREEN, line);
+        emit_println(s, NT_COL_GREEN, line);
     } else {
-        nt_ui_println(ui, NT_COL_GREEN, "  -> OK");
+        emit_println(s, NT_COL_GREEN, "  -> OK");
     }
     yyjson_doc_free(doc);
 }
 
-static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
-    ++st->user_turn;
-    NtMessage *um = nt_history_push(&st->hist, "user", st->user_turn);
+static void format_caps_text(const NtOsCaps *c, NtStrBuf *out) {
+    if (!c || !out) return;
+    nt_sb_appendf(out,
+        "OS:         %s (NT %u.%u build %u)\n"
+        "Arch:       %s (WoW64: %s)\n"
+        "CPUs / RAM: %u CPU(s), %u MB total (%u MB free)\n"
+        "Privilege:  admin=%s, uac=%s, elevated=%s\n"
+        "Automation: MSAA=%s, UIA=%s, PowerShell=%s\n"
+        "Firewall:   IPSec=%s, AdvFirewall=%s",
+        c->os_name, c->major, c->minor, c->build,
+        c->is_64bit_os ? "64-bit" : "32-bit", c->is_wow64 ? "yes" : "no",
+        c->cpu_count, c->ram_total_mb, c->ram_avail_mb,
+        c->is_admin ? "yes" : "no", c->has_uac ? "yes" : "no", c->is_elevated ? "yes" : "no",
+        c->has_msaa ? "yes" : "no", c->has_uia ? "yes" : "no", c->has_powershell ? "yes" : "no",
+        c->has_ipsec ? "yes" : "no", c->has_advfirewall ? "yes" : "no");
+}
+
+NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtAgentCallbacks *cbs) {
+    if (!cfg || !caps) return NULL;
+    NtAgentSession *s = (NtAgentSession *)calloc(1, sizeof(NtAgentSession));
+    if (!s) return NULL;
+    s->cfg = cfg;
+    s->caps = caps;
+    if (cbs) s->cbs = *cbs;
+    s->show_thinking = 1;
+    nt_history_init(&s->hist);
+    make_session_id(s->session_id);
+    if (nt_fs_get_cwd(s->cwd, sizeof(s->cwd)) != 0) {
+        strcpy(s->cwd, ".");
+    }
+
+    /* Warm up .cmd shims (rg, curl, jq) up front. */
+    nt_proc_ensure_shims(NULL, 0);
+
+    /* Open SQLite session & /undo store. */
+    ensure_db_parent_dir(cfg->db_path);
+    char dberr[256] = {0};
+    s->store = nt_store_open(cfg->db_path, dberr, sizeof(dberr));
+    if (s->store) {
+        nt_store_create_session(s->store, s->session_id, cfg->model, s->cwd, NULL, 0);
+    } else if (dberr[0]) {
+        char warn[300];
+        snprintf(warn, sizeof(warn), "[warn] SQLite store disabled: %s", dberr);
+        emit_println(s, NT_COL_YELLOW, warn);
+    }
+
+    add_system_prompt(s);
+    return s;
+}
+
+void nt_session_destroy(NtAgentSession *s) {
+    if (!s) return;
+    if (s->store) nt_store_close(s->store);
+    nt_history_free(&s->hist);
+    free(s);
+}
+
+void nt_session_set_thinking(NtAgentSession *s, int show) {
+    if (s) s->show_thinking = show ? 1 : 0;
+}
+
+int nt_session_get_thinking(const NtAgentSession *s) {
+    return s ? s->show_thinking : 1;
+}
+
+const char *nt_session_cwd(const NtAgentSession *s) {
+    return s ? s->cwd : ".";
+}
+
+const NtUsage *nt_session_total_usage(const NtAgentSession *s) {
+    return s ? &s->total_usage : NULL;
+}
+
+void nt_session_clear(NtAgentSession *s) {
+    if (!s) return;
+    nt_history_clear(&s->hist);
+    add_system_prompt(s);
+}
+
+int nt_session_undo(NtAgentSession *s, char *summary_out, size_t summary_len) {
+    if (summary_out && summary_len) summary_out[0] = '\0';
+    if (!s || !s->store) {
+        if (summary_out && summary_len) snprintf(summary_out, summary_len, "Undo store unavailable.");
+        return -1;
+    }
+    NtStrBuf sum;
+    nt_sb_init(&sum);
+    int restored = 0;
+    int rc = nt_store_undo_last_turn(s->store, s->session_id,
+                                     combined_restore_cb, (void *)s->caps,
+                                     &sum, &restored);
+    if (summary_out && summary_len) {
+        snprintf(summary_out, summary_len, "%s", sum.data ? sum.data : "Nothing to undo.");
+    }
+    nt_sb_free(&sum);
+    return rc;
+}
+
+int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) {
+    if (!s || !prompt) return -1;
+    ++s->user_turn;
+    NtMessage *um = nt_history_push(&s->hist, "user", s->user_turn);
     if (!um) return -1;
     nt_sb_append_str(&um->content, prompt);
-    if (st->store) {
-        nt_store_log_message(st->store, st->session_id, st->user_turn, "user", prompt, NULL);
+    if (s->store) {
+        nt_store_log_message(s->store, s->session_id, s->user_turn, "user", prompt, NULL);
     }
 
     NtToolExecCtx tctx;
     memset(&tctx, 0, sizeof(tctx));
-    tctx.store = st->store;
-    tctx.session_id = st->session_id;
-    tctx.turn_id = st->user_turn;
+    tctx.store = s->store;
+    tctx.session_id = s->session_id;
+    tctx.turn_id = s->user_turn;
     tctx.mutation_seq = 0;
-    tctx.caps = st->caps;
+    tctx.caps = s->caps;
     nt_sb_init(&tctx.attached_image_url);
 
     int allow_turn = 0;
-    for (int step = 0; step < st->cfg->max_turns; ++step) {
+    int stopped = 0;
+    for (int step = 0; step < s->cfg->max_turns; ++step) {
+        if (is_cancelled(s)) {
+            emit_println(s, NT_COL_YELLOW, "[stopped by user]");
+            stopped = 1;
+            break;
+        }
+
+        emit_status(s, "Thinking...");
+
         StreamUiCtx sc;
         memset(&sc, 0, sizeof(sc));
-        sc.ui = &st->ui;
-        sc.show_thinking = st->show_thinking;
+        sc.sess = s;
+        sc.show_thinking = s->show_thinking;
         nt_sb_init(&sc.reason_probe);
 
         NtStreamCallbacks cbs;
+        memset(&cbs, 0, sizeof(cbs));
         cbs.on_reasoning = on_stream_reasoning;
         cbs.on_content = on_stream_content;
         cbs.on_tool_start = on_stream_tool_start;
+        cbs.should_cancel = on_stream_cancel;
         cbs.ctx = &sc;
 
         NtMessage reply;
@@ -361,52 +509,64 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         char finish_reason[32] = {0};
         char err[512] = {0};
 
-        int rc = nt_llm_chat_stream(st->cfg, st->session_id, &st->hist, st->user_turn,
+        int rc = nt_llm_chat_stream(s->cfg, s->session_id, &s->hist, s->user_turn,
                                     nt_tools_schema_json(), &cbs,
                                     &reply, &usage, finish_reason, sizeof(finish_reason),
                                     err, sizeof(err));
         if (sc.in_reasoning) finish_reasoning_display(&sc);
         nt_sb_free(&sc.reason_probe);
         if (sc.in_content) {
-            nt_ui_println(&st->ui, NT_COL_DEFAULT, "");
+            emit_println(s, NT_COL_DEFAULT, "");
         }
         if (rc != 0) {
+            if (is_cancelled(s)) {
+                emit_println(s, NT_COL_YELLOW, "[stopped by user]");
+                nt_message_free(&reply);
+                nt_sb_free(&tctx.attached_image_url);
+                emit_status(s, "Ready");
+                return 0;
+            }
             char msg[560];
             snprintf(msg, sizeof(msg), "[ERROR] %s", err[0] ? err : "request failed");
-            nt_ui_println(&st->ui, NT_COL_RED, msg);
+            emit_println(s, NT_COL_RED, msg);
             nt_message_free(&reply);
             nt_sb_free(&tctx.attached_image_url);
+            emit_status(s, "Error");
             return -1;
         }
 
         if (usage.has_usage) {
-            st->total_usage.has_usage = 1;
-            st->total_usage.prompt_tokens += usage.prompt_tokens;
-            st->total_usage.completion_tokens += usage.completion_tokens;
-            st->total_usage.total_tokens += usage.total_tokens;
-            st->total_usage.cached_tokens += usage.cached_tokens;
-            st->total_usage.reasoning_tokens += usage.reasoning_tokens;
-            nt_ui_usage_line(&st->ui, &usage);
+            s->total_usage.has_usage = 1;
+            s->total_usage.prompt_tokens += usage.prompt_tokens;
+            s->total_usage.completion_tokens += usage.completion_tokens;
+            s->total_usage.total_tokens += usage.total_tokens;
+            s->total_usage.cached_tokens += usage.cached_tokens;
+            s->total_usage.reasoning_tokens += usage.reasoning_tokens;
+            if (s->cbs.on_usage) {
+                s->cbs.on_usage(&usage, s->cbs.ctx);
+            }
         }
 
         /* Append assistant message to history (preserving reasoning_content & tool_calls). */
-        NtMessage *slot = nt_history_push(&st->hist, "assistant", st->user_turn);
+        NtMessage *slot = nt_history_push(&s->hist, "assistant", s->user_turn);
         if (!slot) {
             nt_message_free(&reply);
             nt_sb_free(&tctx.attached_image_url);
+            emit_status(s, "Ready");
             return -1;
         }
         nt_message_free(slot);
         *slot = reply;
-        slot->user_turn_idx = st->user_turn;
+        slot->user_turn_idx = s->user_turn;
 
-        if (st->store) {
-            nt_store_log_message(st->store, st->session_id, st->user_turn, "assistant",
+        if (s->store) {
+            nt_store_log_message(s->store, s->session_id, s->user_turn, "assistant",
                                  slot->content.data, slot->reasoning_content.data);
         }
 
         if (slot->tool_call_count == 0) {
             nt_sb_free(&tctx.attached_image_url);
+            emit_status(s, "Ready");
             return 0;
         }
 
@@ -423,37 +583,61 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         }
 
         for (size_t i = 0; i < ncalls; ++i) {
+            if (stopped || is_cancelled(s)) {
+                if (!stopped) {
+                    emit_println(s, NT_COL_YELLOW, "[stopped by user]");
+                    stopped = 1;
+                }
+                const char *stop_json = "{\"ok\":false,\"error\":\"stopped by user\"}";
+                NtMessage *tm = nt_history_push(&s->hist, "tool", s->user_turn);
+                if (tm) {
+                    snprintf(tm->tool_call_id, sizeof(tm->tool_call_id), "%s", ids[i]);
+                    nt_sb_append_str(&tm->content, stop_json);
+                }
+                if (s->store) {
+                    nt_store_log_message(s->store, s->session_id, s->user_turn, "tool", stop_json, NULL);
+                }
+                continue;
+            }
+
+            char stbuf[160];
+            snprintf(stbuf, sizeof(stbuf), "Running %s...", names[i] ? names[i] : "tool");
+            emit_status(s, stbuf);
+
             char header[256];
             snprintf(header, sizeof(header), "[tool] %s", names[i]);
-            nt_ui_print(&st->ui, NT_COL_YELLOW, header);
+            emit_print(s, NT_COL_YELLOW, header);
             if (args[i] && args[i][0]) {
                 size_t pl = strlen(args[i]);
                 if (pl > 140) pl = 140;
-                nt_ui_print(&st->ui, NT_COL_DIM, " ");
-                nt_ui_write(&st->ui, NT_COL_DIM, args[i], pl);
-                if (strlen(args[i]) > 140) nt_ui_print(&st->ui, NT_COL_DIM, "...");
+                emit_print(s, NT_COL_DIM, " ");
+                emit_write(s, NT_COL_DIM, args[i], pl);
+                if (strlen(args[i]) > 140) emit_print(s, NT_COL_DIM, "...");
             }
-            nt_ui_println(&st->ui, NT_COL_DEFAULT, "");
+            emit_println(s, NT_COL_DEFAULT, "");
 
             char reason[160] = {0};
-            NtPolicyDecision dec = nt_policy_check(st->cfg, st->cwd, names[i], args[i], reason, sizeof(reason));
+            NtPolicyDecision dec = nt_policy_check(s->cfg, s->cwd, names[i], args[i], reason, sizeof(reason));
             if (dec == NT_DECISION_ASK && allow_turn) {
                 dec = NT_DECISION_ALLOW;
             }
             if (dec == NT_DECISION_ASK) {
-                if (!interactive) {
+                if (!interactive || !s->cbs.on_ask_approval) {
                     dec = NT_DECISION_DENY;
                     snprintf(reason, sizeof(reason), "denied in non-interactive confirm mode (use --mode cowboy or --trust-cwd)");
                 } else {
-                    NtApprovalReply ar = nt_ui_ask_approval(&st->ui, names[i], args[i], reason);
+                    NtApprovalReply ar = s->cbs.on_ask_approval(names[i], args[i], reason, s->cbs.ctx);
                     if (ar == NT_REPLY_YES) {
                         dec = NT_DECISION_ALLOW;
                     } else if (ar == NT_REPLY_ALLOW_TURN) {
                         allow_turn = 1;
                         dec = NT_DECISION_ALLOW;
                     } else if (ar == NT_REPLY_COWBOY) {
-                        st->cfg->approval_mode = NT_APPROVAL_COWBOY;
-                        nt_ui_println(&st->ui, NT_COL_MAGENTA, "Switched to cowboy mode (all mutations auto-approved, /undo still active).");
+                        s->cfg->approval_mode = NT_APPROVAL_COWBOY;
+                        if (s->cbs.on_mode_changed) {
+                            s->cbs.on_mode_changed(s->cfg->approval_mode, s->cbs.ctx);
+                        }
+                        emit_println(s, NT_COL_MAGENTA, "Switched to cowboy mode (all mutations auto-approved, /undo still active).");
                         dec = NT_DECISION_ALLOW;
                     } else {
                         dec = NT_DECISION_DENY;
@@ -475,15 +659,15 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
                 result_json = nt_tools_execute(&tctx, names[i], args[i]);
             }
 
-            print_tool_result_summary(&st->ui, names[i], result_json);
+            print_tool_result_summary(s, names[i], result_json);
 
-            NtMessage *tm = nt_history_push(&st->hist, "tool", st->user_turn);
+            NtMessage *tm = nt_history_push(&s->hist, "tool", s->user_turn);
             if (tm) {
                 snprintf(tm->tool_call_id, sizeof(tm->tool_call_id), "%s", ids[i]);
                 nt_sb_append_str(&tm->content, result_json ? result_json : "{\"ok\":false}");
             }
-            if (st->store) {
-                nt_store_log_message(st->store, st->session_id, st->user_turn, "tool", result_json, NULL);
+            if (s->store) {
+                nt_store_log_message(s->store, s->session_id, s->user_turn, "tool", result_json, NULL);
             }
             free(result_json);
         }
@@ -497,9 +681,13 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         free(names);
         free(args);
 
+        if (stopped) {
+            break;
+        }
+
         /* If screen_capture produced a PNG data URL, attach it as a multimodal user turn. */
         if (tctx.attached_image_url.len > 0) {
-            NtMessage *imgm = nt_history_push(&st->hist, "user", st->user_turn);
+            NtMessage *imgm = nt_history_push(&s->hist, "user", s->user_turn);
             if (imgm) {
                 nt_sb_append_str(&imgm->content,
                                  tctx.attached_image_label[0] ? tctx.attached_image_label : "Attached screenshot.");
@@ -511,16 +699,20 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
     }
 
     nt_sb_free(&tctx.attached_image_url);
-    nt_ui_println(&st->ui, NT_COL_RED, "[ERROR] reached max_turns limit without final response");
+    emit_status(s, "Ready");
+    if (stopped) return 0;
+
+    emit_println(s, NT_COL_RED, "[ERROR] reached max_turns limit without final response");
     return -1;
 }
 
-static int handle_slash_command(AgentState *st, const char *line) {
+int nt_session_handle_slash(NtAgentSession *s, const char *line) {
+    if (!s || !line) return 0;
     if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0 || strcmp(line, "/q") == 0) {
         return 1; /* exit REPL */
     }
     if (strcmp(line, "/help") == 0) {
-        nt_ui_println(&st->ui, NT_COL_CYAN,
+        emit_println(s, NT_COL_CYAN,
             "Commands:\n"
             "  /help                  Show this help\n"
             "  /caps                  Show detected OS capabilities\n"
@@ -535,122 +727,123 @@ static int handle_slash_command(AgentState *st, const char *line) {
         return 0;
     }
     if (strcmp(line, "/caps") == 0) {
-        nt_os_caps_print(st->caps, stdout);
+        NtStrBuf buf;
+        nt_sb_init(&buf);
+        format_caps_text(s->caps, &buf);
+        emit_println(s, NT_COL_CYAN, buf.data ? buf.data : "");
+        nt_sb_free(&buf);
         return 0;
     }
     if (strncmp(line, "/mode ", 6) == 0) {
         NtApprovalMode m;
         if (nt_config_parse_mode(line + 6, &m) == 0) {
-            st->cfg->approval_mode = m;
+            s->cfg->approval_mode = m;
+            if (s->cbs.on_mode_changed) {
+                s->cbs.on_mode_changed(m, s->cbs.ctx);
+            }
             char msg[96];
             snprintf(msg, sizeof(msg), "Approval mode: %s", nt_config_mode_name(m));
-            nt_ui_println(&st->ui, NT_COL_GREEN, msg);
+            emit_println(s, NT_COL_GREEN, msg);
         } else {
-            nt_ui_println(&st->ui, NT_COL_RED, "Invalid mode. Use audit, confirm, or cowboy.");
+            emit_println(s, NT_COL_RED, "Invalid mode. Use audit, confirm, or cowboy.");
         }
         return 0;
     }
     if (strncmp(line, "/model ", 7) == 0) {
-        snprintf(st->cfg->model, sizeof(st->cfg->model), "%s", line + 7);
+        snprintf(s->cfg->model, sizeof(s->cfg->model), "%s", line + 7);
         char msg[160];
-        snprintf(msg, sizeof(msg), "Model: %s", st->cfg->model);
-        nt_ui_println(&st->ui, NT_COL_GREEN, msg);
+        snprintf(msg, sizeof(msg), "Model: %s", s->cfg->model);
+        emit_println(s, NT_COL_GREEN, msg);
         return 0;
     }
     if (strncmp(line, "/effort ", 8) == 0) {
         const char *ef = line + 8;
         if (nt_stricmp(ef, "none") == 0 || nt_stricmp(ef, "off") == 0) {
-            st->cfg->reasoning_effort[0] = '\0';
+            s->cfg->reasoning_effort[0] = '\0';
         } else {
-            snprintf(st->cfg->reasoning_effort, sizeof(st->cfg->reasoning_effort), "%s", ef);
+            snprintf(s->cfg->reasoning_effort, sizeof(s->cfg->reasoning_effort), "%s", ef);
         }
         char msg[96];
         snprintf(msg, sizeof(msg), "reasoning_effort: %s",
-                 st->cfg->reasoning_effort[0] ? st->cfg->reasoning_effort : "(omitted)");
-        nt_ui_println(&st->ui, NT_COL_GREEN, msg);
+                 s->cfg->reasoning_effort[0] ? s->cfg->reasoning_effort : "(omitted)");
+        emit_println(s, NT_COL_GREEN, msg);
         return 0;
     }
     if (strcmp(line, "/thinking") == 0) {
-        st->show_thinking = !st->show_thinking;
-        nt_ui_println(&st->ui, NT_COL_GREEN,
-                      st->show_thinking ? "Thinking display: on" : "Thinking display: hidden");
+        s->show_thinking = !s->show_thinking;
+        emit_println(s, NT_COL_GREEN,
+                     s->show_thinking ? "Thinking display: on" : "Thinking display: hidden");
         return 0;
     }
     if (strcmp(line, "/undo") == 0) {
-        if (!st->store) {
-            nt_ui_println(&st->ui, NT_COL_RED, "Undo store unavailable.");
-            return 0;
-        }
-        NtStrBuf sum;
-        nt_sb_init(&sum);
-        int restored = 0;
-        int rc = nt_store_undo_last_turn(st->store, st->session_id,
-                                         combined_restore_cb, (void *)st->caps,
-                                         &sum, &restored);
-        nt_ui_println(&st->ui, rc == 0 ? NT_COL_GREEN : NT_COL_RED, sum.data ? sum.data : "Nothing to undo.");
-        nt_sb_free(&sum);
+        char sum[512];
+        int rc = nt_session_undo(s, sum, sizeof(sum));
+        emit_println(s, rc == 0 ? NT_COL_GREEN : NT_COL_RED, sum[0] ? sum : "Nothing to undo.");
         return 0;
     }
     if (strcmp(line, "/usage") == 0) {
-        if (!st->total_usage.has_usage) {
-            nt_ui_println(&st->ui, NT_COL_DIM, "No usage reported yet.");
-        } else {
-            nt_ui_usage_line(&st->ui, &st->total_usage);
+        if (!s->total_usage.has_usage) {
+            emit_println(s, NT_COL_DIM, "No usage reported yet.");
+        } else if (s->cbs.on_usage) {
+            s->cbs.on_usage(&s->total_usage, s->cbs.ctx);
         }
         return 0;
     }
     if (strcmp(line, "/clear") == 0) {
-        nt_history_clear(&st->hist);
-        add_system_prompt(st);
-        nt_ui_println(&st->ui, NT_COL_GREEN, "Conversation cleared.");
+        nt_session_clear(s);
+        emit_println(s, NT_COL_GREEN, "Conversation cleared.");
         return 0;
     }
 
-    nt_ui_println(&st->ui, NT_COL_RED, "Unknown command. Type /help.");
+    emit_println(s, NT_COL_RED, "Unknown command. Type /help.");
     return 0;
 }
 
+/* --- Console REPL wrapper --- */
+
+static void console_on_text(NtColor color, const char *text, size_t len, void *ctx) {
+    nt_ui_write((NtConsoleUI *)ctx, color, text, len);
+}
+
+static void console_on_usage(const NtUsage *u, void *ctx) {
+    nt_ui_usage_line((NtConsoleUI *)ctx, u);
+}
+
+static NtApprovalReply console_on_ask_approval(const char *tool_name,
+                                               const char *args_preview,
+                                               const char *reason,
+                                               void *ctx) {
+    return nt_ui_ask_approval((NtConsoleUI *)ctx, tool_name, args_preview, reason);
+}
+
 int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_prompt) {
-    AgentState st;
-    memset(&st, 0, sizeof(st));
-    st.cfg = cfg;
-    st.caps = caps;
-    st.show_thinking = 1;
-    nt_ui_init(&st.ui, cfg->plain_ui);
-    nt_history_init(&st.hist);
-    make_session_id(st.session_id);
-    if (nt_fs_get_cwd(st.cwd, sizeof(st.cwd)) != 0) {
-        strcpy(st.cwd, ".");
+    NtConsoleUI ui;
+    nt_ui_init(&ui, cfg->plain_ui);
+
+    NtAgentCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_text = console_on_text;
+    cbs.on_usage = console_on_usage;
+    cbs.on_ask_approval = console_on_ask_approval;
+    cbs.ctx = &ui;
+
+    NtAgentSession *s = nt_session_create(cfg, caps, &cbs);
+    if (!s) {
+        nt_ui_println(&ui, NT_COL_RED, "[ERROR] failed to initialize agent session");
+        return 1;
     }
-
-    /* Warm up .cmd shims (rg, curl, jq) up front. */
-    nt_proc_ensure_shims(NULL, 0);
-
-    /* Open SQLite session & /undo store. */
-    ensure_db_parent_dir(cfg->db_path);
-    char dberr[256] = {0};
-    st.store = nt_store_open(cfg->db_path, dberr, sizeof(dberr));
-    if (st.store) {
-        nt_store_create_session(st.store, st.session_id, cfg->model, st.cwd, NULL, 0);
-    } else if (!one_shot_prompt) {
-        char warn[300];
-        snprintf(warn, sizeof(warn), "[warn] SQLite store disabled: %s", dberr);
-        nt_ui_println(&st.ui, NT_COL_YELLOW, warn);
-    }
-
-    add_system_prompt(&st);
 
     int exit_code = 0;
     if (one_shot_prompt) {
-        int rc = run_user_turn(&st, one_shot_prompt, 0);
+        int rc = nt_session_run_turn(s, one_shot_prompt, 0);
         exit_code = (rc == 0) ? 0 : 1;
     } else {
-        nt_ui_set_title(&st.ui, "NTcode");
-        nt_ui_banner(&st.ui, AGENT_VERSION, caps, cfg);
+        nt_ui_set_title(&ui, "NTcode");
+        nt_ui_banner(&ui, AGENT_VERSION, caps, cfg);
         for (;;) {
-            char *line = nt_ui_read_line(&st.ui, "\nntcode> ");
+            char *line = nt_ui_read_line(&ui, "\nntcode> ");
             if (!line) {
-                nt_ui_println(&st.ui, NT_COL_DEFAULT, "");
+                nt_ui_println(&ui, NT_COL_DEFAULT, "");
                 break;
             }
             const char *p = line;
@@ -660,17 +853,16 @@ int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_promp
                 continue;
             }
             if (*p == '/') {
-                int stop = handle_slash_command(&st, p);
+                int stop = nt_session_handle_slash(s, p);
                 free(line);
                 if (stop) break;
                 continue;
             }
-            run_user_turn(&st, p, st.ui.is_console_in);
+            nt_session_run_turn(s, p, ui.is_console_in);
             free(line);
         }
     }
 
-    if (st.store) nt_store_close(st.store);
-    nt_history_free(&st.hist);
+    nt_session_destroy(s);
     return exit_code;
 }

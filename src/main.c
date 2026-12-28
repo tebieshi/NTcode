@@ -13,15 +13,17 @@
 #include "net/tls_sock.h"
 #include "platform/os_caps.h"
 #include "platform/utf.h"
+#include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "0.1.0-m4 (i686-nt5.0)"
+#define NTCODE_VERSION "0.1.0-m5 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
             "NTcode %s — Native AI coding harness for Windows 2000 SP4 - Windows 7\n\n"
             "Usage:\n"
             "  ntcode [options]                          Start interactive chat/coding session\n"
+            "  ntcode --gui [options]                    Launch native Windows 2000 GUI\n"
             "  ntcode [options] -p \"<prompt>\"            Run one-shot prompt\n"
             "  ntcode --init-config [path]               Write starter ntcode.json\n"
             "  ntcode --caps [--json]                    Print OS capabilities\n"
@@ -37,6 +39,7 @@ static void print_usage(FILE *out) {
             "  --mode <audit|confirm|cowboy>\n"
             "  --trust-cwd                Auto-allow edits inside current directory\n"
             "  --plain                    Disable Win32 console colors\n"
+            "  --keep-console             Keep console attached when using --gui\n"
             "  --no-verify-tls            Disable TLS certificate verification\n",
             NTCODE_VERSION);
 }
@@ -332,6 +335,8 @@ int main(int argc, char **argv) {
     int cli_trust_cwd = -1;
     int cli_plain = -1;
     int cli_verify_tls = -1;
+    int cli_gui = 0;
+    int cli_keep_console = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -352,6 +357,10 @@ int main(int argc, char **argv) {
             cli_trust_cwd = 1;
         } else if (strcmp(argv[i], "--plain") == 0) {
             cli_plain = 1;
+        } else if (strcmp(argv[i], "--gui") == 0) {
+            cli_gui = 1;
+        } else if (strcmp(argv[i], "--keep-console") == 0) {
+            cli_keep_console = 1;
         } else if (strcmp(argv[i], "--no-verify-tls") == 0) {
             cli_verify_tls = 0;
         } else {
@@ -391,7 +400,9 @@ int main(int argc, char **argv) {
     NtOsCaps caps;
     nt_os_caps_probe(&caps);
 
-    int rc = nt_agent_run(&cfg, &caps, one_shot);
+    int rc = cli_gui
+        ? nt_gui_run(&cfg, &caps, cli_keep_console)
+        : nt_agent_run(&cfg, &caps, one_shot);
     nt_net_cleanup();
     nt_config_free(&cfg);
     return rc;

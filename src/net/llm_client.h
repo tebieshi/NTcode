@@ -69,6 +69,7 @@ typedef struct NtStreamCallbacks {
     NtStreamTextCb on_reasoning;
     NtStreamTextCb on_content;
     NtStreamToolStartCb on_tool_start;
+    int (*should_cancel)(void *ctx);
     void *ctx;
 } NtStreamCallbacks;
 
