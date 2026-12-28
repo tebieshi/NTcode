@@ -15,9 +15,22 @@
 #include "net/llm_client.h"
 #include "platform/console_ui.h"
 #include "tools/fs_tools.h"
+#include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "0.1.0-m1 (i686-nt5.0)"
+#define AGENT_VERSION "0.1.0-m2 (i686-nt5.0)"
+
+static int combined_restore_cb(const char *kind,
+                               const char *target_path,
+                               int before_existed,
+                               const void *blob_data,
+                               size_t blob_len,
+                               void *ctx) {
+    if (kind && strncmp(kind, "reg_", 4) == 0) {
+        return nt_reg_restore_cb(target_path, before_existed, blob_data, blob_len, ctx);
+    }
+    return nt_fs_restore_cb(target_path, before_existed, blob_data, blob_len, ctx);
+}
 
 typedef struct AgentState {
     NtConfig *cfg;
@@ -100,8 +113,10 @@ static void add_system_prompt(AgentState *st) {
         "Approval mode: %s\n\n"
         "Environment capabilities (OsCaps):\n%s\n\n"
         "Guidelines:\n"
-        "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep) over cmd.exe one-liners.\n"
-        "- All fs_edit/fs_write mutations are automatically backed up to SQLite for /undo.\n"
+        "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect) over cmd.exe one-liners.\n"
+        "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo.\n"
+        "- fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
+        "- Use sys_inspect(kind='services'|'ports'|'processes'|'wmi') to inspect OS state and harden services/registry safely.\n"
         "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
         "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
@@ -166,6 +181,39 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
         snprintf(line, sizeof(line), "  -> OK (exit=%llu, %lu bytes)",
                  yyjson_is_uint(ec) ? (unsigned long long)yyjson_get_uint(ec) : 0ULL,
                  (unsigned long)olen);
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "reg_query") == 0) {
+        yyjson_val *sk = yyjson_obj_get(root, "subkeys");
+        yyjson_val *vl = yyjson_obj_get(root, "values");
+        if (yyjson_is_arr(sk) || yyjson_is_arr(vl)) {
+            snprintf(line, sizeof(line), "  -> OK (%lu subkeys, %lu values)",
+                     (unsigned long)(yyjson_is_arr(sk) ? yyjson_arr_size(sk) : 0),
+                     (unsigned long)(yyjson_is_arr(vl) ? yyjson_arr_size(vl) : 0));
+        } else {
+            yyjson_val *tv = yyjson_obj_get(root, "type");
+            snprintf(line, sizeof(line), "  -> OK (%s)", yyjson_is_str(tv) ? yyjson_get_str(tv) : "value");
+        }
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "reg_write") == 0) {
+        yyjson_val *act = yyjson_obj_get(root, "action");
+        yyjson_val *bu = yyjson_obj_get(root, "backed_up");
+        snprintf(line, sizeof(line), "  -> OK (%s, backup=%s)",
+                 yyjson_is_str(act) ? yyjson_get_str(act) : "write",
+                 (yyjson_is_bool(bu) && yyjson_get_bool(bu)) ? "yes" : "no");
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "svc_manage") == 0) {
+        yyjson_val *ps = yyjson_obj_get(root, "prev_state");
+        yyjson_val *ns = yyjson_obj_get(root, "new_state");
+        snprintf(line, sizeof(line), "  -> OK (%s -> %s)",
+                 yyjson_is_str(ps) ? yyjson_get_str(ps) : "?",
+                 yyjson_is_str(ns) ? yyjson_get_str(ns) : "?");
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "sys_inspect") == 0) {
+        yyjson_val *kd = yyjson_obj_get(root, "kind");
+        yyjson_val *ct = yyjson_obj_get(root, "count");
+        snprintf(line, sizeof(line), "  -> OK (%s: %lld item(s))",
+                 yyjson_is_str(kd) ? yyjson_get_str(kd) : "?",
+                 yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
         nt_ui_println(ui, NT_COL_GREEN, line);
     } else {
         nt_ui_println(ui, NT_COL_GREEN, "  -> OK");
@@ -406,7 +454,9 @@ static int handle_slash_command(AgentState *st, const char *line) {
         NtStrBuf sum;
         nt_sb_init(&sum);
         int restored = 0;
-        int rc = nt_store_undo_last_turn(st->store, st->session_id, nt_fs_restore_cb, NULL, &sum, &restored);
+        int rc = nt_store_undo_last_turn(st->store, st->session_id,
+                                         combined_restore_cb, (void *)st->caps,
+                                         &sum, &restored);
         nt_ui_println(&st->ui, rc == 0 ? NT_COL_GREEN : NT_COL_RED, sum.data ? sum.data : "Nothing to undo.");
         nt_sb_free(&sum);
         return 0;

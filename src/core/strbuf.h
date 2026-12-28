@@ -35,6 +35,9 @@ int   nt_strnicmp(const char *a, const char *b, size_t n);
 void nt_sha256_raw(const void *data, size_t len, uint8_t out[32]);
 void nt_sha256_hex(const void *data, size_t len, char out_hex[65]);
 
+/* Normalize line endings: when to_crlf != 0 converts bare LF -> CRLF without doubling CRLF. */
+int nt_normalize_line_endings(const char *src, size_t src_len, int to_crlf, NtStrBuf *out);
+
 #ifdef __cplusplus
 }
 #endif

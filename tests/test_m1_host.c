@@ -165,22 +165,41 @@ static int test_chunked_sse_parallel_tools(void) {
 
 typedef struct FakeRestoreRec {
     int count;
-    char paths[4][64];
-    int existed[4];
-    char contents[4][64];
+    char kinds[6][24];
+    char paths[6][64];
+    int existed[6];
+    char contents[6][128];
 } FakeRestoreRec;
 
-static int fake_restore(const char *path, int before_existed, const void *data, size_t len, void *ctx) {
+static int fake_restore(const char *kind, const char *path, int before_existed, const void *data, size_t len, void *ctx) {
     FakeRestoreRec *fr = (FakeRestoreRec *)ctx;
     int i = fr->count++;
+    snprintf(fr->kinds[i], sizeof(fr->kinds[i]), "%s", kind ? kind : "");
     snprintf(fr->paths[i], sizeof(fr->paths[i]), "%s", path);
     fr->existed[i] = before_existed;
-    if (before_existed && data && len < 64) {
+    if (data && len > 0 && len < 128) {
         memcpy(fr->contents[i], data, len);
         fr->contents[i][len] = '\0';
     } else {
         fr->contents[i][0] = '\0';
     }
+    return 0;
+}
+
+static int test_line_endings(void) {
+    NtStrBuf out;
+    nt_sb_init(&out);
+    const char *s1 = "Hello, world!\nLine 2\r\nLine 3\n";
+    CHECK(nt_normalize_line_endings(s1, strlen(s1), 1, &out) == 0, "crlf norm");
+    CHECK(strcmp(out.data, "Hello, world!\r\nLine 2\r\nLine 3\r\n") == 0, "bare LF->CRLF without doubling CRLF");
+
+    nt_sb_clear(&out);
+    const char *s2 = "a\nb\r\nc";
+    CHECK(nt_normalize_line_endings(s2, strlen(s2), 0, &out) == 0, "lf passthrough");
+    CHECK(strcmp(out.data, "a\nb\r\nc") == 0, "lf mode preserves verbatim bytes");
+
+    nt_sb_free(&out);
+    printf("[PASS] line_endings\n");
     return 0;
 }
 
@@ -197,6 +216,12 @@ static int test_store_undo(void) {
                                         1, "v1", 2, "v2", 2, &backed) == 0 && backed, "mut 2a");
     CHECK(nt_store_record_file_mutation(st, "s1", 2, 1, "fs_write", "C:\\proj\\new.txt",
                                         0, NULL, 0, "created", 7, &backed) == 0 && backed, "mut 2b");
+    CHECK(nt_store_record_reg_mutation(st, "s1", 2, 2, "reg_write", "HKLM\\Test [Val]",
+                                       1, "{\"root\":\"HKLM\",\"type\":4,\"data_hex\":\"01000000\"}", "updated") == 0,
+          "mut 2c reg restore");
+    CHECK(nt_store_record_reg_mutation(st, "s1", 2, 3, "reg_write", "HKLM\\Test [NewVal]",
+                                       0, "{\"root\":\"HKLM\",\"value\":\"NewVal\"}", "created") == 0,
+          "mut 2d reg delete");
     CHECK(nt_store_undo_turn_count(st, "s1") == 2, "expected 2 undoable turns");
 
     FakeRestoreRec fr;
@@ -205,9 +230,13 @@ static int test_store_undo(void) {
     nt_sb_init(&sum);
     int restored = 0;
     CHECK(nt_store_undo_last_turn(st, "s1", fake_restore, &fr, &sum, &restored) == 0, "undo turn 2");
-    CHECK(restored == 2 && fr.count == 2, "expected 2 restored in turn 2");
-    CHECK(strcmp(fr.paths[0], "C:\\proj\\new.txt") == 0 && fr.existed[0] == 0, "reverse seq 1 delete");
-    CHECK(strcmp(fr.paths[1], "C:\\proj\\b.txt") == 0 && fr.existed[1] == 1 && strcmp(fr.contents[1], "v1") == 0,
+    CHECK(restored == 4 && fr.count == 4, "expected 4 restored in turn 2");
+    CHECK(strcmp(fr.kinds[0], "reg_write") == 0 && fr.existed[0] == 0 && strcmp(fr.paths[0], "HKLM\\Test [NewVal]") == 0,
+          "reverse seq 3 reg delete");
+    CHECK(strcmp(fr.kinds[1], "reg_write") == 0 && fr.existed[1] == 1 && strstr(fr.contents[1], "01000000") != NULL,
+          "reverse seq 2 reg restore");
+    CHECK(strcmp(fr.paths[2], "C:\\proj\\new.txt") == 0 && fr.existed[2] == 0, "reverse seq 1 delete");
+    CHECK(strcmp(fr.paths[3], "C:\\proj\\b.txt") == 0 && fr.existed[3] == 1 && strcmp(fr.contents[3], "v1") == 0,
           "reverse seq 0 restore");
     CHECK(nt_store_undo_turn_count(st, "s1") == 1, "expected 1 turn left");
 
@@ -226,8 +255,16 @@ static int test_policy(void) {
     cfg.approval_mode = NT_APPROVAL_AUDIT;
     CHECK(nt_policy_check(&cfg, "C:\\proj", "fs_read", "{\"path\":\"a.c\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
           "fs_read in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "reg_query", "{\"key\":\"HKLM\\\\SOFTWARE\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "reg_query in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "sys_inspect", "{\"kind\":\"ports\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "sys_inspect in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "fs_write", "{\"path\":\"a.c\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
           "fs_write denied in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "reg_write", "{\"key\":\"HKCU\\\\Test\",\"value\":\"x\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "reg_write denied in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "svc_manage", "{\"name\":\"Messenger\",\"action\":\"stop\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "svc_manage denied in audit");
 
     /* Confirm mode rules. */
     cfg.approval_mode = NT_APPROVAL_CONFIRM;
@@ -236,6 +273,11 @@ static int test_policy(void) {
           "trust_cwd edit inside cwd");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "fs_edit", "{\"path\":\"C:\\\\WINNT\\\\System32\\\\drivers\\\\etc\\\\hosts\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
           "WINNT path must ask");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "reg_write", "{\"key\":\"HKLM\\\\SYSTEM\\\\CurrentControlSet\\\\Control\\\\Lsa\",\"value\":\"RestrictAnonymous\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "sensitive reg_write must ask");
+    CHECK(strstr(reason, "sensitive") != NULL, "expected sensitive reason");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "svc_manage", "{\"name\":\"Messenger\",\"action\":\"stop\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "svc_manage must ask in confirm");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir /b\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
           "safe dir allowed");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir & del foo\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
@@ -256,12 +298,13 @@ static int test_policy(void) {
 int main(void) {
     int fails = 0;
     fails += test_sha256();
+    fails += test_line_endings();
     fails += test_request_json();
     fails += test_chunked_sse_parallel_tools();
     fails += test_store_undo();
     fails += test_policy();
     if (fails == 0) {
-        printf("All 5 M1 host tests PASSED.\n");
+        printf("All 6 M2 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

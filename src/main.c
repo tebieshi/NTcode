@@ -15,7 +15,7 @@
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "0.1.0-m1 (i686-nt5.0)"
+#define NTCODE_VERSION "0.1.0-m2 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,

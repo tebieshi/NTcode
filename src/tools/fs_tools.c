@@ -556,6 +556,9 @@ char *nt_tool_fs_write(const char *args_json, NtStore *store, const char *sessio
     const char *content = yyjson_get_str(cv);
     size_t content_len = yyjson_get_len(cv);
 
+    yyjson_val *lev = yyjson_obj_get(root, "line_endings");
+    const char *le_mode = yyjson_is_str(lev) ? yyjson_get_str(lev) : "auto";
+
     char abs_path[MAX_PATH * 2];
     resolve_abs_path(path, abs_path, sizeof(abs_path));
 
@@ -563,15 +566,41 @@ char *nt_tool_fs_write(const char *args_json, NtStore *store, const char *sessio
     size_t before_len = 0;
     int before_existed = (nt_fs_read_raw(abs_path, &before, &before_len) == 0) ? 1 : 0;
 
+    int to_crlf = 1;
+    if (nt_stricmp(le_mode, "lf") == 0) {
+        to_crlf = 0;
+    } else if (nt_stricmp(le_mode, "crlf") == 0) {
+        to_crlf = 1;
+    } else if (before_existed && before && before_len > 0) {
+        int has_lf = (memchr(before, '\n', before_len) != NULL);
+        int has_cr = (memchr(before, '\r', before_len) != NULL);
+        if (has_lf && !has_cr) {
+            to_crlf = 0;
+        }
+    }
+
+    NtStrBuf final_buf;
+    nt_sb_init(&final_buf);
+    if (nt_normalize_line_endings(content, content_len, to_crlf, &final_buf) != 0) {
+        nt_sb_free(&final_buf);
+        free(before);
+        yyjson_doc_free(doc);
+        return make_error_json("out of memory normalizing line endings");
+    }
+
+    const char *write_ptr = final_buf.data ? final_buf.data : "";
+    size_t write_len = final_buf.len;
+
     int backed_up = 0;
     if (store && session_id) {
         int seq = seq_io ? (*seq_io)++ : 0;
         nt_store_record_file_mutation(store, session_id, turn_id, seq, "fs_write", abs_path,
-                                      before_existed, before, before_len, content, content_len, &backed_up);
+                                      before_existed, before, before_len, write_ptr, write_len, &backed_up);
     }
     free(before);
 
-    int wrc = nt_fs_write_raw(abs_path, content, content_len);
+    int wrc = nt_fs_write_raw(abs_path, write_ptr, write_len);
+    nt_sb_free(&final_buf);
     yyjson_doc_free(doc);
     if (wrc != 0) {
         return make_error_json("failed to write file");
@@ -582,7 +611,8 @@ char *nt_tool_fs_write(const char *args_json, NtStore *store, const char *sessio
     yyjson_mut_doc_set_root(mdoc, mroot);
     yyjson_mut_obj_add_bool(mdoc, mroot, "ok", true);
     yyjson_mut_obj_add_str(mdoc, mroot, "path", abs_path);
-    yyjson_mut_obj_add_uint(mdoc, mroot, "bytes", (uint64_t)content_len);
+    yyjson_mut_obj_add_uint(mdoc, mroot, "bytes", (uint64_t)write_len);
+    yyjson_mut_obj_add_str(mdoc, mroot, "line_endings", to_crlf ? "crlf" : "lf");
     yyjson_mut_obj_add_bool(mdoc, mroot, "existed", before_existed != 0);
     yyjson_mut_obj_add_bool(mdoc, mroot, "backed_up", backed_up != 0);
     char *res = yyjson_mut_write(mdoc, 0, NULL);

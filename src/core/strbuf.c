@@ -277,3 +277,21 @@ void nt_sha256_hex(const void *data, size_t len, char out_hex[65]) {
     }
     out_hex[64] = '\0';
 }
+
+int nt_normalize_line_endings(const char *src, size_t src_len, int to_crlf, NtStrBuf *out) {
+    if (!out) return -1;
+    if (src_len == 0) return nt_sb_append(out, "", 0);
+    if (!src) return -1;
+    if (!to_crlf) {
+        return nt_sb_append(out, src, src_len);
+    }
+    if (nt_sb_reserve(out, src_len) != 0) return -1;
+    for (size_t i = 0; i < src_len; ++i) {
+        char c = src[i];
+        if (c == '\n' && (i == 0 || src[i - 1] != '\r')) {
+            if (nt_sb_append_char(out, '\r') != 0) return -1;
+        }
+        if (nt_sb_append_char(out, c) != 0) return -1;
+    }
+    return 0;
+}

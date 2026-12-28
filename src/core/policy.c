@@ -118,7 +118,9 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
     /* Read-only tools are always allowed. */
     if (strcmp(tool_name, "fs_read") == 0 ||
         strcmp(tool_name, "fs_glob") == 0 ||
-        strcmp(tool_name, "fs_grep") == 0) {
+        strcmp(tool_name, "fs_grep") == 0 ||
+        strcmp(tool_name, "reg_query") == 0 ||
+        strcmp(tool_name, "sys_inspect") == 0) {
         set_reason(reason_out, reason_len, "read-only tool");
         return NT_DECISION_ALLOW;
     }
@@ -172,6 +174,27 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         }
         if (doc) yyjson_doc_free(doc);
         set_reason(reason_out, reason_len, "shell command requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
+    if (strcmp(tool_name, "reg_write") == 0) {
+        yyjson_val *kv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "key") : NULL;
+        const char *key = yyjson_is_str(kv) ? yyjson_get_str(kv) : "";
+        char norm[512];
+        normalize_lower_slashes(key, norm, sizeof(norm));
+        if (doc) yyjson_doc_free(doc);
+        if (strstr(norm, "currentcontrolset") || strstr(norm, "\\sam") ||
+            strstr(norm, "\\security") || strstr(norm, "winlogon")) {
+            set_reason(reason_out, reason_len, "sensitive registry key mutation requires confirmation");
+        } else {
+            set_reason(reason_out, reason_len, "registry mutation requires confirmation");
+        }
+        return NT_DECISION_ASK;
+    }
+
+    if (strcmp(tool_name, "svc_manage") == 0) {
+        if (doc) yyjson_doc_free(doc);
+        set_reason(reason_out, reason_len, "service control/config change requires confirmation");
         return NT_DECISION_ASK;
     }
 

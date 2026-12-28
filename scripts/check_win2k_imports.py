@@ -108,6 +108,10 @@ FORBIDDEN_SYMBOL_PATTERNS = [
     "EventRegister",
     "EventWrite*",
     "EventUnregister",
+    # iphlpapi.dll (XP SP2+ / Vista+)
+    "GetExtendedTcpTable",
+    "GetExtendedUdpTable",
+    "GetAdaptersAddresses",
     # msvcrt.dll (XP/Vista/Win7 MSVCRT extensions absent in stock Win2K SP4 msvcrt.dll)
     "___lc_codepage_func",
     "___mb_cur_max_func",

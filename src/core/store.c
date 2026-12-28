@@ -205,6 +205,51 @@ int nt_store_record_file_mutation(NtStore *s, const char *session_id,
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
+int nt_store_record_reg_mutation(NtStore *s, const char *session_id,
+                                 int turn_id, int seq, const char *kind,
+                                 const char *target_key,
+                                 int before_existed, const char *before_snapshot_json,
+                                 const char *after_summary) {
+    if (!s || !s->db || !session_id || !target_key) return -1;
+
+    char before_hash[65] = {0};
+    char after_hash[65] = {0};
+    int has_blob = 0;
+
+    if (before_snapshot_json && *before_snapshot_json) {
+        size_t blen = strlen(before_snapshot_json);
+        nt_sha256_hex(before_snapshot_json, blen, before_hash);
+        if (put_blob(s->db, before_hash, before_snapshot_json, blen) != 0) return -1;
+        has_blob = 1;
+    }
+    if (after_summary && *after_summary) {
+        nt_sha256_hex(after_summary, strlen(after_summary), after_hash);
+    }
+
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "INSERT INTO mutations "
+        "(session_id, turn_id, seq, kind, target_path, before_existed, before_sha256, after_sha256, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
+    if (sqlite3_prepare_v2(s->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, turn_id);
+    sqlite3_bind_int(st, 3, seq);
+    sqlite3_bind_text(st, 4, kind ? kind : "reg_write", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, target_key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 6, before_existed ? 1 : 0);
+    if (has_blob) sqlite3_bind_text(st, 7, before_hash, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(st, 7);
+    if (after_hash[0]) sqlite3_bind_text(st, 8, after_hash, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(st, 8);
+    sqlite3_bind_int64(st, 9, (sqlite3_int64)now_epoch());
+
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return (rc == SQLITE_DONE) ? 0 : -1;
+}
+
 int nt_store_undo_turn_count(NtStore *s, const char *session_id) {
     if (!s || !s->db || !session_id) return 0;
     sqlite3_stmt *st = NULL;
@@ -222,6 +267,7 @@ int nt_store_undo_turn_count(NtStore *s, const char *session_id) {
 
 typedef struct UndoEntry {
     int id;
+    char *kind;
     char *target_path;
     int before_existed;
     char before_sha256[65];
@@ -230,7 +276,7 @@ typedef struct UndoEntry {
 } UndoEntry;
 
 int nt_store_undo_last_turn(NtStore *s, const char *session_id,
-                            NtRestoreFileCb restore_cb, void *ctx,
+                            NtRestoreMutationCb restore_cb, void *ctx,
                             NtStrBuf *summary_out, int *restored_count_out) {
     if (restored_count_out) *restored_count_out = 0;
     if (!s || !s->db || !session_id || !restore_cb) return -1;
@@ -254,7 +300,7 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
     }
 
     const char *q =
-        "SELECT m.id, m.target_path, m.before_existed, m.before_sha256, b.data, b.size "
+        "SELECT m.id, m.kind, m.target_path, m.before_existed, m.before_sha256, b.data, b.size "
         "FROM mutations m "
         "LEFT JOIN blobs b ON b.sha256 = m.before_sha256 "
         "WHERE m.session_id = ? AND m.turn_id = ? "
@@ -276,17 +322,19 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
         UndoEntry *e = &entries[count++];
         memset(e, 0, sizeof(*e));
         e->id = sqlite3_column_int(st, 0);
-        const unsigned char *tp = sqlite3_column_text(st, 1);
+        const unsigned char *kd = sqlite3_column_text(st, 1);
+        e->kind = nt_strdup(kd ? (const char *)kd : "fs_write");
+        const unsigned char *tp = sqlite3_column_text(st, 2);
         e->target_path = nt_strdup(tp ? (const char *)tp : "");
-        e->before_existed = sqlite3_column_int(st, 2);
-        const unsigned char *sh = sqlite3_column_text(st, 3);
+        e->before_existed = sqlite3_column_int(st, 3);
+        const unsigned char *sh = sqlite3_column_text(st, 4);
         if (sh) snprintf(e->before_sha256, sizeof(e->before_sha256), "%s", (const char *)sh);
-        if (sqlite3_column_type(st, 4) != SQLITE_NULL) {
-            int blen = sqlite3_column_bytes(st, 4);
+        if (sqlite3_column_type(st, 5) != SQLITE_NULL) {
+            int blen = sqlite3_column_bytes(st, 5);
             if (blen > 0) {
                 e->blob_data = malloc((size_t)blen);
                 if (e->blob_data) {
-                    memcpy(e->blob_data, sqlite3_column_blob(st, 4), (size_t)blen);
+                    memcpy(e->blob_data, sqlite3_column_blob(st, 5), (size_t)blen);
                     e->blob_len = (size_t)blen;
                 }
             }
@@ -303,17 +351,20 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
 
     for (size_t i = 0; i < count; ++i) {
         UndoEntry *e = &entries[i];
+        int is_reg = (strncmp(e->kind, "reg_", 4) == 0);
         if (e->before_existed && !e->before_sha256[0]) {
-            if (summary_out) nt_sb_appendf(summary_out, "  [skip] %s (file exceeded backup cap)\n", e->target_path);
+            if (summary_out) nt_sb_appendf(summary_out, "  [skip] %s (exceeded backup cap)\n", e->target_path);
             ++failures;
             continue;
         }
-        int rrc = restore_cb(e->target_path, e->before_existed, e->blob_data, e->blob_len, ctx);
+        int rrc = restore_cb(e->kind, e->target_path, e->before_existed, e->blob_data, e->blob_len, ctx);
         if (rrc == 0) {
             ++restored;
             if (summary_out) {
-                nt_sb_appendf(summary_out, "  [%s] %s\n",
-                              e->before_existed ? "restored" : "deleted", e->target_path);
+                const char *tag = is_reg
+                    ? (e->before_existed ? "reg restored" : "reg deleted")
+                    : (e->before_existed ? "restored" : "deleted");
+                nt_sb_appendf(summary_out, "  [%s] %s\n", tag, e->target_path);
             }
         } else {
             ++failures;
@@ -322,6 +373,7 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
     }
 
     for (size_t i = 0; i < count; ++i) {
+        free(entries[i].kind);
         free(entries[i].target_path);
         free(entries[i].blob_data);
     }

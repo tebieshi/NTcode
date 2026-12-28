@@ -90,7 +90,13 @@ add_executable(ntcode
     src/core/agent_loop.c
     src/tools/fs_tools.c
     src/tools/proc_tools.c
+    src/tools/os_tools.c
+    src/tools/wmi_query.cpp
     src/applets/applets.c
+)
+
+set_source_files_properties(src/tools/wmi_query.cpp PROPERTIES
+    COMPILE_OPTIONS "-fno-exceptions;-fno-rtti;-nostdinc++"
 )
 
 target_include_directories(ntcode PRIVATE
@@ -106,7 +112,7 @@ target_compile_definitions(ntcode PRIVATE
 )
 
 target_compile_options(ntcode PRIVATE
-    -Wall -Wextra -Werror=implicit-function-declaration
+    -Wall -Wextra $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
 )
 
 target_link_libraries(ntcode PRIVATE
@@ -122,6 +128,7 @@ target_link_libraries(ntcode PRIVATE
     shell32
     ole32
     oleaut32
+    wbemuuid
 )
 
 target_link_options(ntcode PRIVATE
