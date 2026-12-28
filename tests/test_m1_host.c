@@ -334,10 +334,17 @@ static int test_policy(void) {
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"del /s /q C:\\\\temp\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
           "destructive command must ask");
 
-    /* Cowboy mode allows all. */
-    cfg.approval_mode = NT_APPROVAL_COWBOY;
+    /* Yolo mode allows all (and hidden "cowboy" alias maps to yolo). */
+    cfg.approval_mode = NT_APPROVAL_YOLO;
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"del /s /q C:\\\\temp\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
-          "cowboy allows all");
+          "yolo allows all");
+    {
+        NtApprovalMode pm = NT_APPROVAL_CONFIRM;
+        CHECK(nt_config_parse_mode("yolo", &pm) == 0 && pm == NT_APPROVAL_YOLO, "parse yolo");
+        pm = NT_APPROVAL_CONFIRM;
+        CHECK(nt_config_parse_mode("cowboy", &pm) == 0 && pm == NT_APPROVAL_YOLO, "parse hidden cowboy alias");
+        CHECK(strcmp(nt_config_mode_name(NT_APPROVAL_YOLO), "yolo") == 0, "mode name yolo");
+    }
 
     nt_config_free(&cfg);
     printf("[PASS] policy\n");
@@ -357,7 +364,7 @@ static int test_config_save_roundtrip(void) {
     strcpy(src.api_key, "sk-test-123");
     strcpy(src.model, "qwen3:8b");
     strcpy(src.reasoning_effort, "high");
-    src.approval_mode = NT_APPROVAL_COWBOY;
+    src.approval_mode = NT_APPROVAL_YOLO;
     src.trust_cwd = 1;
     src.verify_tls = 0;
     src.has_max_tokens = 1;
@@ -389,7 +396,7 @@ static int test_config_save_roundtrip(void) {
     CHECK(strcmp(dst.api_key, src.api_key) == 0, "api_key roundtrip");
     CHECK(strcmp(dst.model, src.model) == 0, "model roundtrip");
     CHECK(strcmp(dst.reasoning_effort, "high") == 0, "reasoning_effort roundtrip");
-    CHECK(dst.approval_mode == NT_APPROVAL_COWBOY, "approval_mode roundtrip");
+    CHECK(dst.approval_mode == NT_APPROVAL_YOLO, "approval_mode roundtrip");
     CHECK(dst.trust_cwd == 1 && dst.verify_tls == 0, "bool flags roundtrip");
     CHECK(dst.has_max_tokens && dst.max_tokens == 4096, "max_tokens roundtrip");
     CHECK(dst.has_temperature && dst.temperature > 0.24 && dst.temperature < 0.26, "temperature roundtrip");

@@ -153,8 +153,8 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         return NT_DECISION_DENY;
     }
 
-    if (cfg->approval_mode == NT_APPROVAL_COWBOY) {
-        set_reason(reason_out, reason_len, "auto-approved (cowboy mode)");
+    if (cfg->approval_mode == NT_APPROVAL_YOLO) {
+        set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
         return NT_DECISION_ALLOW;
     }
 

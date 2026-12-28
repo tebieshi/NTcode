@@ -14,6 +14,7 @@
 
 #include "core/agent_loop.h"
 #include "core/strbuf.h"
+#include "platform/install_helper.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
 
@@ -34,6 +35,7 @@
 #define NTCODE_MAIN_CLASS     L"NTcodeMainWnd"
 #define NTCODE_APPROVAL_CLASS L"NTcodeApprovalDlg"
 #define NTCODE_SETTINGS_CLASS L"NTcodeSettingsDlg"
+#define NTCODE_WIZARD_CLASS   L"NTcodeSetupWizard"
 
 /* Custom messages */
 #define WM_APP_APPEND     (WM_APP + 1)
@@ -68,6 +70,7 @@ enum {
 
     /* Menu commands */
     IDM_FILE_SETTINGS = 2001,
+    IDM_FILE_SETUP,
     IDM_FILE_OPEN_CONFIG,
     IDM_FILE_SAVE_TRANSCRIPT,
     IDM_FILE_HIDE_TRAY,
@@ -75,7 +78,7 @@ enum {
 
     IDM_MODE_AUDIT,
     IDM_MODE_CONFIRM,
-    IDM_MODE_COWBOY,
+    IDM_MODE_YOLO,
     IDM_MODE_TRUST_CWD,
 
     IDM_TOOLS_UNDO,
@@ -96,7 +99,7 @@ enum {
     /* Approval dialog controls */
     ID_APPR_YES = 3001,
     ID_APPR_TURN,
-    ID_APPR_COWBOY,
+    ID_APPR_YOLO,
     ID_APPR_NO,
 
     /* Settings dialog controls */
@@ -108,7 +111,13 @@ enum {
     ID_SET_TRUST_CWD,
     ID_SET_SAVE,
     ID_SET_OK,
-    ID_SET_CANCEL
+    ID_SET_CANCEL,
+
+    /* Setup wizard controls */
+    ID_WIZ_BACK = 3201,
+    ID_WIZ_NEXT,
+    ID_WIZ_CANCEL,
+    ID_WIZ_SHOW_KEY
 };
 
 typedef struct ApprovalReq {
@@ -412,12 +421,12 @@ static void sync_mode_ui(GuiState *g) {
     if (!g) return;
     int idx = 1; /* confirm */
     if (g->cfg->approval_mode == NT_APPROVAL_AUDIT) idx = 0;
-    else if (g->cfg->approval_mode == NT_APPROVAL_COWBOY) idx = 2;
+    else if (g->cfg->approval_mode == NT_APPROVAL_YOLO) idx = 2;
     if (g->h_mode_combo) {
         SendMessageW(g->h_mode_combo, CB_SETCURSEL, (WPARAM)idx, 0);
     }
     if (g->hmenu) {
-        CheckMenuRadioItem(g->hmenu, IDM_MODE_AUDIT, IDM_MODE_COWBOY,
+        CheckMenuRadioItem(g->hmenu, IDM_MODE_AUDIT, IDM_MODE_YOLO,
                            IDM_MODE_AUDIT + idx, MF_BYCOMMAND);
         CheckMenuItem(g->hmenu, IDM_MODE_TRUST_CWD,
                       MF_BYCOMMAND | (g->cfg->trust_cwd ? MF_CHECKED : MF_UNCHECKED));
@@ -445,7 +454,7 @@ static void set_busy_ui(GuiState *g, int busy) {
         EnableMenuItem(g->hmenu, IDM_FILE_SETTINGS, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_AUDIT, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_CONFIRM, mf);
-        EnableMenuItem(g->hmenu, IDM_MODE_COWBOY, mf);
+        EnableMenuItem(g->hmenu, IDM_MODE_YOLO, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_TRUST_CWD, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_UNDO, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_CLEAR, mf);
@@ -774,9 +783,9 @@ static LRESULT CALLBACK approval_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_COMMAND: {
             if (!as) break;
             int id = LOWORD(wp);
-            if (id == ID_APPR_YES)    { as->reply = NT_REPLY_YES; as->done = 1; return 0; }
-            if (id == ID_APPR_TURN)   { as->reply = NT_REPLY_ALLOW_TURN; as->done = 1; return 0; }
-            if (id == ID_APPR_COWBOY) { as->reply = NT_REPLY_COWBOY; as->done = 1; return 0; }
+            if (id == ID_APPR_YES)  { as->reply = NT_REPLY_YES; as->done = 1; return 0; }
+            if (id == ID_APPR_TURN) { as->reply = NT_REPLY_ALLOW_TURN; as->done = 1; return 0; }
+            if (id == ID_APPR_YOLO) { as->reply = NT_REPLY_YOLO; as->done = 1; return 0; }
             if (id == ID_APPR_NO || id == IDCANCEL) { as->reply = NT_REPLY_NO; as->done = 1; return 0; }
             break;
         }
@@ -836,8 +845,8 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
     free(wa);
     SendMessageW(h_args, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
 
-    const wchar_t *btexts[4] = { L"&Yes", L"Allow &Turn", L"&Cowboy", L"&No" };
-    int bids[4] = { ID_APPR_YES, ID_APPR_TURN, ID_APPR_COWBOY, ID_APPR_NO };
+    const wchar_t *btexts[4] = { L"&Yes", L"Allow &Turn", L"&YOLO", L"&No" };
+    int bids[4] = { ID_APPR_YES, ID_APPR_TURN, ID_APPR_YOLO, ID_APPR_NO };
     int bx = 14;
     for (int i = 0; i < 4; ++i) {
         DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ((i == 0) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON);
@@ -914,7 +923,13 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             if (id == ID_SET_SAVE) {
                 settings_apply_to_cfg(ss);
-                const char *path = ss->cfg->config_path[0] ? ss->cfg->config_path : "ntcode.json";
+                char gpath[MAX_PATH];
+                const char *path = "ntcode.json";
+                if (ss->cfg->config_path[0]) {
+                    path = ss->cfg->config_path;
+                } else if (nt_install_get_global_config_path(gpath, sizeof(gpath)) == 0) {
+                    path = gpath;
+                }
                 char err[256] = {0};
                 if (nt_config_save_file(ss->cfg, path, err, sizeof(err)) == 0) {
                     snprintf(ss->cfg->config_path, sizeof(ss->cfg->config_path), "%s", path);
@@ -1029,7 +1044,7 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(ss.h_trust, BM_SETCHECK, g->cfg->trust_cwd ? BST_CHECKED : BST_UNCHECKED, 0);
     y += 42;
 
-    HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save to ntcode.json",
+    HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Config",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                    14, y, 148, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
     SendMessageW(hb_save, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
@@ -1165,6 +1180,7 @@ static HMENU build_menu_bar(void) {
 
     HMENU m_file = CreatePopupMenu();
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SETTINGS, L"&Settings / Connection...");
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_SETUP, L"Run Setup &Wizard...");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN_CONFIG, L"&Open Config in Notepad");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SAVE_TRANSCRIPT, L"Save &Transcript");
     AppendMenuW(m_file, MF_SEPARATOR, 0, NULL);
@@ -1175,7 +1191,7 @@ static HMENU build_menu_bar(void) {
     HMENU m_mode = CreatePopupMenu();
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_AUDIT, L"&Audit (read-only)");
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_CONFIRM, L"&Confirm (ask on mutations)");
-    AppendMenuW(m_mode, MF_STRING, IDM_MODE_COWBOY, L"Co&wboy (auto-approve + /undo)");
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_YOLO, L"&YOLO (auto-approve + /undo)");
     AppendMenuW(m_mode, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_TRUST_CWD, L"&Trust Current Directory");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_mode, L"&Mode");
@@ -1369,7 +1385,7 @@ static void create_main_controls(GuiState *g) {
     SendMessageW(g->h_mode_combo, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"audit");
     SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"confirm");
-    SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"cowboy");
+    SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"yolo");
 
     g->h_btn_undo = CreateWindowExW(0, L"BUTTON", L"Undo",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -1549,7 +1565,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (id == ID_MODE_COMBO && code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW(g->h_mode_combo, CB_GETCURSEL, 0, 0);
                 if (sel == 0) g->cfg->approval_mode = NT_APPROVAL_AUDIT;
-                else if (sel == 2) g->cfg->approval_mode = NT_APPROVAL_COWBOY;
+                else if (sel == 2) g->cfg->approval_mode = NT_APPROVAL_YOLO;
                 else g->cfg->approval_mode = NT_APPROVAL_CONFIRM;
                 sync_mode_ui(g);
                 char mmsg[96];
@@ -1613,6 +1629,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case IDM_FILE_SETTINGS:
                     show_settings_dialog(g);
                     return 0;
+                case IDM_FILE_SETUP:
+                    if (!g->is_busy) {
+                        nt_gui_run_setup_wizard(g->cfg, g->caps, 0, 1);
+                        sync_mode_ui(g);
+                    }
+                    return 0;
                 case IDM_FILE_OPEN_CONFIG:
                     open_config_in_notepad(g);
                     return 0;
@@ -1644,11 +1666,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         append_transcript_line(g, NT_COL_GREEN, "Approval mode: confirm");
                     }
                     return 0;
-                case IDM_MODE_COWBOY:
+                case IDM_MODE_YOLO:
                     if (!g->is_busy) {
-                        g->cfg->approval_mode = NT_APPROVAL_COWBOY;
+                        g->cfg->approval_mode = NT_APPROVAL_YOLO;
                         sync_mode_ui(g);
-                        append_transcript_line(g, NT_COL_GREEN, "Approval mode: cowboy");
+                        append_transcript_line(g, NT_COL_GREEN, "Approval mode: yolo");
                     }
                     return 0;
                 case IDM_MODE_TRUST_CWD:
@@ -1930,6 +1952,538 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     return (int)msg.wParam;
 }
 
+/* --- Classic Windows 2000 Wizard97-style First-Run Setup Wizard --- */
+
+typedef struct WizState {
+    NtConfig *cfg;
+    const NtOsCaps *caps;
+    int is_first_run;
+    int inside_gui;
+    int page; /* 0=Welcome, 1=API/Model, 2=Install/Shortcut, 3=Finish */
+    int done;
+    int canceled;
+    int launch_after;
+
+    HWND hwnd;
+    HFONT font_ui;
+    HFONT font_bold;
+    HFONT font_title;
+    HICON icon_big;
+    HICON icon_sm;
+    int icons_owned;
+
+    /* Shared bottom buttons */
+    HWND h_back;
+    HWND h_next;
+    HWND h_cancel;
+
+    /* Page 0 (Welcome) */
+    HWND p0[2];
+    /* Page 1 (API & Model — manual entry only, no presets) */
+    HWND p1[12];
+    HWND h_base_url;
+    HWND h_api_key;
+    HWND h_show_key;
+    HWND h_model;
+    HWND h_effort;
+    HWND h_mode;
+    HWND h_trust;
+    /* Page 2 (Install Location & Shortcut) */
+    HWND p2[6];
+    HWND h_chk_save_cfg;
+    HWND h_chk_copy_exe;
+    HWND h_chk_shortcut;
+    /* Page 3 (Finish) */
+    HWND p3[3];
+    HWND h_summary;
+    HWND h_chk_launch;
+
+    char global_dir[MAX_PATH];
+    char global_cfg[MAX_PATH];
+} WizState;
+
+static void wiz_show_arr(HWND *arr, int n, int show) {
+    int cmd = show ? SW_SHOW : SW_HIDE;
+    for (int i = 0; i < n; ++i) {
+        if (arr[i]) ShowWindow(arr[i], cmd);
+    }
+}
+
+static void wiz_apply_fields(WizState *ws) {
+    char *bu = get_window_utf8(ws->h_base_url);
+    char *ak = get_window_utf8(ws->h_api_key);
+    char *md = get_window_utf8(ws->h_model);
+    char *ef = get_window_utf8(ws->h_effort);
+    if (bu) { snprintf(ws->cfg->base_url, sizeof(ws->cfg->base_url), "%s", bu); free(bu); }
+    if (ak) { snprintf(ws->cfg->api_key, sizeof(ws->cfg->api_key), "%s", ak); free(ak); }
+    if (md) { snprintf(ws->cfg->model, sizeof(ws->cfg->model), "%s", md); free(md); }
+    if (ef) {
+        if (nt_stricmp(ef, "(none)") == 0 || nt_stricmp(ef, "none") == 0) {
+            ws->cfg->reasoning_effort[0] = '\0';
+        } else {
+            snprintf(ws->cfg->reasoning_effort, sizeof(ws->cfg->reasoning_effort), "%s", ef);
+        }
+        free(ef);
+    }
+    int msel = (int)SendMessageW(ws->h_mode, CB_GETCURSEL, 0, 0);
+    if (msel == 1) ws->cfg->approval_mode = NT_APPROVAL_AUDIT;
+    else if (msel == 2) ws->cfg->approval_mode = NT_APPROVAL_YOLO;
+    else ws->cfg->approval_mode = NT_APPROVAL_CONFIRM;
+    ws->cfg->trust_cwd = (SendMessageW(ws->h_trust, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+}
+
+static void wiz_update_summary(WizState *ws) {
+    wiz_apply_fields(ws);
+    int do_save = (SendMessageW(ws->h_chk_save_cfg, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int do_copy = (SendMessageW(ws->h_chk_copy_exe, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int do_lnk  = (SendMessageW(ws->h_chk_shortcut, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    char sum[1536];
+    snprintf(sum, sizeof(sum),
+             "Endpoint:  %s\r\n"
+             "API Key:   %s\r\n"
+             "Model:     %s\r\n"
+             "Effort:    %s\r\n"
+             "Mode:      %s (trust_cwd=%s)\r\n"
+             "\r\n"
+             "Save config:       %s\r\n"
+             "Copy ntcode.exe:   %s\r\n"
+             "Desktop shortcut:  %s",
+             ws->cfg->base_url[0] ? ws->cfg->base_url : "(empty)",
+             ws->cfg->api_key[0] ? "(configured)" : "(blank - local endpoint)",
+             ws->cfg->model[0] ? ws->cfg->model : "(empty)",
+             ws->cfg->reasoning_effort[0] ? ws->cfg->reasoning_effort : "(omitted)",
+             nt_config_mode_name(ws->cfg->approval_mode),
+             ws->cfg->trust_cwd ? "yes" : "no",
+             do_save ? ws->global_cfg : "(skip)",
+             do_copy ? ws->global_dir : "(skip)",
+             do_lnk ? "Desktop\\NTcode.lnk" : "(skip)");
+    set_window_utf8(ws->h_summary, sum);
+}
+
+static void wiz_set_page(WizState *ws, int page) {
+    if (page < 0) page = 0;
+    if (page > 3) page = 3;
+    ws->page = page;
+
+    wiz_show_arr(ws->p0, 2, page == 0);
+    wiz_show_arr(ws->p1, 12, page == 1);
+    if (ws->h_trust) ShowWindow(ws->h_trust, (page == 1) ? SW_SHOW : SW_HIDE);
+    wiz_show_arr(ws->p2, 6, page == 2);
+    wiz_show_arr(ws->p3, ws->inside_gui ? 2 : 3, page == 3);
+
+    EnableWindow(ws->h_back, page > 0);
+    SetWindowTextW(ws->h_next, (page == 3) ? L"&Finish" : L"&Next >");
+
+    if (page == 3) {
+        wiz_update_summary(ws);
+    }
+
+    RECT hdr = { 0, 0, 600, 58 };
+    InvalidateRect(ws->hwnd, &hdr, TRUE);
+
+    if (page == 1) SetFocus(ws->h_base_url);
+    else SetFocus(ws->h_next);
+}
+
+static void wiz_finish(WizState *ws) {
+    wiz_apply_fields(ws);
+    int do_save = (SendMessageW(ws->h_chk_save_cfg, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int do_copy = (SendMessageW(ws->h_chk_copy_exe, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int do_lnk  = (SendMessageW(ws->h_chk_shortcut, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    ws->launch_after = (!ws->inside_gui &&
+                        SendMessageW(ws->h_chk_launch, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+
+    NtStrBuf errs;
+    nt_sb_init(&errs);
+
+    if (do_save && ws->global_cfg[0]) {
+        char err[256] = {0};
+        if (nt_config_save_file(ws->cfg, ws->global_cfg, err, sizeof(err)) == 0) {
+            snprintf(ws->cfg->config_path, sizeof(ws->cfg->config_path), "%s", ws->global_cfg);
+        } else {
+            nt_sb_appendf(&errs, "Config save failed: %s\n", err[0] ? err : "unknown error");
+        }
+    }
+
+    char target_exe[MAX_PATH * 2];
+    target_exe[0] = '\0';
+    wchar_t wself[MAX_PATH];
+    if (GetModuleFileNameW(NULL, wself, MAX_PATH) > 0) {
+        char *su = nt_utf16_to_utf8(wself);
+        if (su) {
+            snprintf(target_exe, sizeof(target_exe), "%s", su);
+            free(su);
+        }
+    }
+
+    if (do_copy) {
+        char dest_exe[MAX_PATH * 2];
+        char err[256] = {0};
+        if (nt_install_copy_exe_to_global(dest_exe, sizeof(dest_exe), err, sizeof(err)) == 0) {
+            snprintf(target_exe, sizeof(target_exe), "%s", dest_exe);
+        } else {
+            nt_sb_appendf(&errs, "Copy failed: %s\n", err[0] ? err : "unknown error");
+        }
+    }
+
+    if (do_lnk && target_exe[0]) {
+        char err[256] = {0};
+        char lnk_out[MAX_PATH * 2];
+        if (nt_install_create_desktop_shortcut(target_exe, ws->global_dir[0] ? ws->global_dir : NULL,
+                                               lnk_out, sizeof(lnk_out), err, sizeof(err)) != 0) {
+            nt_sb_appendf(&errs, "Shortcut failed: %s\n", err[0] ? err : "unknown error");
+        }
+    }
+
+    if (errs.len > 0) {
+        wchar_t *we = nt_utf8_to_utf16(errs.data);
+        MessageBoxW(ws->hwnd, we ? we : L"Setup encountered an error.",
+                    L"NTcode Setup", MB_OK | MB_ICONWARNING);
+        free(we);
+    }
+    nt_sb_free(&errs);
+    ws->done = 1;
+}
+
+static LRESULT CALLBACK wiz_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WizState *ws = (WizState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_PAINT: {
+            if (!ws) break;
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT cr;
+            GetClientRect(hwnd, &cr);
+            RECT hdr = { 0, 0, cr.right, 58 };
+            FillRect(hdc, &hdr, (HBRUSH)GetStockObject(WHITE_BRUSH));
+
+            const wchar_t *titles[4] = {
+                L"Welcome to the NTcode Setup Wizard",
+                L"API Connection and Model",
+                L"Configuration and Desktop Shortcut",
+                L"Completing the NTcode Setup Wizard"
+            };
+            const wchar_t *subs[4] = {
+                L"Set up your native AI coding harness for legacy Windows.",
+                L"Enter your OpenAI-compatible endpoint and model settings.",
+                L"Choose where to store your global config and shortcut.",
+                L"Review your selections and click Finish to apply them."
+            };
+            int p = ws->page;
+            if (p < 0 || p > 3) p = 0;
+
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(0, 0, 0));
+            HGDIOBJ old_f = SelectObject(hdc, ws->font_title);
+            RECT rt = { 20, 11, cr.right - 60, 30 };
+            DrawTextW(hdc, titles[p], -1, &rt, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+            SelectObject(hdc, ws->font_ui);
+            RECT rs = { 20, 31, cr.right - 60, 49 };
+            DrawTextW(hdc, subs[p], -1, &rs, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            SelectObject(hdc, old_f);
+
+            if (ws->icon_big) {
+                DrawIconEx(hdc, cr.right - 46, 13, ws->icon_big, 32, 32, 0, NULL, DI_NORMAL);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!ws) break;
+            int id = LOWORD(wp);
+            if (id == ID_WIZ_SHOW_KEY) {
+                int show = (SendMessageW(ws->h_show_key, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                SendMessageW(ws->h_api_key, EM_SETPASSWORDCHAR, (WPARAM)(show ? 0 : L'*'), 0);
+                InvalidateRect(ws->h_api_key, NULL, TRUE);
+                return 0;
+            }
+            if (id == ID_WIZ_BACK) {
+                wiz_set_page(ws, ws->page - 1);
+                return 0;
+            }
+            if (id == ID_WIZ_NEXT) {
+                if (ws->page < 3) {
+                    wiz_set_page(ws, ws->page + 1);
+                } else {
+                    wiz_finish(ws);
+                }
+                return 0;
+            }
+            if (id == ID_WIZ_CANCEL || id == IDCANCEL) {
+                ws->canceled = 1;
+                ws->done = 1;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (ws) {
+                ws->canceled = 1;
+                ws->done = 1;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
+                            int is_first_run, int keep_console) {
+    if (!cfg || !caps) return -1;
+
+    if (!keep_console) {
+        FreeConsole();
+    }
+
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WizState ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.cfg = cfg;
+    ws.caps = caps;
+    ws.is_first_run = is_first_run;
+    ws.inside_gui = (g_state != NULL && g_state->hwnd != NULL);
+    ws.launch_after = ws.inside_gui ? 0 : 1;
+
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    nt_install_get_global_dir(ws.global_dir, sizeof(ws.global_dir));
+    nt_install_get_global_config_path(ws.global_cfg, sizeof(ws.global_cfg));
+
+    ws.font_ui = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+    ws.font_bold = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+    ws.font_title = CreateFontW(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+
+    ws.icon_big = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_NTCODE),
+                                    IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+    ws.icon_sm  = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_NTCODE),
+                                    IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    if (ws.icon_big || ws.icon_sm) ws.icons_owned = 1;
+    if (!ws.icon_big) ws.icon_big = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    if (!ws.icon_sm)  ws.icon_sm  = ws.icon_big;
+
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = wiz_wnd_proc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hIcon = ws.icon_big;
+    wc.hIconSm = ws.icon_sm;
+    wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wc.lpszClassName = NTCODE_WIZARD_CLASS;
+    RegisterClassExW(&wc);
+
+    RECT wr = { 0, 0, 504, 366 };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+    HWND owner = ws.inside_gui ? g_state->hwnd : NULL;
+
+    HWND hwnd = CreateWindowExW(0, NTCODE_WIZARD_CLASS, L"NTcode Setup Wizard",
+                                style, 0, 0, win_w, win_h,
+                                owner, NULL, hinst, &ws);
+    if (!hwnd) {
+        if (ws.font_ui) DeleteObject(ws.font_ui);
+        if (ws.font_bold) DeleteObject(ws.font_bold);
+        if (ws.font_title) DeleteObject(ws.font_title);
+        if (ws.icons_owned) {
+            if (ws.icon_sm && ws.icon_sm != ws.icon_big) DestroyIcon(ws.icon_sm);
+            if (ws.icon_big) DestroyIcon(ws.icon_big);
+        }
+        return -1;
+    }
+    ws.hwnd = hwnd;
+
+    /* Etched header & footer dividers */
+    CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                    0, 58, 504, 2, hwnd, NULL, hinst, NULL);
+    CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                    0, 314, 504, 2, hwnd, NULL, hinst, NULL);
+
+    /* Bottom wizard buttons */
+    ws.h_back = CreateWindowExW(0, L"BUTTON", L"< &Back",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                236, 326, 78, 24, hwnd, (HMENU)(intptr_t)ID_WIZ_BACK, hinst, NULL);
+    ws.h_next = CreateWindowExW(0, L"BUTTON", L"&Next >",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                318, 326, 78, 24, hwnd, (HMENU)(intptr_t)ID_WIZ_NEXT, hinst, NULL);
+    ws.h_cancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  410, 326, 78, 24, hwnd, (HMENU)(intptr_t)ID_WIZ_CANCEL, hinst, NULL);
+    SendMessageW(ws.h_back, WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+    SendMessageW(ws.h_next, WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+    SendMessageW(ws.h_cancel, WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+
+    /* --- Page 0: Welcome --- */
+    ws.p0[0] = CreateWindowExW(0, L"STATIC",
+        L"This wizard will guide you through setting up NTcode on this computer.\r\n\r\n"
+        L"It will help you:\r\n"
+        L"  - Enter your OpenAI-compatible API endpoint, key, and model\r\n"
+        L"  - Save your global config inside your Documents\\NTcode folder\r\n"
+        L"  - Optionally copy ntcode.exe there and create a Desktop shortcut\r\n\r\n"
+        L"No files or registry settings will be changed until you click Finish.",
+        WS_CHILD | SS_LEFT, 24, 78, 456, 134, hwnd, NULL, hinst, NULL);
+    SendMessageW(ws.p0[0], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+
+    char os_info[256];
+    snprintf(os_info, sizeof(os_info),
+             "Detected environment: %s (NT %u.%u build %u)\r\n"
+             "Hardware: %u CPU(s), %u MB RAM  |  Admin: %s",
+             caps->os_name, caps->major, caps->minor, caps->build,
+             caps->cpu_count, caps->ram_total_mb, caps->is_admin ? "yes" : "no");
+    wchar_t *wos = nt_utf8_to_utf16(os_info);
+    ws.p0[1] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", wos ? wos : L"",
+        WS_CHILD | ES_MULTILINE | ES_READONLY, 24, 226, 456, 46, hwnd, NULL, hinst, NULL);
+    free(wos);
+    SendMessageW(ws.p0[1], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+
+    /* --- Page 1: API & Model (manual entry only, no presets) --- */
+    int y = 78;
+    ws.p1[0] = CreateWindowExW(0, L"STATIC", L"Base URL:", WS_CHILD, 24, y + 3, 96, 18, hwnd, NULL, hinst, NULL);
+    ws.h_base_url = ws.p1[1] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 126, y, 354, 22, hwnd, NULL, hinst, NULL);
+    set_window_utf8(ws.h_base_url, cfg->base_url);
+    y += 32;
+
+    ws.p1[2] = CreateWindowExW(0, L"STATIC", L"API Key:", WS_CHILD, 24, y + 3, 96, 18, hwnd, NULL, hinst, NULL);
+    ws.h_api_key = ws.p1[3] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, 126, y, 290, 22, hwnd, NULL, hinst, NULL);
+    set_window_utf8(ws.h_api_key, cfg->api_key);
+    ws.h_show_key = ws.p1[4] = CreateWindowExW(0, L"BUTTON", L"Show",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 424, y + 2, 56, 18, hwnd, (HMENU)(intptr_t)ID_WIZ_SHOW_KEY, hinst, NULL);
+    y += 24;
+
+    ws.p1[5] = CreateWindowExW(0, L"STATIC", L"Leave blank for local endpoints (e.g. Ollama / llama.cpp).",
+        WS_CHILD, 126, y, 354, 16, hwnd, NULL, hinst, NULL);
+    y += 24;
+
+    ws.p1[6] = CreateWindowExW(0, L"STATIC", L"Model:", WS_CHILD, 24, y + 3, 96, 18, hwnd, NULL, hinst, NULL);
+    ws.h_model = ws.p1[7] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 126, y, 354, 22, hwnd, NULL, hinst, NULL);
+    set_window_utf8(ws.h_model, cfg->model);
+    y += 34;
+
+    ws.p1[8] = CreateWindowExW(0, L"STATIC", L"Reasoning Effort:", WS_CHILD, 24, y + 3, 96, 18, hwnd, NULL, hinst, NULL);
+    ws.h_effort = ws.p1[9] = CreateWindowExW(0, L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 126, y, 120, 120, hwnd, NULL, hinst, NULL);
+    const wchar_t *efforts[5] = { L"(none)", L"low", L"medium", L"high", L"xhigh" };
+    int esel = 0;
+    for (int i = 0; i < 5; ++i) SendMessageW(ws.h_effort, CB_ADDSTRING, 0, (LPARAM)efforts[i]);
+    if (nt_stricmp(cfg->reasoning_effort, "low") == 0) esel = 1;
+    else if (nt_stricmp(cfg->reasoning_effort, "medium") == 0) esel = 2;
+    else if (nt_stricmp(cfg->reasoning_effort, "high") == 0) esel = 3;
+    else if (nt_stricmp(cfg->reasoning_effort, "xhigh") == 0) esel = 4;
+    SendMessageW(ws.h_effort, CB_SETCURSEL, (WPARAM)esel, 0);
+
+    ws.p1[10] = CreateWindowExW(0, L"STATIC", L"Mode:", WS_CHILD, 272, y + 3, 44, 18, hwnd, NULL, hinst, NULL);
+    ws.h_mode = ws.p1[11] = CreateWindowExW(0, L"COMBOBOX", L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 320, y, 160, 120, hwnd, NULL, hinst, NULL);
+    SendMessageW(ws.h_mode, CB_ADDSTRING, 0, (LPARAM)L"confirm");
+    SendMessageW(ws.h_mode, CB_ADDSTRING, 0, (LPARAM)L"audit");
+    SendMessageW(ws.h_mode, CB_ADDSTRING, 0, (LPARAM)L"yolo");
+    int msel = 0;
+    if (cfg->approval_mode == NT_APPROVAL_AUDIT) msel = 1;
+    else if (cfg->approval_mode == NT_APPROVAL_YOLO) msel = 2;
+    SendMessageW(ws.h_mode, CB_SETCURSEL, (WPARAM)msel, 0);
+    y += 38;
+
+    ws.h_trust = CreateWindowExW(0, L"BUTTON", L"Trust current directory (auto-allow edits inside CWD)",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 126, y, 354, 20, hwnd, NULL, hinst, NULL);
+    SendMessageW(ws.h_trust, BM_SETCHECK, cfg->trust_cwd ? BST_CHECKED : BST_UNCHECKED, 0);
+    for (int i = 0; i < 12; ++i) SendMessageW(ws.p1[i], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+    SendMessageW(ws.h_trust, WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+
+    /* --- Page 2: Install Location & Shortcut --- */
+    ws.p2[0] = CreateWindowExW(0, L"STATIC",
+        L"Global configuration folder (per-user, keeps API keys out of workspaces):",
+        WS_CHILD, 24, 80, 456, 18, hwnd, NULL, hinst, NULL);
+    ws.p2[1] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | ES_READONLY | ES_AUTOHSCROLL, 24, 102, 456, 22, hwnd, NULL, hinst, NULL);
+    set_window_utf8(ws.p2[1], ws.global_cfg[0] ? ws.global_cfg : "ntcode.json");
+
+    ws.h_chk_save_cfg = ws.p2[2] = CreateWindowExW(0, L"BUTTON",
+        L"Save global configuration to config.json",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 144, 456, 20, hwnd, NULL, hinst, NULL);
+    ws.h_chk_copy_exe = ws.p2[3] = CreateWindowExW(0, L"BUTTON",
+        L"Copy ntcode.exe into the global NTcode folder (no admin required)",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 174, 456, 20, hwnd, NULL, hinst, NULL);
+    ws.h_chk_shortcut = ws.p2[4] = CreateWindowExW(0, L"BUTTON",
+        L"Create an \"NTcode\" shortcut on the Desktop",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 204, 456, 20, hwnd, NULL, hinst, NULL);
+    ws.p2[5] = CreateWindowExW(0, L"STATIC",
+        L"Tip: You can re-run this wizard anytime via File -> Run Setup Wizard... or ntcode --setup.",
+        WS_CHILD, 24, 248, 456, 30, hwnd, NULL, hinst, NULL);
+    for (int i = 0; i < 6; ++i) SendMessageW(ws.p2[i], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+    SendMessageW(ws.h_chk_save_cfg, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(ws.h_chk_copy_exe, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(ws.h_chk_shortcut, BM_SETCHECK, BST_CHECKED, 0);
+
+    /* --- Page 3: Finish --- */
+    ws.p3[0] = CreateWindowExW(0, L"STATIC", L"Setup summary:",
+        WS_CHILD, 24, 78, 200, 18, hwnd, NULL, hinst, NULL);
+    SendMessageW(ws.p3[0], WM_SETFONT, (WPARAM)ws.font_bold, TRUE);
+    ws.h_summary = ws.p3[1] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        24, 100, 456, 152, hwnd, NULL, hinst, NULL);
+    SendMessageW(ws.h_summary, WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+    ws.h_chk_launch = ws.p3[2] = CreateWindowExW(0, L"BUTTON",
+        L"Launch NTcode after clicking Finish",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 266, 320, 20, hwnd, NULL, hinst, NULL);
+    SendMessageW(ws.h_chk_launch, WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+    SendMessageW(ws.h_chk_launch, BM_SETCHECK, BST_CHECKED, 0);
+
+    center_on_owner(hwnd, owner, win_w, win_h);
+    if (owner) EnableWindow(owner, FALSE);
+    wiz_set_page(&ws, 0);
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (!ws.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            ws.canceled = 1;
+            ws.done = 1;
+            break;
+        }
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetActiveWindow(owner);
+    }
+    DestroyWindow(hwnd);
+    if (ws.font_ui) DeleteObject(ws.font_ui);
+    if (ws.font_bold) DeleteObject(ws.font_bold);
+    if (ws.font_title) DeleteObject(ws.font_title);
+    if (ws.icons_owned) {
+        if (ws.icon_sm && ws.icon_sm != ws.icon_big) DestroyIcon(ws.icon_sm);
+        if (ws.icon_big) DestroyIcon(ws.icon_big);
+    }
+
+    if (ws.canceled) return -1;
+    return ws.launch_after ? 1 : 0;
+}
+
 #else
 
 int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
@@ -1937,6 +2491,15 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     (void)caps;
     (void)keep_console;
     return 1;
+}
+
+int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
+                            int is_first_run, int keep_console) {
+    (void)cfg;
+    (void)caps;
+    (void)is_first_run;
+    (void)keep_console;
+    return -1;
 }
 
 #endif /* _WIN32 */

@@ -4,7 +4,7 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation
 
 Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions, ~8.7 MiB RAM working set with the native GUI open).
 
-## Features in 1.0.0
+## Features in 1.0.1
 
 - **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os`, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
 - **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with 128 Mozilla root CAs (`TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
@@ -15,7 +15,8 @@ Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB 
   - *Tier 2 Win32 UI:* `win32_ui` (`list_windows`, `tree`, `menus`, `menu_cmd`, `click`, `set_text`, `focus`, `close`, `find_dialogs`).
   - *Tier 3 Accessibility:* `a11y_tree` (dynamic `oleacc.dll` MSAA on Win2K/XP, `CUIAutomation` UIA on Win7+).
   - *Tier 4 Vision & Input:* `screen_capture` (`BitBlt` + `stb_image_write` PNG with base64 attachment) & `input_send` (`SendInput`).
-- **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `cowboy` + `--trust-cwd`).
+- **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `yolo` + `--trust-cwd`).
+- **First-Run Setup Wizard (`--setup`):** Era-authentic Windows 2000 Wizard97 GUI setup (and CLI setup prompt) on first run when no config exists. Configures your OpenAI-compatible endpoint manually (no forced presets), saves CRLF config to `Documents\NTcode\config.json` (`My Documents\NTcode\config.json` on Win2K/XP via `SHGetSpecialFolderPathW`), optionally copies `ntcode.exe` there, and creates a Desktop `NTcode.lnk` shortcut via `IShellLinkW` COM.
 - **Native Windows 2000 GUI (`--gui`):** Classic `Tahoma 8pt` `COLOR_3DFACE` interface sharing the exact same `NtAgentSession` engine, featuring a lazy-expanding `SysTreeView32` workspace browser, draggable etched vertical splitter, colorized `RichEdit20W` transcript (with quiet-by-default token lines toggle), MSAA-accessible pane labels, `Ctrl+Enter` multiline prompt, worker-thread `Stop` cancellation, modal tool-approval & CRLF-safe settings dialogs, 4-part status bar, `Shell_NotifyIconW` system tray icon, and embedded retro pixel-art `.ico`.
 
 ## Building on macOS (Apple Silicon)
@@ -33,16 +34,16 @@ make check       # Verify PE subsystem 5.0 and Win2K SP4 import allowlist
 ## Quickstart Inside Windows 2000 – Windows 7
 
 ```bat
-ntcode.exe --init-config
-notepad ntcode.json
 ntcode.exe --gui
 ```
+
+On first run (or anytime with `ntcode.exe --setup --gui` / **File → Run Setup Wizard...**), the setup wizard walks through API endpoint setup, saving global config to `My Documents\NTcode\config.json` (or `Documents\NTcode\config.json` on Vista/Win7), copying `ntcode.exe`, and creating a Desktop shortcut.
 
 Or launch the classic 16-color Win32 Console REPL (or one-shot `-p`):
 
 ```bat
 ntcode.exe
-ntcode.exe --base-url http://192.168.64.1:11434/v1 --model qwen3:8b --mode cowboy -p "List files here"
+ntcode.exe --base-url http://192.168.64.1:11434/v1 --model qwen3:8b --mode yolo -p "List files here"
 ```
 
 Pass `--keep-console` alongside `--gui` if you want to keep the launching console window attached.
@@ -51,7 +52,7 @@ Pass `--keep-console` alongside `--gui` if you want to keep the launching consol
 
 - `/help` — command reference
 - `/caps` — detected OS capabilities
-- `/mode <audit|confirm|cowboy>` — switch approval mode
+- `/mode <audit|confirm|yolo>` — switch approval mode
 - `/model <name>` — switch model
 - `/effort <none|low|medium|high|xhigh>` — set `reasoning_effort`
 - `/thinking` — toggle thinking token display

@@ -2,6 +2,19 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.0.1] - 2026-12-28
+
+Public-release polish update.
+
+### Added
+- Era-authentic Windows 2000 Wizard97 First-Run Setup Wizard (`ntcode.exe --gui --setup` / **File → Run Setup Wizard...**) and interactive CLI setup (`ntcode.exe --setup`), triggered automatically when no config file exists.
+- Global per-user config directory resolved via `SHGetSpecialFolderPathW(CSIDL_PERSONAL)` (`My Documents\NTcode\config.json` on Win2K/XP, `Documents\NTcode\config.json` on Vista/Win7) keeping API keys out of workspaces.
+- Portable exe copy to `Documents\NTcode\ntcode.exe` and Desktop `NTcode.lnk` shortcut creation via `IShellLinkW` COM.
+
+### Changed
+- Renamed `cowboy` approval mode to `yolo` across CLI, GUI, Settings, and docs (legacy `cowboy` alias retained silently for compatibility).
+- Bumped version strings, `User-Agent`, and Win32 `VS_VERSION_INFO` to `1.0.1`.
+
 ## [1.0.0] - 2026-12-28
 
 First stable release — live-verified on **Windows 2000 SP4 (build 2195)**.

@@ -26,7 +26,7 @@ typedef enum NtApprovalReply {
     NT_REPLY_YES = 0,
     NT_REPLY_NO = 1,
     NT_REPLY_ALLOW_TURN = 2,
-    NT_REPLY_COWBOY = 3
+    NT_REPLY_YOLO = 3
 } NtApprovalReply;
 
 typedef struct NtConsoleUI {
@@ -52,7 +52,7 @@ void nt_ui_usage_line(NtConsoleUI *ui, const NtUsage *u);
 /* Read a line of UTF-8 user input. Returns malloc'd string or NULL on EOF. */
 char *nt_ui_read_line(NtConsoleUI *ui, const char *prompt);
 
-/* Prompt user to approve a tool call: [y]es / [n]o / [a]llow turn / [c]owboy. */
+/* Prompt user to approve a tool call: [y]es / [n]o / [a]llow turn / [!] yolo. */
 NtApprovalReply nt_ui_ask_approval(NtConsoleUI *ui, const char *tool_name,
                                    const char *args_preview, const char *reason);
 

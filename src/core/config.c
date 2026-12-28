@@ -9,7 +9,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "platform/install_helper.h"
 #include "platform/utf.h"
+#include "tools/fs_tools.h"
 #endif
 
 static void copy_str(char *dst, size_t dst_sz, const char *src) {
@@ -56,8 +58,8 @@ int nt_config_parse_mode(const char *s, NtApprovalMode *out) {
     if (!s || !out) return -1;
     if (nt_stricmp(s, "confirm") == 0) { *out = NT_APPROVAL_CONFIRM; return 0; }
     if (nt_stricmp(s, "audit") == 0)   { *out = NT_APPROVAL_AUDIT;   return 0; }
-    if (nt_stricmp(s, "cowboy") == 0 || nt_stricmp(s, "yolo") == 0) {
-        *out = NT_APPROVAL_COWBOY;
+    if (nt_stricmp(s, "yolo") == 0 || nt_stricmp(s, "cowboy") == 0) {
+        *out = NT_APPROVAL_YOLO;
         return 0;
     }
     return -1;
@@ -73,9 +75,9 @@ int nt_config_parse_reasoning_history(const char *s, NtReasoningHistory *out) {
 
 const char *nt_config_mode_name(NtApprovalMode mode) {
     switch (mode) {
-        case NT_APPROVAL_AUDIT:  return "audit";
-        case NT_APPROVAL_COWBOY: return "cowboy";
-        default:                 return "confirm";
+        case NT_APPROVAL_AUDIT: return "audit";
+        case NT_APPROVAL_YOLO:  return "yolo";
+        default:                return "confirm";
     }
 }
 
@@ -230,17 +232,41 @@ int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
         if (nt_config_load_file(cfg, "ntcode.json", errbuf, errlen) != 0) {
             return -1;
         }
-    } else if (exe_dir && *exe_dir) {
-        char candidate[512];
+    } else {
+        int loaded = 0;
 #ifdef _WIN32
-        snprintf(candidate, sizeof(candidate), "%s\\ntcode.json", exe_dir);
-#else
-        snprintf(candidate, sizeof(candidate), "%s/ntcode.json", exe_dir);
-#endif
-        if (file_exists_simple(candidate)) {
-            if (nt_config_load_file(cfg, candidate, errbuf, errlen) != 0) {
+        char global_cfg[512];
+        if (nt_install_get_global_config_path(global_cfg, sizeof(global_cfg)) == 0 &&
+            file_exists_simple(global_cfg)) {
+            if (nt_config_load_file(cfg, global_cfg, errbuf, errlen) != 0) {
                 return -1;
             }
+            loaded = 1;
+        }
+#endif
+        if (!loaded && exe_dir && *exe_dir) {
+            char candidate[512];
+#ifdef _WIN32
+            snprintf(candidate, sizeof(candidate), "%s\\ntcode.json", exe_dir);
+#else
+            snprintf(candidate, sizeof(candidate), "%s/ntcode.json", exe_dir);
+#endif
+            if (file_exists_simple(candidate)) {
+                if (nt_config_load_file(cfg, candidate, errbuf, errlen) != 0) {
+                    return -1;
+                }
+                loaded = 1;
+            }
+#ifdef _WIN32
+            if (!loaded) {
+                snprintf(candidate, sizeof(candidate), "%s\\config.json", exe_dir);
+                if (file_exists_simple(candidate)) {
+                    if (nt_config_load_file(cfg, candidate, errbuf, errlen) != 0) {
+                        return -1;
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -352,6 +378,18 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
 
     int rc = 0;
 #ifdef _WIN32
+    {
+        const char *s1 = strrchr(path, '\\');
+        const char *s2 = strrchr(path, '/');
+        const char *sep = (s1 > s2) ? s1 : s2;
+        if (sep && sep > path) {
+            char *pdir = nt_strndup(path, (size_t)(sep - path));
+            if (pdir) {
+                nt_fs_mkdirs(pdir);
+                free(pdir);
+            }
+        }
+    }
     wchar_t *wp = nt_utf8_to_utf16(path);
     if (!wp) {
         if (errbuf && errlen) snprintf(errbuf, errlen, "invalid UTF-8 path: %s", path);

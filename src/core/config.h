@@ -17,7 +17,7 @@ typedef enum NtReasoningHistory {
 typedef enum NtApprovalMode {
     NT_APPROVAL_CONFIRM = 0,
     NT_APPROVAL_AUDIT = 1,
-    NT_APPROVAL_COWBOY = 2
+    NT_APPROVAL_YOLO = 2
 } NtApprovalMode;
 
 typedef struct NtConfig {

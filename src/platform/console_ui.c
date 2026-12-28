@@ -210,12 +210,13 @@ NtApprovalReply nt_ui_ask_approval(NtConsoleUI *ui, const char *tool_name,
         if (strlen(args_preview) > 400) nt_ui_print(ui, NT_COL_DIM, " ...");
         nt_ui_println(ui, NT_COL_DEFAULT, "");
     }
-    char *ans = nt_ui_read_line(ui, "Allow? [y]es / [n]o / [a]llow turn / [c]owboy: ");
+    char *ans = nt_ui_read_line(ui, "Allow? [y]es / [n]o / [a]llow turn / [!] yolo: ");
     if (!ans) return NT_REPLY_NO;
     char ch = (char)tolower((unsigned char)ans[0]);
+    int is_yolo = (ch == '!' || ch == 'c' || nt_stricmp(ans, "yolo") == 0 || nt_stricmp(ans, "cowboy") == 0);
     free(ans);
     if (ch == 'y') return NT_REPLY_YES;
     if (ch == 'a') return NT_REPLY_ALLOW_TURN;
-    if (ch == 'c') return NT_REPLY_COWBOY;
+    if (is_yolo) return NT_REPLY_YOLO;
     return NT_REPLY_NO;
 }

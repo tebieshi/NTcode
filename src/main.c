@@ -1,6 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include "pcre2.h"
@@ -11,12 +14,13 @@
 #include "core/agent_loop.h"
 #include "core/config.h"
 #include "net/tls_sock.h"
+#include "platform/install_helper.h"
 #include "platform/os_caps.h"
 #include "platform/utf.h"
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.0.0 (i686-nt5.0)"
+#define NTCODE_VERSION "1.0.1 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -24,6 +28,7 @@ static void print_usage(FILE *out) {
             "Usage:\n"
             "  ntcode [options]                          Start interactive chat/coding session\n"
             "  ntcode --gui [options]                    Launch native Windows 2000 GUI\n"
+            "  ntcode --setup [--gui]                    Run first-time setup wizard\n"
             "  ntcode [options] -p \"<prompt>\"            Run one-shot prompt\n"
             "  ntcode --init-config [path]               Write starter ntcode.json\n"
             "  ntcode --caps [--json]                    Print OS capabilities\n"
@@ -31,17 +36,140 @@ static void print_usage(FILE *out) {
             "  ntcode --applet <rg|curl|jq> [args...]    Run built-in CLI applet\n"
             "  ntcode --version | --help\n\n"
             "Options:\n"
-            "  --config <path>            Config JSON path (default: ./ntcode.json)\n"
+            "  --config <path>            Config JSON path (default: ./ntcode.json or Documents\\NTcode\\config.json)\n"
             "  --base-url <url>           OpenAI-compatible API base URL\n"
             "  --api-key <key>            API key (or NTCODE_API_KEY / OPENAI_API_KEY)\n"
             "  --model <name>             Model identifier\n"
             "  --reasoning-effort <lvl>   e.g. low, medium, high, xhigh\n"
-            "  --mode <audit|confirm|cowboy>\n"
+            "  --mode <audit|confirm|yolo>\n"
             "  --trust-cwd                Auto-allow edits inside current directory\n"
             "  --plain                    Disable Win32 console colors\n"
             "  --keep-console             Keep console attached when using --gui\n"
             "  --no-verify-tls            Disable TLS certificate verification\n",
             NTCODE_VERSION);
+}
+
+static void prompt_line_buf(const char *label, const char *def_val, char *out, size_t out_len) {
+    if (def_val && def_val[0]) {
+        printf("%s [%s]: ", label, def_val);
+    } else {
+        printf("%s: ", label);
+    }
+    fflush(stdout);
+    char line[512];
+    if (!fgets(line, sizeof(line), stdin)) {
+        if (def_val && def_val != out) snprintf(out, out_len, "%s", def_val);
+        return;
+    }
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n' || line[n - 1] == ' ' || line[n - 1] == '\t')) {
+        line[--n] = '\0';
+    }
+    if (n > 0) {
+        snprintf(out, out_len, "%s", line);
+    } else if (def_val && def_val != out) {
+        snprintf(out, out_len, "%s", def_val);
+    }
+}
+
+static int prompt_yes_no(const char *label, int default_yes) {
+    printf("%s [%s]: ", label, default_yes ? "Y/n" : "y/N");
+    fflush(stdout);
+    char line[64];
+    if (!fgets(line, sizeof(line), stdin)) return default_yes;
+    if (line[0] == '\r' || line[0] == '\n' || line[0] == '\0') return default_yes;
+    if (line[0] == 'y' || line[0] == 'Y') return 1;
+    if (line[0] == 'n' || line[0] == 'N') return 0;
+    return default_yes;
+}
+
+static int run_cli_setup(NtConfig *cfg, const NtOsCaps *caps) {
+    char global_dir[512] = {0};
+    char global_cfg[512] = {0};
+    nt_install_get_global_dir(global_dir, sizeof(global_dir));
+    nt_install_get_global_config_path(global_cfg, sizeof(global_cfg));
+
+    printf("\nNTcode %s First-Time Setup (%s)\n", NTCODE_VERSION, caps->os_name);
+    printf("--------------------------------------------------\n");
+    printf("Global config: %s\n\n", global_cfg[0] ? global_cfg : "ntcode.json");
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", cfg->base_url);
+    prompt_line_buf("Base URL", buf, cfg->base_url, sizeof(cfg->base_url));
+
+    printf("API Key (leave blank for local endpoint)%s: ",
+           cfg->api_key[0] ? " [keep existing]" : "");
+    fflush(stdout);
+    char key_in[256];
+    if (fgets(key_in, sizeof(key_in), stdin)) {
+        size_t kn = strlen(key_in);
+        while (kn > 0 && (key_in[kn - 1] == '\r' || key_in[kn - 1] == '\n')) key_in[--kn] = '\0';
+        if (kn > 0) snprintf(cfg->api_key, sizeof(cfg->api_key), "%s", key_in);
+    }
+
+    snprintf(buf, sizeof(buf), "%s", cfg->model);
+    prompt_line_buf("Model", buf, cfg->model, sizeof(cfg->model));
+
+    char ebuf[32];
+    snprintf(ebuf, sizeof(ebuf), "%s", cfg->reasoning_effort);
+    prompt_line_buf("Reasoning effort (none/low/medium/high/xhigh)", ebuf, ebuf, sizeof(ebuf));
+    if (nt_stricmp(ebuf, "none") == 0 || ebuf[0] == '\0') cfg->reasoning_effort[0] = '\0';
+    else snprintf(cfg->reasoning_effort, sizeof(cfg->reasoning_effort), "%s", ebuf);
+
+    char mbuf[32];
+    snprintf(mbuf, sizeof(mbuf), "%s", nt_config_mode_name(cfg->approval_mode));
+    prompt_line_buf("Default mode (confirm/audit/yolo)", mbuf, mbuf, sizeof(mbuf));
+    NtApprovalMode parsed;
+    if (nt_config_parse_mode(mbuf, &parsed) == 0) cfg->approval_mode = parsed;
+
+    cfg->trust_cwd = prompt_yes_no("Trust current directory for file edits?", cfg->trust_cwd);
+
+    int do_copy = prompt_yes_no("Copy ntcode.exe into Documents\\NTcode\\?", 1);
+    int do_lnk = prompt_yes_no("Create \"NTcode\" shortcut on Desktop?", 1);
+
+    const char *save_path = global_cfg[0] ? global_cfg : "ntcode.json";
+    char err[256] = {0};
+    if (nt_config_save_file(cfg, save_path, err, sizeof(err)) == 0) {
+        snprintf(cfg->config_path, sizeof(cfg->config_path), "%s", save_path);
+        printf("[OK] Saved config: %s\n", save_path);
+    } else {
+        fprintf(stderr, "[WARN] Failed to save config: %s\n", err);
+    }
+
+    char target_exe[512] = {0};
+#ifdef _WIN32
+    wchar_t wself[MAX_PATH];
+    if (GetModuleFileNameW(NULL, wself, MAX_PATH) > 0) {
+        char *su = nt_utf16_to_utf8(wself);
+        if (su) {
+            snprintf(target_exe, sizeof(target_exe), "%s", su);
+            free(su);
+        }
+    }
+#endif
+    if (do_copy) {
+        char dest_exe[512] = {0};
+        err[0] = '\0';
+        if (nt_install_copy_exe_to_global(dest_exe, sizeof(dest_exe), err, sizeof(err)) == 0) {
+            snprintf(target_exe, sizeof(target_exe), "%s", dest_exe);
+            printf("[OK] Installed exe: %s\n", dest_exe);
+        } else {
+            fprintf(stderr, "[WARN] Failed to copy exe: %s\n", err);
+        }
+    }
+
+    if (do_lnk && target_exe[0]) {
+        char lnk_out[512] = {0};
+        err[0] = '\0';
+        if (nt_install_create_desktop_shortcut(target_exe, global_dir[0] ? global_dir : NULL,
+                                               lnk_out, sizeof(lnk_out), err, sizeof(err)) == 0) {
+            printf("[OK] Created shortcut: %s\n", lnk_out);
+        } else {
+            fprintf(stderr, "[WARN] Failed to create shortcut: %s\n", err);
+        }
+    }
+    printf("--------------------------------------------------\n\n");
+    return 0;
 }
 
 static int test_os_caps(void) {
@@ -337,6 +465,7 @@ int main(int argc, char **argv) {
     int cli_verify_tls = -1;
     int cli_gui = 0;
     int cli_keep_console = 0;
+    int cli_setup = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -359,6 +488,11 @@ int main(int argc, char **argv) {
             cli_plain = 1;
         } else if (strcmp(argv[i], "--gui") == 0) {
             cli_gui = 1;
+        } else if (strcmp(argv[i], "--setup") == 0) {
+            cli_setup = 1;
+        } else if (strcmp(argv[i], "--yolo") == 0 || strcmp(argv[i], "--cowboy") == 0) {
+            /* --cowboy intentionally kept undocumented as a legacy easter egg. */
+            cli_mode = "yolo";
         } else if (strcmp(argv[i], "--keep-console") == 0) {
             cli_keep_console = 1;
         } else if (strcmp(argv[i], "--no-verify-tls") == 0) {
@@ -387,7 +521,7 @@ int main(int argc, char **argv) {
     if (cli_mode) {
         NtApprovalMode m;
         if (nt_config_parse_mode(cli_mode, &m) != 0) {
-            fprintf(stderr, "Invalid --mode value: %s (use audit, confirm, or cowboy)\n", cli_mode);
+            fprintf(stderr, "Invalid --mode value: %s (use audit, confirm, or yolo)\n", cli_mode);
             nt_config_free(&cfg);
             return 2;
         }
@@ -400,9 +534,37 @@ int main(int argc, char **argv) {
     NtOsCaps caps;
     nt_os_caps_probe(&caps);
 
-    int rc = cli_gui
-        ? nt_gui_run(&cfg, &caps, cli_keep_console)
-        : nt_agent_run(&cfg, &caps, one_shot);
+    int had_config_file = (cfg.config_path[0] != '\0');
+    int had_explicit_conn = (cli_base_url != NULL || cli_api_key != NULL ||
+                             getenv("NTCODE_API_KEY") != NULL ||
+                             getenv("OPENAI_API_KEY") != NULL);
+
+    int rc = 0;
+    if (cli_setup) {
+        if (cli_gui) {
+            int wrc = nt_gui_run_setup_wizard(&cfg, &caps, 0, cli_keep_console);
+            rc = (wrc == 1) ? nt_gui_run(&cfg, &caps, cli_keep_console) : 0;
+        } else {
+            rc = run_cli_setup(&cfg, &caps);
+        }
+    } else if (!had_config_file && !had_explicit_conn && !one_shot) {
+        if (cli_gui) {
+            int wrc = nt_gui_run_setup_wizard(&cfg, &caps, 1, cli_keep_console);
+            rc = (wrc == 1) ? nt_gui_run(&cfg, &caps, cli_keep_console) : 0;
+        } else {
+#ifdef _WIN32
+            DWORD cm = 0;
+            if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &cm)) {
+                run_cli_setup(&cfg, &caps);
+            }
+#endif
+            rc = nt_agent_run(&cfg, &caps, one_shot);
+        }
+    } else {
+        rc = cli_gui
+            ? nt_gui_run(&cfg, &caps, cli_keep_console)
+            : nt_agent_run(&cfg, &caps, one_shot);
+    }
     nt_net_cleanup();
     nt_config_free(&cfg);
     return rc;

@@ -18,7 +18,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.0.0 (i686-nt5.0)"
+#define AGENT_VERSION "1.0.1 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -624,7 +624,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
             if (dec == NT_DECISION_ASK) {
                 if (!interactive || !s->cbs.on_ask_approval) {
                     dec = NT_DECISION_DENY;
-                    snprintf(reason, sizeof(reason), "denied in non-interactive confirm mode (use --mode cowboy or --trust-cwd)");
+                    snprintf(reason, sizeof(reason), "denied in non-interactive confirm mode (use --mode yolo or --trust-cwd)");
                 } else {
                     NtApprovalReply ar = s->cbs.on_ask_approval(names[i], args[i], reason, s->cbs.ctx);
                     if (ar == NT_REPLY_YES) {
@@ -632,12 +632,12 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                     } else if (ar == NT_REPLY_ALLOW_TURN) {
                         allow_turn = 1;
                         dec = NT_DECISION_ALLOW;
-                    } else if (ar == NT_REPLY_COWBOY) {
-                        s->cfg->approval_mode = NT_APPROVAL_COWBOY;
+                    } else if (ar == NT_REPLY_YOLO) {
+                        s->cfg->approval_mode = NT_APPROVAL_YOLO;
                         if (s->cbs.on_mode_changed) {
                             s->cbs.on_mode_changed(s->cfg->approval_mode, s->cbs.ctx);
                         }
-                        emit_println(s, NT_COL_MAGENTA, "Switched to cowboy mode (all mutations auto-approved, /undo still active).");
+                        emit_println(s, NT_COL_MAGENTA, "Switched to yolo mode (all mutations auto-approved, /undo still active).");
                         dec = NT_DECISION_ALLOW;
                     } else {
                         dec = NT_DECISION_DENY;
@@ -716,7 +716,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "Commands:\n"
             "  /help                  Show this help\n"
             "  /caps                  Show detected OS capabilities\n"
-            "  /mode <audit|confirm|cowboy>\n"
+            "  /mode <audit|confirm|yolo>\n"
             "  /model <name>          Switch active model\n"
             "  /effort <none|low|medium|high|xhigh>\n"
             "  /thinking              Toggle thinking token display\n"
@@ -745,7 +745,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             snprintf(msg, sizeof(msg), "Approval mode: %s", nt_config_mode_name(m));
             emit_println(s, NT_COL_GREEN, msg);
         } else {
-            emit_println(s, NT_COL_RED, "Invalid mode. Use audit, confirm, or cowboy.");
+            emit_println(s, NT_COL_RED, "Invalid mode. Use audit, confirm, or yolo.");
         }
         return 0;
     }

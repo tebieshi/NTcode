@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.0.0 LANGUAGES C CXX)
+project(ntcode VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -79,6 +79,7 @@ add_executable(ntcode
     src/platform/os_caps.c
     src/platform/console_ui.c
     src/platform/win32_gui.c
+    src/platform/install_helper.cpp
     assets/ntcode.rc
     src/net/tls_sock.c
     src/net/http_sse.c
@@ -101,7 +102,7 @@ add_executable(ntcode
     src/applets/applets.c
 )
 
-set_source_files_properties(src/tools/wmi_query.cpp src/tools/com_tools.cpp src/tools/a11y_tools.cpp PROPERTIES
+set_source_files_properties(src/tools/wmi_query.cpp src/tools/com_tools.cpp src/tools/a11y_tools.cpp src/platform/install_helper.cpp PROPERTIES
     COMPILE_OPTIONS "-fno-exceptions;-fno-rtti;-nostdinc++"
 )
 
