@@ -251,21 +251,21 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         return -1;
     }
     const char *tpl =
-        "{\n"
-        "  \"base_url\": \"https://openrouter.ai/api/v1\",\n"
-        "  \"api_key\": \"\",\n"
-        "  \"model\": \"qwen/qwen3-coder\",\n"
-        "  \"reasoning_effort\": \"medium\",\n"
-        "  \"reasoning_history\": \"interleaved\",\n"
-        "  \"parallel_tool_calls\": true,\n"
-        "  \"include_usage\": true,\n"
-        "  \"prompt_cache_key\": \"auto\",\n"
-        "  \"approval_mode\": \"confirm\",\n"
-        "  \"trust_cwd\": false,\n"
-        "  \"verify_tls\": true,\n"
-        "  \"timeout_ms\": 120000,\n"
-        "  \"max_turns\": 25\n"
-        "}\n";
+        "{\r\n"
+        "  \"base_url\": \"https://openrouter.ai/api/v1\",\r\n"
+        "  \"api_key\": \"\",\r\n"
+        "  \"model\": \"qwen/qwen3-coder\",\r\n"
+        "  \"reasoning_effort\": \"medium\",\r\n"
+        "  \"reasoning_history\": \"interleaved\",\r\n"
+        "  \"parallel_tool_calls\": true,\r\n"
+        "  \"include_usage\": true,\r\n"
+        "  \"prompt_cache_key\": \"auto\",\r\n"
+        "  \"approval_mode\": \"confirm\",\r\n"
+        "  \"trust_cwd\": false,\r\n"
+        "  \"verify_tls\": true,\r\n"
+        "  \"timeout_ms\": 120000,\r\n"
+        "  \"max_turns\": 25\r\n"
+        "}\r\n";
     size_t n = strlen(tpl);
     size_t w = fwrite(tpl, 1, n, f);
     fclose(f);
