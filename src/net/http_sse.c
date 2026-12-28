@@ -317,6 +317,8 @@ static int run_http_exchange(const char *method, const char *url_str,
                              char *tls_proto_out, size_t tls_proto_len,
                              char *tls_cipher_out, size_t tls_cipher_len,
                              char *errbuf, size_t errlen) {
+    nt_http_parser_init(parser_out, sse_mode, on_sse, sse_ctx);
+
     NtUrl u;
     if (nt_url_parse(url_str, &u) != 0) {
         if (errbuf && errlen) snprintf(errbuf, errlen, "invalid URL: %s", url_str ? url_str : "(null)");
@@ -370,8 +372,6 @@ static int run_http_exchange(const char *method, const char *url_str,
         }
     }
 
-    nt_http_parser_init(parser_out, sse_mode, on_sse, sse_ctx);
-
     char buf[4096];
     for (;;) {
         int n = nt_conn_read(conn, buf, sizeof(buf));
@@ -417,6 +417,7 @@ int nt_http_request(const char *method, const char *url,
     if (!resp_out) return -1;
     nt_http_response_init(resp_out);
     NtHttpParser parser;
+    memset(&parser, 0, sizeof(parser));
     int rc = run_http_exchange(method ? method : "GET", url,
                                headers, header_count, body, body_len,
                                timeout_ms, verify_tls,
@@ -445,6 +446,7 @@ int nt_http_post_sse(const char *url,
                      int *status_out, NtStrBuf *err_body_out,
                      char *errbuf, size_t errlen) {
     NtHttpParser parser;
+    memset(&parser, 0, sizeof(parser));
     int rc = run_http_exchange("POST", url,
                                headers, header_count, body, body_len,
                                timeout_ms, verify_tls,
