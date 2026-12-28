@@ -38,6 +38,9 @@ void nt_sha256_hex(const void *data, size_t len, char out_hex[65]);
 /* Normalize line endings: when to_crlf != 0 converts bare LF -> CRLF without doubling CRLF. */
 int nt_normalize_line_endings(const char *src, size_t src_len, int to_crlf, NtStrBuf *out);
 
+/* Return 1 if reasoning_content looks like an opaque/encrypted ciphertext blob (e.g. rt1.1.<b64>). */
+int nt_is_opaque_reasoning(const char *s, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -18,7 +18,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "0.1.0-m2 (i686-nt5.0)"
+#define AGENT_VERSION "0.1.0-m3 (i686-nt5.0)"
 
 static int combined_restore_cb(const char *kind,
                                const char *target_path,
@@ -41,28 +41,81 @@ typedef struct AgentState {
     char session_id[48];
     char cwd[MAX_PATH * 2];
     int user_turn;
+    int show_thinking;
     NtUsage total_usage;
 } AgentState;
 
 typedef struct StreamUiCtx {
     NtConsoleUI *ui;
+    int show_thinking;
     int in_reasoning;
+    int reasoning_mode; /* 0=probing, 1=streaming plain, 2=suppressed opaque, 3=hidden by user */
+    size_t reasoning_bytes;
+    NtStrBuf reason_probe;
     int in_content;
 } StreamUiCtx;
 
+static void finish_reasoning_display(StreamUiCtx *sc) {
+    if (!sc->in_reasoning) return;
+    if (sc->reasoning_mode == 0 && sc->reason_probe.len > 0) {
+        if (nt_is_opaque_reasoning(sc->reason_probe.data, sc->reason_probe.len)) {
+            sc->reasoning_mode = 2;
+        } else {
+            nt_ui_println(sc->ui, NT_COL_DIM, "[thinking]");
+            nt_ui_write(sc->ui, NT_COL_DIM, sc->reason_probe.data, sc->reason_probe.len);
+            sc->reasoning_mode = 1;
+        }
+    }
+    if (sc->reasoning_mode == 2) {
+        char note[96];
+        snprintf(note, sizeof(note), "[thinking: opaque token, %lu bytes]",
+                 (unsigned long)sc->reasoning_bytes);
+        nt_ui_println(sc->ui, NT_COL_DIM, note);
+    } else if (sc->reasoning_mode == 3) {
+        char note[96];
+        snprintf(note, sizeof(note), "[thinking: hidden, %lu bytes]",
+                 (unsigned long)sc->reasoning_bytes);
+        nt_ui_println(sc->ui, NT_COL_DIM, note);
+    } else if (sc->reasoning_mode == 1) {
+        nt_ui_println(sc->ui, NT_COL_DEFAULT, "");
+    }
+    sc->in_reasoning = 0;
+    nt_sb_free(&sc->reason_probe);
+}
+
 static void on_stream_reasoning(const char *delta, size_t len, void *ctx) {
     StreamUiCtx *sc = (StreamUiCtx *)ctx;
-    if (!sc->in_reasoning) {
-        sc->in_reasoning = 1;
-        nt_ui_println(sc->ui, NT_COL_DIM, "[thinking]");
+    sc->in_reasoning = 1;
+    sc->reasoning_bytes += len;
+
+    if (!sc->show_thinking) {
+        sc->reasoning_mode = 3;
+        return;
     }
-    nt_ui_write(sc->ui, NT_COL_DIM, delta, len);
+    if (sc->reasoning_mode == 2) return;
+    if (sc->reasoning_mode == 1) {
+        nt_ui_write(sc->ui, NT_COL_DIM, delta, len);
+        return;
+    }
+
+    nt_sb_append(&sc->reason_probe, delta, len);
+    if (sc->reason_probe.len >= 64) {
+        if (nt_is_opaque_reasoning(sc->reason_probe.data, sc->reason_probe.len)) {
+            sc->reasoning_mode = 2;
+            nt_sb_free(&sc->reason_probe);
+        } else {
+            nt_ui_println(sc->ui, NT_COL_DIM, "[thinking]");
+            nt_ui_write(sc->ui, NT_COL_DIM, sc->reason_probe.data, sc->reason_probe.len);
+            nt_sb_free(&sc->reason_probe);
+            sc->reasoning_mode = 1;
+        }
+    }
 }
 
 static void on_stream_content(const char *delta, size_t len, void *ctx) {
     StreamUiCtx *sc = (StreamUiCtx *)ctx;
     if (sc->in_reasoning && !sc->in_content) {
-        nt_ui_println(sc->ui, NT_COL_DEFAULT, "");
+        finish_reasoning_display(sc);
     }
     sc->in_content = 1;
     nt_ui_write(sc->ui, NT_COL_BRIGHT, delta, len);
@@ -73,9 +126,9 @@ static void on_stream_tool_start(size_t index, const char *id, const char *name,
     (void)id;
     (void)name;
     StreamUiCtx *sc = (StreamUiCtx *)ctx;
-    if (sc->in_reasoning || sc->in_content) {
+    if (sc->in_reasoning) finish_reasoning_display(sc);
+    if (sc->in_content) {
         nt_ui_println(sc->ui, NT_COL_DEFAULT, "");
-        sc->in_reasoning = 0;
         sc->in_content = 0;
     }
 }
@@ -113,10 +166,11 @@ static void add_system_prompt(AgentState *st) {
         "Approval mode: %s\n\n"
         "Environment capabilities (OsCaps):\n%s\n\n"
         "Guidelines:\n"
-        "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect) over cmd.exe one-liners.\n"
+        "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect, com_inspect, com_eval, win32_ui) over cmd.exe one-liners.\n"
         "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo.\n"
         "- fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
         "- Use sys_inspect(kind='services'|'ports'|'processes'|'wmi') to inspect OS state and harden services/registry safely.\n"
+        "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), falling back to Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs).\n"
         "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
         "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
@@ -215,6 +269,30 @@ static void print_tool_result_summary(NtConsoleUI *ui, const char *name, const c
                  yyjson_is_str(kd) ? yyjson_get_str(kd) : "?",
                  yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
         nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "com_inspect") == 0) {
+        yyjson_val *src = yyjson_obj_get(root, "source");
+        yyjson_val *ct = yyjson_obj_get(root, "count");
+        snprintf(line, sizeof(line), "  -> OK (%s: %lld item(s))",
+                 yyjson_is_str(src) ? yyjson_get_str(src) : "ROT",
+                 yyjson_is_int(ct) ? (long long)yyjson_get_int(ct) : 0LL);
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "com_eval") == 0) {
+        yyjson_val *ov = yyjson_obj_get(root, "output");
+        size_t olen = yyjson_is_str(ov) ? yyjson_get_len(ov) : 0;
+        snprintf(line, sizeof(line), "  -> OK (%lu bytes output)", (unsigned long)olen);
+        nt_ui_println(ui, NT_COL_GREEN, line);
+    } else if (strcmp(name, "win32_ui") == 0) {
+        yyjson_val *act = yyjson_obj_get(root, "action");
+        yyjson_val *ct = yyjson_obj_get(root, "count");
+        if (yyjson_is_int(ct)) {
+            snprintf(line, sizeof(line), "  -> OK (%s: %lld item(s))",
+                     yyjson_is_str(act) ? yyjson_get_str(act) : "?",
+                     (long long)yyjson_get_int(ct));
+        } else {
+            snprintf(line, sizeof(line), "  -> OK (%s)",
+                     yyjson_is_str(act) ? yyjson_get_str(act) : "done");
+        }
+        nt_ui_println(ui, NT_COL_GREEN, line);
     } else {
         nt_ui_println(ui, NT_COL_GREEN, "  -> OK");
     }
@@ -242,6 +320,8 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
         StreamUiCtx sc;
         memset(&sc, 0, sizeof(sc));
         sc.ui = &st->ui;
+        sc.show_thinking = st->show_thinking;
+        nt_sb_init(&sc.reason_probe);
 
         NtStreamCallbacks cbs;
         cbs.on_reasoning = on_stream_reasoning;
@@ -260,7 +340,9 @@ static int run_user_turn(AgentState *st, const char *prompt, int interactive) {
                                     nt_tools_schema_json(), &cbs,
                                     &reply, &usage, finish_reason, sizeof(finish_reason),
                                     err, sizeof(err));
-        if (sc.in_reasoning || sc.in_content) {
+        if (sc.in_reasoning) finish_reasoning_display(&sc);
+        nt_sb_free(&sc.reason_probe);
+        if (sc.in_content) {
             nt_ui_println(&st->ui, NT_COL_DEFAULT, "");
         }
         if (rc != 0) {
@@ -404,7 +486,8 @@ static int handle_slash_command(AgentState *st, const char *line) {
             "  /mode <audit|confirm|cowboy>\n"
             "  /model <name>          Switch active model\n"
             "  /effort <none|low|medium|high|xhigh>\n"
-            "  /undo                  Restore files from last mutated turn\n"
+            "  /thinking              Toggle thinking token display\n"
+            "  /undo                  Restore files/registry from last mutated turn\n"
             "  /usage                 Show cumulative token usage\n"
             "  /clear                 Reset conversation history\n"
             "  /quit                  Exit NTcode");
@@ -446,6 +529,12 @@ static int handle_slash_command(AgentState *st, const char *line) {
         nt_ui_println(&st->ui, NT_COL_GREEN, msg);
         return 0;
     }
+    if (strcmp(line, "/thinking") == 0) {
+        st->show_thinking = !st->show_thinking;
+        nt_ui_println(&st->ui, NT_COL_GREEN,
+                      st->show_thinking ? "Thinking display: on" : "Thinking display: hidden");
+        return 0;
+    }
     if (strcmp(line, "/undo") == 0) {
         if (!st->store) {
             nt_ui_println(&st->ui, NT_COL_RED, "Undo store unavailable.");
@@ -485,6 +574,7 @@ int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_promp
     memset(&st, 0, sizeof(st));
     st.cfg = cfg;
     st.caps = caps;
+    st.show_thinking = 1;
     nt_ui_init(&st.ui, cfg->plain_ui);
     nt_history_init(&st.hist);
     make_session_id(st.session_id);

@@ -295,3 +295,19 @@ int nt_normalize_line_endings(const char *src, size_t src_len, int to_crlf, NtSt
     }
     return 0;
 }
+
+int nt_is_opaque_reasoning(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    if ((len >= 4 && memcmp(s, "rt1.", 4) == 0) ||
+        (len >= 5 && memcmp(s, "gAAAA", 5) == 0)) {
+        return 1;
+    }
+    if (len < 48) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        int ok = (isalnum(c) || c == '+' || c == '/' || c == '=' ||
+                  c == '.' || c == '_' || c == '-');
+        if (!ok) return 0;
+    }
+    return 1;
+}

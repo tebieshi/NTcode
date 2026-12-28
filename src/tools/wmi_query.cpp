@@ -220,7 +220,9 @@ extern "C" char *nt_wmi_query_json(const char *wql, const char *ns, int max_rows
     for (;;) {
         IWbemClassObject *obj = NULL;
         ULONG returned = 0;
-        hr = enm->Next(5000, 1, &obj, &returned);
+        /* Allow 15s on first row so Win2K's lazy-started WinMgmt service can warm up. */
+        LONG timeout_ms = (count == 0) ? 15000 : 5000;
+        hr = enm->Next(timeout_ms, 1, &obj, &returned);
         if (FAILED(hr) || returned == 0 || !obj) break;
 
         if (count >= max_rows) {

@@ -5,9 +5,11 @@
 
 #include "yyjson.h"
 
+#include "tools/com_tools.h"
 #include "tools/fs_tools.h"
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
+#include "tools/win32_ui.h"
 
 static const char *const TOOLS_SCHEMA_JSON =
 "["
@@ -178,6 +180,60 @@ static const char *const TOOLS_SCHEMA_JSON =
 "        \"required\": [\"kind\"]"
 "      }"
 "    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"com_inspect\","
+"      \"description\": \"Discover COM Automation schemas via ITypeInfo/TypeLib without launching heavy GUI apps, or pass target='ROT' to list running COM monikers.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"target\": {\"type\": \"string\", \"description\": \"ProgID (e.g. Shell.Application, WScript.Shell, Excel.Application) or 'ROT'.\"},"
+"          \"member\": {\"type\": \"string\", \"description\": \"Optional substring filter for method/property names or ROT monikers.\"},"
+"          \"max_members\": {\"type\": \"integer\", \"description\": \"Maximum members returned (default 80).\"}"
+"        },"
+"        \"required\": [\"target\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"com_eval\","
+"      \"description\": \"Execute a short JScript or VBScript COM automation snippet via Windows ActiveScript on an STA worker thread with a Win32 modal-dialog watchdog. Use NT.print(msg) to emit output.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"script\": {\"type\": \"string\", \"description\": \"JScript or VBScript code to execute. Use NT.print(...) for output.\"},"
+"          \"language\": {\"type\": \"string\", \"enum\": [\"jscript\", \"vbscript\"], \"description\": \"Scripting language (default: jscript).\"},"
+"          \"timeout_ms\": {\"type\": \"integer\", \"description\": \"Timeout in ms (default 15000, max 60000).\"}"
+"        },"
+"        \"required\": [\"script\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"win32_ui\","
+"      \"description\": \"Inspect and drive classic Win32 windows, controls, menus, and modal dialogs via HWND.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"action\": {\"type\": \"string\", \"enum\": [\"list_windows\", \"tree\", \"menus\", \"find_dialogs\", \"menu_cmd\", \"click\", \"set_text\", \"focus\", \"close\"]},"
+"          \"hwnd\": {\"type\": \"string\", \"description\": \"Window/control handle (hex string such as 0x102a4).\"},"
+"          \"cmd_id\": {\"type\": \"integer\", \"description\": \"Menu command ID for menu_cmd.\"},"
+"          \"text\": {\"type\": \"string\", \"description\": \"Text to set for set_text.\"},"
+"          \"filter\": {\"type\": \"string\", \"description\": \"Substring filter for list_windows.\"},"
+"          \"only_visible\": {\"type\": \"boolean\", \"description\": \"Only visible windows (default true).\"},"
+"          \"pid\": {\"type\": \"integer\", \"description\": \"Optional PID filter for find_dialogs.\"},"
+"          \"max_results\": {\"type\": \"integer\"},"
+"          \"max_nodes\": {\"type\": \"integer\"}"
+"        },"
+"        \"required\": [\"action\"]"
+"      }"
+"    }"
 "  }"
 "]";
 
@@ -203,6 +259,9 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
     if (strcmp(name, "reg_write") == 0)   return nt_tool_reg_write(args_json, caps, store, sid, tid, seq);
     if (strcmp(name, "svc_manage") == 0)  return nt_tool_svc_manage(args_json);
     if (strcmp(name, "sys_inspect") == 0) return nt_tool_sys_inspect(args_json);
+    if (strcmp(name, "com_inspect") == 0) return nt_tool_com_inspect(args_json);
+    if (strcmp(name, "com_eval") == 0)    return nt_tool_com_eval(args_json);
+    if (strcmp(name, "win32_ui") == 0)    return nt_tool_win32_ui(args_json);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);

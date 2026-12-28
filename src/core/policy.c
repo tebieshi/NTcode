@@ -120,9 +120,30 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         strcmp(tool_name, "fs_glob") == 0 ||
         strcmp(tool_name, "fs_grep") == 0 ||
         strcmp(tool_name, "reg_query") == 0 ||
-        strcmp(tool_name, "sys_inspect") == 0) {
+        strcmp(tool_name, "sys_inspect") == 0 ||
+        strcmp(tool_name, "com_inspect") == 0) {
         set_reason(reason_out, reason_len, "read-only tool");
         return NT_DECISION_ALLOW;
+    }
+
+    /* win32_ui read-only inspection actions are allowed even in audit mode. */
+    if (strcmp(tool_name, "win32_ui") == 0 && args_json && *args_json) {
+        yyjson_doc *wdoc = yyjson_read(args_json, strlen(args_json), 0);
+        if (wdoc) {
+            yyjson_val *av = yyjson_obj_get(yyjson_doc_get_root(wdoc), "action");
+            if (yyjson_is_str(av)) {
+                const char *act = yyjson_get_str(av);
+                if (strcmp(act, "list_windows") == 0 ||
+                    strcmp(act, "tree") == 0 ||
+                    strcmp(act, "menus") == 0 ||
+                    strcmp(act, "find_dialogs") == 0) {
+                    yyjson_doc_free(wdoc);
+                    set_reason(reason_out, reason_len, "read-only UI inspection");
+                    return NT_DECISION_ALLOW;
+                }
+            }
+            yyjson_doc_free(wdoc);
+        }
     }
 
     if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
@@ -195,6 +216,18 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
     if (strcmp(tool_name, "svc_manage") == 0) {
         if (doc) yyjson_doc_free(doc);
         set_reason(reason_out, reason_len, "service control/config change requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
+    if (strcmp(tool_name, "com_eval") == 0) {
+        if (doc) yyjson_doc_free(doc);
+        set_reason(reason_out, reason_len, "COM ActiveScript execution requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
+    if (strcmp(tool_name, "win32_ui") == 0) {
+        if (doc) yyjson_doc_free(doc);
+        set_reason(reason_out, reason_len, "Win32 UI interaction requires confirmation");
         return NT_DECISION_ASK;
     }
 

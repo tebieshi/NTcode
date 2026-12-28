@@ -92,10 +92,12 @@ add_executable(ntcode
     src/tools/proc_tools.c
     src/tools/os_tools.c
     src/tools/wmi_query.cpp
+    src/tools/win32_ui.c
+    src/tools/com_tools.cpp
     src/applets/applets.c
 )
 
-set_source_files_properties(src/tools/wmi_query.cpp PROPERTIES
+set_source_files_properties(src/tools/wmi_query.cpp src/tools/com_tools.cpp PROPERTIES
     COMPILE_OPTIONS "-fno-exceptions;-fno-rtti;-nostdinc++"
 )
 
@@ -129,6 +131,7 @@ target_link_libraries(ntcode PRIVATE
     ole32
     oleaut32
     wbemuuid
+    uuid
 )
 
 target_link_options(ntcode PRIVATE

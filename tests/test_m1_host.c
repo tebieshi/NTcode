@@ -246,6 +246,17 @@ static int test_store_undo(void) {
     return 0;
 }
 
+static int test_opaque_reasoning(void) {
+    CHECK(nt_is_opaque_reasoning("rt1.ggAUAC9zP2p7eRf6507fMBchjkTh6qL+PDRT", 40) == 1, "rt1 prefix");
+    CHECK(nt_is_opaque_reasoning("gAAAAABlxyz123", 14) == 1, "gAAAA prefix");
+    const char *b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/==";
+    CHECK(nt_is_opaque_reasoning(b64, strlen(b64)) == 1, "long base64 token");
+    const char *plain = "Let me inspect the Windows 2000 registry settings before making any edits.";
+    CHECK(nt_is_opaque_reasoning(plain, strlen(plain)) == 0, "normal prose not opaque");
+    printf("[PASS] opaque_reasoning\n");
+    return 0;
+}
+
 static int test_policy(void) {
     NtConfig cfg;
     nt_config_init(&cfg);
@@ -259,6 +270,14 @@ static int test_policy(void) {
           "reg_query in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "sys_inspect", "{\"kind\":\"ports\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
           "sys_inspect in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "com_inspect", "{\"target\":\"ROT\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "com_inspect in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "win32_ui", "{\"action\":\"list_windows\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "win32_ui list_windows in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "win32_ui", "{\"action\":\"click\",\"hwnd\":\"0x1\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "win32_ui click denied in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "com_eval", "{\"script\":\"NT.print(1)\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "com_eval denied in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "fs_write", "{\"path\":\"a.c\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
           "fs_write denied in audit");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "reg_write", "{\"key\":\"HKCU\\\\Test\",\"value\":\"x\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
@@ -278,6 +297,10 @@ static int test_policy(void) {
     CHECK(strstr(reason, "sensitive") != NULL, "expected sensitive reason");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "svc_manage", "{\"name\":\"Messenger\",\"action\":\"stop\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
           "svc_manage must ask in confirm");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "com_eval", "{\"script\":\"NT.print(1)\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "com_eval must ask in confirm");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "win32_ui", "{\"action\":\"menu_cmd\",\"hwnd\":\"0x1\",\"cmd_id\":1}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "win32_ui menu_cmd must ask in confirm");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir /b\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
           "safe dir allowed");
     CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir & del foo\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
@@ -299,12 +322,13 @@ int main(void) {
     int fails = 0;
     fails += test_sha256();
     fails += test_line_endings();
+    fails += test_opaque_reasoning();
     fails += test_request_json();
     fails += test_chunked_sse_parallel_tools();
     fails += test_store_undo();
     fails += test_policy();
     if (fails == 0) {
-        printf("All 6 M2 host tests PASSED.\n");
+        printf("All 7 M3 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);
