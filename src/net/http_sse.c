@@ -349,7 +349,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/0.1.0-m1\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.0.0\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }

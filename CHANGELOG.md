@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to NTcode are documented in this file.
+
+## [1.0.0] - 2026-12-28
+
+First stable release — live-verified on **Windows 2000 SP4 (build 2195)**.
+
+### Added
+- **Foundation (M0):** Single stripped `pei-i386` NT 5.0 executable (`-march=pentiumpro`, `0` SSE instructions, 10 stock Win2K SP4 DLLs), vendored `mbedTLS 3.6.3` (128 root CAs, TLS 1.3), `SQLite 3.49.1`, `PCRE2 10.45`, `yyjson 0.10.0`, dynamic `OsCaps`, and automated Win2K PE import-table gate.
+- **Core Agent Harness (M1):** OpenAI-compatible `/v1/chat/completions` streaming client (`reasoning_content`/`delta.reasoning`, interleaved reasoning, `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`), `fs_read`, `fs_edit`, `fs_write`, `fs_glob`, `fs_grep`, `proc_exec` (Job Object cleanup + `.cmd` applets `rg`, `curl`, `jq`), SQLite SHA-256 `/undo` ledger, Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `cowboy`), and 16-color Win32 Console UI.
+- **OS Admin & Hardening (M2):** `fs_write` auto-CRLF line endings, `reg_query`/`reg_write` (WoW64-safe with unified SQLite `/undo`), `svc_manage` (SCM), and `sys_inspect` (services, dynamic `iphlpapi.dll` ports, Toolhelp32 processes, WMI WQL queries).
+- **COM & Win32 UI Automation (M3):** `com_inspect` (`ITypeInfo`/TypeLib/ROT), `com_eval` (STA `IActiveScript` JScript/VBScript + modal-dialog watchdog), `win32_ui` (`list_windows`, `tree`, `menus`, `menu_cmd`, `click`, `set_text`, `focus`, `close`, `find_dialogs`), opaque reasoning suppression + `/thinking` toggle, and 15s WMI cold-start timeout.
+- **Accessibility & Vision/Input (M4):** `a11y_tree` (dynamic `oleacc.dll` MSAA on Win2K/XP, `CUIAutomation` UIA on Win7+), `screen_capture` (`BitBlt` + `stb_image_write` PNG with multimodal `image_url` attachment), and `input_send` (`SendInput`).
+- **Native Windows 2000 GUI (M5 & M5.1):** Reusable `NtAgentSession` engine powering both Console REPL and `--gui` (`Tahoma 8pt` `COLOR_3DFACE`, `SysTreeView32`, draggable vertical splitter, `RichEdit20W` colorized transcript, quiet token-line toggle, MSAA pane labels, `Ctrl+Enter` prompt, worker-thread `Stop` cancellation, modal approval & CRLF-safe settings dialogs, 4-part status bar, `Shell_NotifyIconW` tray icon), embedded Win2K multi-size DIB icon (`32x32` + `16x16`), `VS_VERSION_INFO` version resource, WMI `kind="wmi"` summaries, and `curl -fsS`/`-fsSL` + `jq -er` short-flag clusters.
+
+### Fixed
+- Dedicated `sse_line_buf` in `NtHttpParser` preventing `[ERROR] invalid HTTP chunk size` when HTTP chunk boundaries split SSE JSON lines mid-line.
+- Initialize `NtHttpParser` before early URL/connection error returns to prevent crashing on invalid URLs or unreachable hosts.
+- Immediate status-bar initial paint on GUI launch.
+- Starter `ntcode.json` and `nt_config_save_file` emit CRLF line endings for Windows 2000 Notepad compatibility.

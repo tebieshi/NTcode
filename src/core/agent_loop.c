@@ -18,7 +18,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "0.1.0-m5.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.0.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
