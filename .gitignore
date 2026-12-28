@@ -1,0 +1,9 @@
+build/
+third_party/
+src/net/ca_bundle_data.c
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.exe
+.DS_Store
