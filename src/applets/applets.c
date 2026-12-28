@@ -1,0 +1,258 @@
+#include "applets/applets.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "yyjson.h"
+
+#include "core/strbuf.h"
+#include "net/http_sse.h"
+#include "net/tls_sock.h"
+#include "tools/fs_tools.h"
+
+/* --- rg applet: PCRE2 recursive grep --- */
+
+static int rg_print_cb(const char *path, int line_no, const char *line, size_t line_len, void *ctx) {
+    (void)ctx;
+    printf("%s:%d:%.*s\n", path, line_no, (int)line_len, line);
+    return 0;
+}
+
+static int applet_rg(int argc, char **argv) {
+    int ci = 0;
+    const char *glob_f = NULL;
+    const char *pattern = NULL;
+    const char *root = ".";
+
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--ignore-case") == 0) {
+            ci = 1;
+        } else if ((strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--glob") == 0) && i + 1 < argc) {
+            glob_f = argv[++i];
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: rg [-i] [-g <glob>] <pattern> [path]\n");
+            return 0;
+        } else if (!pattern) {
+            pattern = argv[i];
+        } else {
+            root = argv[i];
+        }
+    }
+
+    if (!pattern) {
+        fprintf(stderr, "rg: missing pattern (use -h for help)\n");
+        return 2;
+    }
+
+    int count = 0, truncated = 0;
+    char err[256] = {0};
+    if (nt_fs_grep_walk(root, pattern, glob_f, ci, 0, rg_print_cb, NULL, &count, &truncated, err, sizeof(err)) != 0) {
+        fprintf(stderr, "rg: %s\n", err[0] ? err : "search failed");
+        return 2;
+    }
+    return (count > 0) ? 0 : 1;
+}
+
+/* --- curl applet: HTTP/1.1 + mbedTLS TLS 1.3 client --- */
+
+static int applet_curl(int argc, char **argv) {
+    const char *method = "GET";
+    const char *url = NULL;
+    const char *data = NULL;
+    const char *out_path = NULL;
+    int include_headers = 0;
+    int verify_tls = 1;
+    NtHttpHeader headers[16];
+    char *hdr_dups[16];
+    size_t hcount = 0;
+    size_t dcount = 0;
+
+    for (int i = 0; i < argc; ++i) {
+        if ((strcmp(argv[i], "-X") == 0 || strcmp(argv[i], "--request") == 0) && i + 1 < argc) {
+            method = argv[++i];
+        } else if ((strcmp(argv[i], "-H") == 0 || strcmp(argv[i], "--header") == 0) && i + 1 < argc) {
+            if (hcount < 16) {
+                char *copy = nt_strdup(argv[++i]);
+                hdr_dups[dcount++] = copy;
+                char *colon = strchr(copy, ':');
+                if (colon) {
+                    *colon = '\0';
+                    char *val = colon + 1;
+                    while (*val == ' ' || *val == '\t') ++val;
+                    headers[hcount].name = copy;
+                    headers[hcount].value = val;
+                    ++hcount;
+                }
+            } else {
+                ++i;
+            }
+        } else if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--data") == 0) && i + 1 < argc) {
+            data = argv[++i];
+            if (strcmp(method, "GET") == 0) method = "POST";
+        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "-i") == 0) {
+            include_headers = 1;
+        } else if (strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--insecure") == 0) {
+            verify_tls = 0;
+        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0) {
+            /* Already quiet by default. */
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: curl [-X METHOD] [-H \"K: V\"] [-d DATA] [-o FILE] [-i] [-k] <url>\n");
+            for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+            return 0;
+        } else if (!url) {
+            url = argv[i];
+        }
+    }
+
+    if (!url) {
+        fprintf(stderr, "curl: missing URL (use -h for help)\n");
+        for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+        return 2;
+    }
+
+    NtHttpResponse resp;
+    char err[256] = {0};
+    int rc = nt_http_request(method, url, headers, hcount,
+                             data, data ? strlen(data) : 0,
+                             30000, verify_tls, &resp, err, sizeof(err));
+    nt_net_cleanup();
+    for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+
+    if (rc != 0) {
+        fprintf(stderr, "curl: %s\n", err[0] ? err : "request failed");
+        return 1;
+    }
+
+    if (out_path) {
+        if (nt_fs_write_raw(out_path, resp.body.data ? resp.body.data : "", resp.body.len) != 0) {
+            fprintf(stderr, "curl: failed to write %s\n", out_path);
+            nt_http_response_free(&resp);
+            return 1;
+        }
+    } else {
+        if (include_headers) {
+            printf("HTTP/1.1 %d\n%s\n", resp.status_code, resp.headers.data ? resp.headers.data : "");
+        }
+        if (resp.body.data && resp.body.len > 0) {
+            fwrite(resp.body.data, 1, resp.body.len, stdout);
+        }
+    }
+
+    int exit_ok = (resp.status_code >= 200 && resp.status_code < 400);
+    nt_http_response_free(&resp);
+    return exit_ok ? 0 : 22;
+}
+
+/* --- jq applet: pretty-print & dotted/indexed path extraction --- */
+
+static yyjson_val *jq_select(yyjson_val *root, const char *expr) {
+    if (!expr || !*expr || strcmp(expr, ".") == 0) return root;
+    const char *p = expr;
+    if (*p == '.') ++p;
+    yyjson_val *cur = root;
+
+    while (*p && cur) {
+        if (*p == '[') {
+            ++p;
+            char *endp = NULL;
+            unsigned long idx = strtoul(p, &endp, 10);
+            if (endp == p || *endp != ']' || !yyjson_is_arr(cur)) return NULL;
+            cur = yyjson_arr_get(cur, (size_t)idx);
+            p = endp + 1;
+            if (*p == '.') ++p;
+        } else {
+            const char *start = p;
+            while (*p && *p != '.' && *p != '[') ++p;
+            size_t klen = (size_t)(p - start);
+            if (klen == 0 || !yyjson_is_obj(cur)) return NULL;
+            cur = yyjson_obj_getn(cur, start, klen);
+            if (*p == '.') ++p;
+        }
+    }
+    return cur;
+}
+
+static int applet_jq(int argc, char **argv) {
+    int raw_out = 0;
+    const char *expr = ".";
+    const char *file_path = NULL;
+    int got_expr = 0;
+
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--raw-output") == 0) {
+            raw_out = 1;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: jq [-r] [query] [file]\n");
+            return 0;
+        } else if (!got_expr) {
+            expr = argv[i];
+            got_expr = 1;
+        } else {
+            file_path = argv[i];
+        }
+    }
+
+    char *input = NULL;
+    size_t input_len = 0;
+    if (file_path) {
+        unsigned char *raw = NULL;
+        if (nt_fs_read_raw(file_path, &raw, &input_len) != 0) {
+            fprintf(stderr, "jq: cannot read %s\n", file_path);
+            return 2;
+        }
+        input = (char *)raw;
+    } else {
+        NtStrBuf sb;
+        nt_sb_init(&sb);
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+            nt_sb_append(&sb, buf, n);
+        }
+        input_len = sb.len;
+        input = nt_sb_take(&sb);
+    }
+
+    yyjson_doc *doc = yyjson_read(input, input_len, 0);
+    free(input);
+    if (!doc) {
+        fprintf(stderr, "jq: invalid JSON input\n");
+        return 5;
+    }
+
+    yyjson_val *val = jq_select(yyjson_doc_get_root(doc), expr);
+    if (!val) {
+        printf("null\n");
+        yyjson_doc_free(doc);
+        return 0;
+    }
+
+    if (raw_out && yyjson_is_str(val)) {
+        printf("%s\n", yyjson_get_str(val));
+    } else {
+        char *out = yyjson_val_write(val, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL);
+        if (out) {
+            puts(out);
+            free(out);
+        }
+    }
+    yyjson_doc_free(doc);
+    return 0;
+}
+
+int nt_applet_main(const char *name, int argc, char **argv) {
+    if (!name || !*name) {
+        fprintf(stderr, "Usage: ntcode --applet <rg|curl|jq> [args...]\n");
+        return 2;
+    }
+    if (strcmp(name, "rg") == 0)   return applet_rg(argc, argv);
+    if (strcmp(name, "curl") == 0) return applet_curl(argc, argv);
+    if (strcmp(name, "jq") == 0)   return applet_jq(argc, argv);
+
+    fprintf(stderr, "Unknown applet: %s (available: rg, curl, jq)\n", name);
+    return 2;
+}

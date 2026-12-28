@@ -1,0 +1,89 @@
+#ifndef NTCODE_HTTP_SSE_H
+#define NTCODE_HTTP_SSE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "core/strbuf.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Called for each complete SSE event payload ("data: ..."). Return non-zero to abort. */
+typedef int (*NtSseDataCb)(const char *data, size_t len, void *ctx);
+
+/* Incremental HTTP/1.1 response parser (pure C, zero Win32 deps). */
+typedef struct NtHttpParser {
+    int state;              /* 0=headers, 1=body, 2=chunk_size, 3=chunk_data, 4=chunk_crlf, 5=chunk_trailers, 6=done, -1=err */
+    int status_code;
+    int is_chunked;
+    int has_content_length;
+    size_t content_length;
+    size_t body_received;
+    size_t chunk_remaining;
+    int sse_mode;
+    int sse_done;
+    int aborted;
+
+    NtStrBuf line_buf;      /* header / chunk-size / SSE line scratch */
+    NtStrBuf headers_raw;   /* optional raw header lines */
+    NtStrBuf body;          /* decoded body (raw mode, or error body on non-2xx) */
+    NtStrBuf sse_event;     /* accumulated multi-line SSE data: buffer */
+    char content_type[128];
+    char err[160];
+
+    NtSseDataCb on_sse;
+    void *sse_ctx;
+    size_t max_body_bytes;
+} NtHttpParser;
+
+void nt_http_parser_init(NtHttpParser *p, int sse_mode, NtSseDataCb on_sse, void *sse_ctx);
+void nt_http_parser_free(NtHttpParser *p);
+
+/* Feed raw bytes from socket/TLS. Returns 0=ok, 1=done, -1=error/abort. */
+int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len);
+/* Signal EOF on transport. Flushes trailing SSE event if present. Returns 0=ok, -1=error. */
+int nt_http_parser_finish(NtHttpParser *p);
+
+#ifdef _WIN32
+typedef struct NtHttpHeader {
+    const char *name;
+    const char *value;
+} NtHttpHeader;
+
+typedef struct NtHttpResponse {
+    int status_code;
+    char content_type[128];
+    char tls_proto[64];
+    char tls_cipher[128];
+    NtStrBuf headers;
+    NtStrBuf body;
+} NtHttpResponse;
+
+void nt_http_response_init(NtHttpResponse *r);
+void nt_http_response_free(NtHttpResponse *r);
+
+/* General HTTP/1.1 request (http:// or https://). */
+int nt_http_request(const char *method, const char *url,
+                    const NtHttpHeader *headers, size_t header_count,
+                    const char *body, size_t body_len,
+                    uint32_t timeout_ms, int verify_tls,
+                    NtHttpResponse *resp_out,
+                    char *errbuf, size_t errlen);
+
+/* Streaming HTTP/1.1 POST expecting text/event-stream (handles chunked & non-2xx error body). */
+int nt_http_post_sse(const char *url,
+                     const NtHttpHeader *headers, size_t header_count,
+                     const char *body, size_t body_len,
+                     uint32_t timeout_ms, int verify_tls,
+                     NtSseDataCb on_sse, void *sse_ctx,
+                     int *status_out, NtStrBuf *err_body_out,
+                     char *errbuf, size_t errlen);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NTCODE_HTTP_SSE_H */

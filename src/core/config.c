@@ -1,0 +1,277 @@
+#include "core/config.h"
+#include "core/strbuf.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "yyjson.h"
+
+static void copy_str(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dst_sz) n = dst_sz - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void nt_config_init(NtConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    copy_str(cfg->base_url, sizeof(cfg->base_url), "https://openrouter.ai/api/v1");
+    copy_str(cfg->model, sizeof(cfg->model), "qwen/qwen3-coder");
+    cfg->reasoning_history = NT_REASON_INTERLEAVED;
+    cfg->parallel_tool_calls = 1;
+    cfg->include_usage = 1;
+    copy_str(cfg->prompt_cache_key, sizeof(cfg->prompt_cache_key), "auto");
+    cfg->timeout_ms = 120000;
+    cfg->verify_tls = 1;
+    cfg->max_turns = 25;
+    cfg->approval_mode = NT_APPROVAL_CONFIRM;
+    cfg->trust_cwd = 0;
+    cfg->plain_ui = 0;
+#ifdef _WIN32
+    copy_str(cfg->db_path, sizeof(cfg->db_path), ".ntcode\\ntcode.db");
+#else
+    copy_str(cfg->db_path, sizeof(cfg->db_path), ".ntcode/ntcode.db");
+#endif
+}
+
+void nt_config_free(NtConfig *cfg) {
+    if (!cfg) return;
+    free(cfg->extra_body_json);
+    cfg->extra_body_json = NULL;
+}
+
+int nt_config_parse_mode(const char *s, NtApprovalMode *out) {
+    if (!s || !out) return -1;
+    if (nt_stricmp(s, "confirm") == 0) { *out = NT_APPROVAL_CONFIRM; return 0; }
+    if (nt_stricmp(s, "audit") == 0)   { *out = NT_APPROVAL_AUDIT;   return 0; }
+    if (nt_stricmp(s, "cowboy") == 0 || nt_stricmp(s, "yolo") == 0) {
+        *out = NT_APPROVAL_COWBOY;
+        return 0;
+    }
+    return -1;
+}
+
+int nt_config_parse_reasoning_history(const char *s, NtReasoningHistory *out) {
+    if (!s || !out) return -1;
+    if (nt_stricmp(s, "interleaved") == 0) { *out = NT_REASON_INTERLEAVED; return 0; }
+    if (nt_stricmp(s, "always") == 0)      { *out = NT_REASON_ALWAYS;      return 0; }
+    if (nt_stricmp(s, "drop") == 0)        { *out = NT_REASON_DROP;        return 0; }
+    return -1;
+}
+
+const char *nt_config_mode_name(NtApprovalMode mode) {
+    switch (mode) {
+        case NT_APPROVAL_AUDIT:  return "audit";
+        case NT_APPROVAL_COWBOY: return "cowboy";
+        default:                 return "confirm";
+    }
+}
+
+const char *nt_config_reasoning_history_name(NtReasoningHistory rh) {
+    switch (rh) {
+        case NT_REASON_ALWAYS: return "always";
+        case NT_REASON_DROP:   return "drop";
+        default:               return "interleaved";
+    }
+}
+
+static char *read_text_file_small(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 262144) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t errlen) {
+    if (!cfg || !path) return -1;
+    size_t len = 0;
+    char *raw = read_text_file_small(path, &len);
+    if (!raw) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot read config file: %s", path);
+        return -1;
+    }
+
+    yyjson_read_err rerr;
+    memset(&rerr, 0, sizeof(rerr));
+    yyjson_doc *doc = yyjson_read_opts(raw, len, YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS, NULL, &rerr);
+    free(raw);
+    if (!doc) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "invalid JSON in %s: %s (pos %lu)",
+                     path, rerr.msg ? rerr.msg : "parse error", (unsigned long)rerr.pos);
+        }
+        return -1;
+    }
+
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (errbuf && errlen) snprintf(errbuf, errlen, "config root must be a JSON object: %s", path);
+        return -1;
+    }
+
+    yyjson_val *v;
+    if ((v = yyjson_obj_get(root, "base_url")) && yyjson_is_str(v))
+        copy_str(cfg->base_url, sizeof(cfg->base_url), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "api_key")) && yyjson_is_str(v))
+        copy_str(cfg->api_key, sizeof(cfg->api_key), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "model")) && yyjson_is_str(v))
+        copy_str(cfg->model, sizeof(cfg->model), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "reasoning_effort")) && yyjson_is_str(v))
+        copy_str(cfg->reasoning_effort, sizeof(cfg->reasoning_effort), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "reasoning_history")) && yyjson_is_str(v)) {
+        NtReasoningHistory rh;
+        if (nt_config_parse_reasoning_history(yyjson_get_str(v), &rh) == 0)
+            cfg->reasoning_history = rh;
+    }
+    if ((v = yyjson_obj_get(root, "parallel_tool_calls")) && yyjson_is_bool(v))
+        cfg->parallel_tool_calls = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "include_usage")) && yyjson_is_bool(v))
+        cfg->include_usage = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "prompt_cache_key")) && yyjson_is_str(v))
+        copy_str(cfg->prompt_cache_key, sizeof(cfg->prompt_cache_key), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "max_tokens")) && yyjson_is_int(v)) {
+        cfg->has_max_tokens = 1;
+        cfg->max_tokens = (int)yyjson_get_int(v);
+    }
+    if ((v = yyjson_obj_get(root, "temperature")) && yyjson_is_num(v)) {
+        cfg->has_temperature = 1;
+        cfg->temperature = yyjson_get_num(v);
+    }
+    if ((v = yyjson_obj_get(root, "timeout_ms")) && yyjson_is_uint(v))
+        cfg->timeout_ms = (uint32_t)yyjson_get_uint(v);
+    if ((v = yyjson_obj_get(root, "verify_tls")) && yyjson_is_bool(v))
+        cfg->verify_tls = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "max_turns")) && yyjson_is_int(v)) {
+        int mt = (int)yyjson_get_int(v);
+        if (mt > 0 && mt <= 200) cfg->max_turns = mt;
+    }
+    if ((v = yyjson_obj_get(root, "approval_mode")) && yyjson_is_str(v)) {
+        NtApprovalMode m;
+        if (nt_config_parse_mode(yyjson_get_str(v), &m) == 0) cfg->approval_mode = m;
+    }
+    if ((v = yyjson_obj_get(root, "trust_cwd")) && yyjson_is_bool(v))
+        cfg->trust_cwd = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "plain_ui")) && yyjson_is_bool(v))
+        cfg->plain_ui = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "db_path")) && yyjson_is_str(v))
+        copy_str(cfg->db_path, sizeof(cfg->db_path), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "extra_body")) && yyjson_is_obj(v)) {
+        char *extra = yyjson_val_write(v, 0, NULL);
+        if (extra) {
+            free(cfg->extra_body_json);
+            cfg->extra_body_json = extra;
+        }
+    }
+
+    copy_str(cfg->config_path, sizeof(cfg->config_path), path);
+    yyjson_doc_free(doc);
+    return 0;
+}
+
+static int file_exists_simple(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static void apply_env_overrides(NtConfig *cfg) {
+    const char *e;
+    if ((e = getenv("NTCODE_BASE_URL")) && *e)
+        copy_str(cfg->base_url, sizeof(cfg->base_url), e);
+    if ((e = getenv("NTCODE_API_KEY")) && *e)
+        copy_str(cfg->api_key, sizeof(cfg->api_key), e);
+    else if (!cfg->api_key[0] && (e = getenv("OPENAI_API_KEY")) && *e)
+        copy_str(cfg->api_key, sizeof(cfg->api_key), e);
+    if ((e = getenv("NTCODE_MODEL")) && *e)
+        copy_str(cfg->model, sizeof(cfg->model), e);
+    if ((e = getenv("NTCODE_REASONING_EFFORT")) && *e)
+        copy_str(cfg->reasoning_effort, sizeof(cfg->reasoning_effort), e);
+    if ((e = getenv("NTCODE_PROMPT_CACHE_KEY")) && *e)
+        copy_str(cfg->prompt_cache_key, sizeof(cfg->prompt_cache_key), e);
+    if ((e = getenv("NTCODE_MODE")) && *e) {
+        NtApprovalMode m;
+        if (nt_config_parse_mode(e, &m) == 0) cfg->approval_mode = m;
+    }
+}
+
+int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
+                            const char *exe_dir, char *errbuf, size_t errlen) {
+    if (!cfg) return -1;
+    nt_config_init(cfg);
+
+    if (explicit_path && *explicit_path) {
+        if (nt_config_load_file(cfg, explicit_path, errbuf, errlen) != 0) {
+            return -1;
+        }
+    } else if (file_exists_simple("ntcode.json")) {
+        if (nt_config_load_file(cfg, "ntcode.json", errbuf, errlen) != 0) {
+            return -1;
+        }
+    } else if (exe_dir && *exe_dir) {
+        char candidate[512];
+#ifdef _WIN32
+        snprintf(candidate, sizeof(candidate), "%s\\ntcode.json", exe_dir);
+#else
+        snprintf(candidate, sizeof(candidate), "%s/ntcode.json", exe_dir);
+#endif
+        if (file_exists_simple(candidate)) {
+            if (nt_config_load_file(cfg, candidate, errbuf, errlen) != 0) {
+                return -1;
+            }
+        }
+    }
+
+    apply_env_overrides(cfg);
+    return 0;
+}
+
+int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
+    if (!path) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot create %s", path);
+        return -1;
+    }
+    const char *tpl =
+        "{\n"
+        "  \"base_url\": \"https://openrouter.ai/api/v1\",\n"
+        "  \"api_key\": \"\",\n"
+        "  \"model\": \"qwen/qwen3-coder\",\n"
+        "  \"reasoning_effort\": \"medium\",\n"
+        "  \"reasoning_history\": \"interleaved\",\n"
+        "  \"parallel_tool_calls\": true,\n"
+        "  \"include_usage\": true,\n"
+        "  \"prompt_cache_key\": \"auto\",\n"
+        "  \"approval_mode\": \"confirm\",\n"
+        "  \"trust_cwd\": false,\n"
+        "  \"verify_tls\": true,\n"
+        "  \"timeout_ms\": 120000,\n"
+        "  \"max_turns\": 25\n"
+        "}\n";
+    size_t n = strlen(tpl);
+    size_t w = fwrite(tpl, 1, n, f);
+    fclose(f);
+    if (w != n) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "short write to %s", path);
+        return -1;
+    }
+    return 0;
+}

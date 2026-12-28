@@ -3,7 +3,7 @@ CMAKE_BUILD_TYPE ?= Release
 TOOLCHAIN := cmake/toolchain-win2k-i686.cmake
 JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
-.PHONY: all deps ca-bundle configure build check clean
+.PHONY: all deps ca-bundle configure build check test-host clean
 
 all: build check
 
@@ -23,6 +23,18 @@ build: configure
 
 check:
 	python3 scripts/check_win2k_imports.py $(BUILD_DIR)/ntcode.exe
+
+test-host:
+	mkdir -p $(BUILD_DIR)
+	cc -std=c99 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
+		-Isrc -Ithird_party/yyjson -Ithird_party/sqlite3 \
+		-DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
+		tests/test_m1_host.c \
+		src/core/strbuf.c src/core/config.c src/core/store.c src/core/policy.c \
+		src/net/http_sse.c src/net/llm_client.c \
+		third_party/yyjson/yyjson.c third_party/sqlite3/sqlite3.c \
+		-o $(BUILD_DIR)/test_m1_host
+	./$(BUILD_DIR)/test_m1_host
 
 clean:
 	rm -rf $(BUILD_DIR)

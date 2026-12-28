@@ -468,3 +468,158 @@ int nt_http_get_probe(const char *host, uint16_t port, const char *path,
     if (status_out) *status_out = status;
     return 0;
 }
+
+/* --- URL parser & unified plain-TCP / TLS transport --- */
+
+int nt_url_parse(const char *url, NtUrl *out) {
+    if (!url || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    const char *p = url;
+    if (strncmp(p, "https://", 8) == 0) {
+        out->is_tls = 1;
+        out->port = 443;
+        p += 8;
+    } else if (strncmp(p, "http://", 7) == 0) {
+        out->is_tls = 0;
+        out->port = 80;
+        p += 7;
+    } else {
+        return -1;
+    }
+
+    if (!*p) return -1;
+
+    const char *slash = strchr(p, '/');
+    const char *qmark = strchr(p, '?');
+    const char *host_end = slash ? slash : p + strlen(p);
+    if (qmark && qmark < host_end) host_end = qmark;
+
+    const char *host_start = p;
+    const char *port_sep = NULL;
+    if (*host_start == '[') {
+        const char *rb = memchr(host_start, ']', (size_t)(host_end - host_start));
+        if (!rb) return -1;
+        size_t hlen = (size_t)(rb - (host_start + 1));
+        if (hlen == 0 || hlen >= sizeof(out->host)) return -1;
+        memcpy(out->host, host_start + 1, hlen);
+        out->host[hlen] = '\0';
+        if (rb + 1 < host_end && rb[1] == ':') port_sep = rb + 1;
+    } else {
+        const char *colon = memchr(host_start, ':', (size_t)(host_end - host_start));
+        size_t hlen = colon ? (size_t)(colon - host_start) : (size_t)(host_end - host_start);
+        if (hlen == 0 || hlen >= sizeof(out->host)) return -1;
+        memcpy(out->host, host_start, hlen);
+        out->host[hlen] = '\0';
+        if (colon) port_sep = colon;
+    }
+
+    if (port_sep) {
+        const char *ps = port_sep + 1;
+        if (ps >= host_end) return -1;
+        unsigned long pv = 0;
+        for (const char *c = ps; c < host_end; ++c) {
+            if (*c < '0' || *c > '9') return -1;
+            pv = pv * 10ul + (unsigned long)(*c - '0');
+            if (pv > 65535ul) return -1;
+        }
+        if (pv == 0) return -1;
+        out->port = (uint16_t)pv;
+    }
+
+    if (*host_end == '/') {
+        snprintf(out->path, sizeof(out->path), "%s", host_end);
+    } else if (*host_end == '?') {
+        snprintf(out->path, sizeof(out->path), "/%s", host_end);
+    } else {
+        strcpy(out->path, "/");
+    }
+    return 0;
+}
+
+struct NtConn {
+    int is_tls;
+    SOCKET sock;
+    NtTlsConn *tls;
+};
+
+NtConn *nt_conn_open(const NtUrl *url, uint32_t timeout_ms, int verify_cert,
+                     char *errbuf, size_t errlen) {
+    if (!url || !url->host[0]) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "empty URL host");
+        return NULL;
+    }
+    if (nt_net_init() != 0) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "WSAStartup failed");
+        return NULL;
+    }
+
+    NtConn *c = (NtConn *)calloc(1, sizeof(*c));
+    if (!c) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "out of memory");
+        return NULL;
+    }
+    c->is_tls = url->is_tls;
+    c->sock = INVALID_SOCKET;
+
+    if (url->is_tls) {
+        c->tls = nt_tls_connect(url->host, url->port, timeout_ms, verify_cert, errbuf, errlen);
+        if (!c->tls) {
+            free(c);
+            return NULL;
+        }
+    } else {
+        c->sock = tcp_connect_win2k_safe(url->host, url->port, timeout_ms, errbuf, errlen);
+        if (c->sock == INVALID_SOCKET) {
+            free(c);
+            return NULL;
+        }
+    }
+    return c;
+}
+
+int nt_conn_write(NtConn *conn, const void *buf, size_t len) {
+    if (!conn) return -1;
+    if (conn->is_tls) return nt_tls_write(conn->tls, buf, len);
+    const char *p = (const char *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(conn->sock, p + sent, (int)(len - sent), 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return (int)sent;
+}
+
+int nt_conn_read(NtConn *conn, void *buf, size_t len) {
+    if (!conn) return -1;
+    if (conn->is_tls) return nt_tls_read(conn->tls, buf, len);
+    int n = recv(conn->sock, (char *)buf, (int)len, 0);
+    if (n < 0) return -1;
+    return n;
+}
+
+void nt_conn_tls_info(const NtConn *conn,
+                      char *proto_out, size_t proto_len,
+                      char *cipher_out, size_t cipher_len) {
+    if (proto_out && proto_len) {
+        snprintf(proto_out, proto_len, "%s",
+                 (conn && conn->is_tls && conn->tls) ? nt_tls_protocol_version(conn->tls) : "plain");
+    }
+    if (cipher_out && cipher_len) {
+        snprintf(cipher_out, cipher_len, "%s",
+                 (conn && conn->is_tls && conn->tls) ? nt_tls_ciphersuite(conn->tls) : "none");
+    }
+}
+
+void nt_conn_close(NtConn *conn) {
+    if (!conn) return;
+    if (conn->is_tls) {
+        nt_tls_close(conn->tls);
+        conn->tls = NULL;
+    } else if (conn->sock != INVALID_SOCKET) {
+        closesocket(conn->sock);
+        conn->sock = INVALID_SOCKET;
+    }
+    free(conn);
+}

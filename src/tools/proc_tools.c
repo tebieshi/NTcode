@@ -1,0 +1,292 @@
+#include "tools/proc_tools.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+#include "yyjson.h"
+
+#include "core/strbuf.h"
+#include "platform/utf.h"
+#include "tools/fs_tools.h"
+
+#define PROC_DEFAULT_TIMEOUT_MS 30000u
+#define PROC_MAX_OUTPUT_BYTES   32768u
+
+/* XP+ limit flag: never pass to SetInformationJobObject on NT 5.0 (Win2K). */
+#ifndef NT_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+#define NT_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 0x00002000u
+#endif
+
+static char *make_proc_error(const char *msg) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", false);
+    yyjson_mut_obj_add_str(doc, root, "error", msg ? msg : "proc_exec failed");
+    char *s = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return s;
+}
+
+int nt_proc_ensure_shims(char *shim_dir_out, size_t shim_dir_len) {
+    wchar_t wtemp[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, wtemp);
+    if (n == 0 || n >= MAX_PATH) return -1;
+
+    char *temp_u = nt_utf16_to_utf8(wtemp);
+    if (!temp_u) return -1;
+    size_t tl = strlen(temp_u);
+    while (tl > 0 && temp_u[tl - 1] == '\\') temp_u[--tl] = '\0';
+
+    char shim_dir[MAX_PATH * 2];
+    snprintf(shim_dir, sizeof(shim_dir), "%s\\ntcode-shims", temp_u);
+    free(temp_u);
+
+    if (nt_fs_mkdirs(shim_dir) != 0) return -1;
+
+    char exe_path[MAX_PATH * 2];
+    if (nt_fs_get_exe_path(exe_path, sizeof(exe_path)) != 0) return -1;
+
+    static const char *const APPLETS[] = { "rg", "curl", "jq", NULL };
+    for (int i = 0; APPLETS[i]; ++i) {
+        char cmd_path[MAX_PATH * 2 + 16];
+        snprintf(cmd_path, sizeof(cmd_path), "%s\\%s.cmd", shim_dir, APPLETS[i]);
+        char body[MAX_PATH * 2 + 64];
+        snprintf(body, sizeof(body), "@echo off\r\n\"%s\" --applet %s %%*\r\n", exe_path, APPLETS[i]);
+        nt_fs_write_raw(cmd_path, body, strlen(body));
+    }
+
+    if (shim_dir_out && shim_dir_len > 0) {
+        snprintf(shim_dir_out, shim_dir_len, "%s", shim_dir);
+    }
+    return 0;
+}
+
+/* Build Unicode environment block with shim_dir prepended to PATH. */
+static wchar_t *build_env_with_shim_path(const char *shim_dir) {
+    if (!shim_dir || !*shim_dir) return NULL;
+    wchar_t *wshim = nt_utf8_to_utf16(shim_dir);
+    if (!wshim) return NULL;
+
+    wchar_t *orig = GetEnvironmentStringsW();
+    if (!orig) {
+        free(wshim);
+        return NULL;
+    }
+
+    /* Compute total wchar_t size including trailing double NUL. */
+    size_t orig_wchars = 0;
+    const wchar_t *p = orig;
+    while (*p) {
+        size_t l = wcslen(p) + 1;
+        orig_wchars += l;
+        p += l;
+    }
+
+    size_t extra = wcslen(wshim) + 16;
+    wchar_t *out = (wchar_t *)malloc((orig_wchars + extra + 2) * sizeof(wchar_t));
+    if (!out) {
+        FreeEnvironmentStringsW(orig);
+        free(wshim);
+        return NULL;
+    }
+
+    wchar_t *dst = out;
+    int replaced_path = 0;
+    p = orig;
+    while (*p) {
+        size_t l = wcslen(p);
+        if (_wcsnicmp(p, L"PATH=", 5) == 0 && !replaced_path) {
+            replaced_path = 1;
+            int w = swprintf(dst, extra + l + 1, L"PATH=%ls;%ls", wshim, p + 5);
+            if (w > 0) dst += (size_t)w + 1;
+        } else {
+            memcpy(dst, p, (l + 1) * sizeof(wchar_t));
+            dst += l + 1;
+        }
+        p += l + 1;
+    }
+    if (!replaced_path) {
+        int w = swprintf(dst, extra, L"PATH=%ls", wshim);
+        if (w > 0) dst += (size_t)w + 1;
+    }
+    *dst = L'\0';
+
+    FreeEnvironmentStringsW(orig);
+    free(wshim);
+    return out;
+}
+
+char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_proc_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *cv = yyjson_obj_get(root, "command");
+    if (!yyjson_is_str(cv)) {
+        yyjson_doc_free(doc);
+        return make_proc_error("missing required string parameter: command");
+    }
+    const char *command = yyjson_get_str(cv);
+    yyjson_val *dv = yyjson_obj_get(root, "cwd");
+    const char *cwd = yyjson_is_str(dv) ? yyjson_get_str(dv) : NULL;
+    yyjson_val *tv = yyjson_obj_get(root, "timeout_ms");
+    DWORD timeout_ms = (yyjson_is_uint(tv) && yyjson_get_uint(tv) > 0)
+        ? (DWORD)yyjson_get_uint(tv)
+        : PROC_DEFAULT_TIMEOUT_MS;
+    if (timeout_ms > 300000u) timeout_ms = 300000u;
+
+    char shim_dir[MAX_PATH * 2] = {0};
+    nt_proc_ensure_shims(shim_dir, sizeof(shim_dir));
+    wchar_t *env_block = build_env_with_shim_path(shim_dir);
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe = NULL, write_pipe = NULL;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        free(env_block);
+        yyjson_doc_free(doc);
+        return make_proc_error("CreatePipe failed");
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    NtStrBuf cmdline;
+    nt_sb_init(&cmdline);
+    const char *comspec = getenv("COMSPEC");
+    nt_sb_appendf(&cmdline, "\"%s\" /D /C %s", (comspec && *comspec) ? comspec : "cmd.exe", command);
+    wchar_t *wcmd = nt_utf8_to_utf16(cmdline.data);
+    nt_sb_free(&cmdline);
+    wchar_t *wcwd = (cwd && *cwd) ? nt_utf8_to_utf16(cwd) : NULL;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
+    BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, flags, env_block, wcwd, &si, &pi);
+    free(wcmd);
+    free(wcwd);
+    free(env_block);
+    CloseHandle(write_pipe);
+
+    if (!created) {
+        DWORD err = GetLastError();
+        CloseHandle(read_pipe);
+        yyjson_doc_free(doc);
+        char ebuf[128];
+        snprintf(ebuf, sizeof(ebuf), "CreateProcessW failed (err %lu)", (unsigned long)err);
+        return make_proc_error(ebuf);
+    }
+
+    /* Job Object for tree cleanup (Win2K-safe: never set KILL_ON_JOB_CLOSE on NT 5.0). */
+    HANDLE hJob = CreateJobObjectW(NULL, NULL);
+    if (hJob) {
+        if (caps && (caps->major > 5 || caps->minor >= 1)) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+            memset(&jeli, 0, sizeof(jeli));
+            jeli.BasicLimitInformation.LimitFlags = NT_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        }
+        AssignProcessToJobObject(hJob, pi.hProcess);
+    }
+
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    NtStrBuf out;
+    nt_sb_init(&out);
+    int truncated = 0;
+    int timed_out = 0;
+    DWORD start_tick = GetTickCount();
+    char buf[4096];
+
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD to_read = (avail < sizeof(buf)) ? avail : (DWORD)sizeof(buf);
+            DWORD got = 0;
+            if (ReadFile(read_pipe, buf, to_read, &got, NULL) && got > 0) {
+                if (out.len < PROC_MAX_OUTPUT_BYTES) {
+                    size_t take = got;
+                    if (out.len + take > PROC_MAX_OUTPUT_BYTES) {
+                        take = PROC_MAX_OUTPUT_BYTES - out.len;
+                        truncated = 1;
+                    }
+                    nt_sb_append(&out, buf, take);
+                } else {
+                    truncated = 1;
+                }
+                continue;
+            }
+        }
+
+        DWORD wr = WaitForSingleObject(pi.hProcess, 25);
+        if (wr == WAIT_OBJECT_0) {
+            /* Drain any remaining bytes after process exit. */
+            while (PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                DWORD to_read = (avail < sizeof(buf)) ? avail : (DWORD)sizeof(buf);
+                DWORD got = 0;
+                if (!ReadFile(read_pipe, buf, to_read, &got, NULL) || got == 0) break;
+                if (out.len < PROC_MAX_OUTPUT_BYTES) {
+                    size_t take = got;
+                    if (out.len + take > PROC_MAX_OUTPUT_BYTES) {
+                        take = PROC_MAX_OUTPUT_BYTES - out.len;
+                        truncated = 1;
+                    }
+                    nt_sb_append(&out, buf, take);
+                } else {
+                    truncated = 1;
+                }
+            }
+            break;
+        }
+
+        if ((DWORD)(GetTickCount() - start_tick) >= timeout_ms) {
+            timed_out = 1;
+            break;
+        }
+    }
+
+    if (timed_out) {
+        if (hJob) TerminateJobObject(hJob, 1);
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
+
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (hJob) {
+        /* Explicit cleanup ensures no orphaned child processes on Win2K (NT 5.0). */
+        TerminateJobObject(hJob, exit_code);
+        CloseHandle(hJob);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(read_pipe);
+
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, mroot);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "ok", !timed_out);
+    yyjson_mut_obj_add_uint(mdoc, mroot, "exit_code", exit_code);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "timed_out", timed_out != 0);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "truncated", truncated != 0);
+    yyjson_mut_obj_add_str(mdoc, mroot, "output", out.data ? out.data : "");
+
+    char *res = yyjson_mut_write(mdoc, 0, NULL);
+    yyjson_mut_doc_free(mdoc);
+    nt_sb_free(&out);
+    yyjson_doc_free(doc);
+    return res;
+}

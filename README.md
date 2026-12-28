@@ -2,14 +2,10 @@
 
 Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation harness targeting **Windows 2000 SP4 through Windows 7 SP1**.
 
-## M0 Status
+## Milestones
 
-Milestone 0 builds a single `ntcode.exe` (`pei-i386`, console subsystem `5.0`) cross-compiled with `i686-w64-mingw32-gcc` against `msvcrt-os` (no UCRT, no `libwinpthread-1.dll`, no `bcrypt.dll`, no SSE/SSE2 instructions) with statically linked:
-
-- **mbedTLS 3.6 LTS** (TLS 1.2 + TLS 1.3 client over Winsock2 + `CryptGenRandom` entropy + embedded Mozilla CA bundle)
-- **yyjson** (strict, fast JSON parsing and serialization)
-- **PCRE2** (8-bit UTF-8 regex engine, JIT disabled for NT 5.0 cleanliness)
-- **SQLite3** (amalgamation for sessions, audit trail, and undo ledger)
+- **M0 (Verified on Windows 2000 SP4 build 2195):** Single stripped `pei-i386` NT 5.0 binary with `mbedTLS 3.6.3` (`TLSv1.3 CHACHA20-POLY1305-SHA256` verified against 128 root CAs), `SQLite 3.49.1`, `PCRE2 10.45`, `yyjson 0.10.0`, dynamic `OsCaps`, and automated Win2K PE import-table gate.
+- **M1:** OpenAI-compatible `/v1/chat/completions` streaming agent (with `reasoning_content` interleaved reasoning, `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, and `extra_body`), 6 built-in tools (`fs_read`, `fs_edit`, `fs_write`, `fs_glob`, `fs_grep`, `proc_exec`), FAT32/NTFS-safe `.cmd` applets (`rg`, `curl`, `jq`), SQLite SHA-256 `/undo` ledger, Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `cowboy`), and classic 16-color Win32 Console UI.
 
 ## Building on macOS (Apple Silicon)
 
@@ -18,19 +14,41 @@ Requirements: `mingw-w64`, `cmake`, `make`, `python3`, `curl`, `unzip`, `tar`.
 ```sh
 make deps        # Fetch pinned C dependencies into third_party/
 make ca-bundle   # Generate embedded CA bundle from /etc/ssl/cert.pem
+make test-host   # Run host unit tests (HTTP/SSE, LLM wire format, SQLite undo, policy)
 make build       # Cross-compile build/ntcode.exe
 make check       # Verify PE subsystem 5.0 and Win2K SP4 import allowlist
 ```
 
-## Running Inside Windows 2000 / XP / Vista / 7
-
-Copy `build/ntcode.exe` into your guest VM (e.g. UTM/QEMU) and run:
+## Quickstart Inside Windows 2000 – Windows 7
 
 ```bat
-ntcode.exe --version
-ntcode.exe --caps
-ntcode.exe --caps --json
-ntcode.exe --self-test
-ntcode.exe --self-test --skip-net
-ntcode.exe --self-test --tls-host example.com
+ntcode.exe --init-config
+notepad ntcode.json
+ntcode.exe
+```
+
+Or one-shot against a local server (e.g., Ollama / llama.cpp on the host):
+
+```bat
+ntcode.exe --base-url http://192.168.64.1:11434/v1 --model qwen3:8b --mode cowboy -p "List files here"
+```
+
+### Slash Commands
+
+- `/help` — command reference
+- `/caps` — detected OS capabilities
+- `/mode <audit|confirm|cowboy>` — switch approval mode
+- `/model <name>` — switch model
+- `/effort <none|low|medium|high|xhigh>` — set `reasoning_effort`
+- `/undo` — roll back all file mutations from the last turn via SQLite SHA-256 blobs
+- `/usage` — cumulative token & prompt-cache stats
+- `/clear` — reset conversation history
+- `/quit` — exit
+
+### Built-in CLI Applets (also auto-shimmed onto `PATH` in `proc_exec`)
+
+```bat
+ntcode.exe --applet rg [-i] [-g *.c] <pattern> [path]
+ntcode.exe --applet curl [-X METHOD] [-H "K: V"] [-d DATA] [-o FILE] [-i] [-k] <url>
+ntcode.exe --applet jq [-r] [query] [file]
 ```

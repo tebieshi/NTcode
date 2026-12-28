@@ -7,21 +7,37 @@
 #include "sqlite3.h"
 #include "yyjson.h"
 
+#include "applets/applets.h"
+#include "core/agent_loop.h"
+#include "core/config.h"
 #include "net/tls_sock.h"
 #include "platform/os_caps.h"
 #include "platform/utf.h"
+#include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "0.1.0-m0 (i686-nt5.0)"
+#define NTCODE_VERSION "0.1.0-m1 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
-            "NTcode %s — Native AI agent harness for Windows 2000 SP4 - Windows 7\n\n"
+            "NTcode %s — Native AI coding harness for Windows 2000 SP4 - Windows 7\n\n"
             "Usage:\n"
-            "  ntcode --version\n"
-            "  ntcode --caps [--json]\n"
-            "  ntcode --self-test [--tls-host <host>] [--skip-net]\n"
-            "  ntcode --applet <rg|curl|jq|sqlite3> [args...]\n"
-            "  ntcode --help\n",
+            "  ntcode [options]                          Start interactive chat/coding session\n"
+            "  ntcode [options] -p \"<prompt>\"            Run one-shot prompt\n"
+            "  ntcode --init-config [path]               Write starter ntcode.json\n"
+            "  ntcode --caps [--json]                    Print OS capabilities\n"
+            "  ntcode --self-test [--tls-host H] [--skip-net]\n"
+            "  ntcode --applet <rg|curl|jq> [args...]    Run built-in CLI applet\n"
+            "  ntcode --version | --help\n\n"
+            "Options:\n"
+            "  --config <path>            Config JSON path (default: ./ntcode.json)\n"
+            "  --base-url <url>           OpenAI-compatible API base URL\n"
+            "  --api-key <key>            API key (or NTCODE_API_KEY / OPENAI_API_KEY)\n"
+            "  --model <name>             Model identifier\n"
+            "  --reasoning-effort <lvl>   e.g. low, medium, high, xhigh\n"
+            "  --mode <audit|confirm|cowboy>\n"
+            "  --trust-cwd                Auto-allow edits inside current directory\n"
+            "  --plain                    Disable Win32 console colors\n"
+            "  --no-verify-tls            Disable TLS certificate verification\n",
             NTCODE_VERSION);
 }
 
@@ -245,61 +261,138 @@ static int run_self_test(const char *tls_host, int skip_net) {
 }
 
 int main(int argc, char **argv) {
-    if (argc <= 1) {
-        print_usage(stdout);
-        return 0;
-    }
-
-    const char *cmd = argv[1];
-    if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
-        printf("NTcode %s\n", NTCODE_VERSION);
-        return 0;
-    }
-    if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
-        print_usage(stdout);
-        return 0;
-    }
-    if (strcmp(cmd, "--caps") == 0) {
-        NtOsCaps caps;
-        nt_os_caps_probe(&caps);
-        int as_json = (argc > 2 && strcmp(argv[2], "--json") == 0);
-        if (as_json) {
-            char *json = nt_os_caps_to_json(&caps);
-            if (!json) {
-                fprintf(stderr, "Failed to serialize OsCaps JSON\n");
+    if (argc > 1) {
+        const char *cmd = argv[1];
+        if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
+            printf("NTcode %s\n", NTCODE_VERSION);
+            return 0;
+        }
+        if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
+            print_usage(stdout);
+            return 0;
+        }
+        if (strcmp(cmd, "--caps") == 0) {
+            NtOsCaps caps;
+            nt_os_caps_probe(&caps);
+            int as_json = (argc > 2 && strcmp(argv[2], "--json") == 0);
+            if (as_json) {
+                char *json = nt_os_caps_to_json(&caps);
+                if (!json) {
+                    fprintf(stderr, "Failed to serialize OsCaps JSON\n");
+                    return 1;
+                }
+                puts(json);
+                free(json);
+            } else {
+                nt_os_caps_print(&caps, stdout);
+            }
+            return 0;
+        }
+        if (strcmp(cmd, "--self-test") == 0) {
+            const char *tls_host = "example.com";
+            int skip_net = 0;
+            for (int i = 2; i < argc; ++i) {
+                if (strcmp(argv[i], "--skip-net") == 0) {
+                    skip_net = 1;
+                } else if (strcmp(argv[i], "--tls-host") == 0 && i + 1 < argc) {
+                    tls_host = argv[++i];
+                } else {
+                    fprintf(stderr, "Unknown --self-test option: %s\n", argv[i]);
+                    return 2;
+                }
+            }
+            int rc = run_self_test(tls_host, skip_net);
+            nt_net_cleanup();
+            return rc;
+        }
+        if (strcmp(cmd, "--applet") == 0) {
+            const char *name = (argc > 2) ? argv[2] : NULL;
+            return nt_applet_main(name, (argc > 3) ? argc - 3 : 0, (argc > 3) ? argv + 3 : NULL);
+        }
+        if (strcmp(cmd, "--init-config") == 0) {
+            const char *path = (argc > 2) ? argv[2] : "ntcode.json";
+            char err[256] = {0};
+            if (nt_config_write_starter(path, err, sizeof(err)) != 0) {
+                fprintf(stderr, "Failed: %s\n", err);
                 return 1;
             }
-            puts(json);
-            free(json);
+            printf("Wrote starter config to %s\n", path);
+            return 0;
+        }
+    }
+
+    /* Parse agent session flags */
+    const char *config_path = NULL;
+    const char *one_shot = NULL;
+    const char *cli_base_url = NULL;
+    const char *cli_api_key = NULL;
+    const char *cli_model = NULL;
+    const char *cli_effort = NULL;
+    const char *cli_mode = NULL;
+    int cli_trust_cwd = -1;
+    int cli_plain = -1;
+    int cli_verify_tls = -1;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            config_path = argv[++i];
+        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            one_shot = argv[++i];
+        } else if (strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) {
+            cli_base_url = argv[++i];
+        } else if (strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) {
+            cli_api_key = argv[++i];
+        } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            cli_model = argv[++i];
+        } else if (strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) {
+            cli_effort = argv[++i];
+        } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            cli_mode = argv[++i];
+        } else if (strcmp(argv[i], "--trust-cwd") == 0) {
+            cli_trust_cwd = 1;
+        } else if (strcmp(argv[i], "--plain") == 0) {
+            cli_plain = 1;
+        } else if (strcmp(argv[i], "--no-verify-tls") == 0) {
+            cli_verify_tls = 0;
         } else {
-            nt_os_caps_print(&caps, stdout);
+            fprintf(stderr, "Unknown argument: %s\n\n", argv[i]);
+            print_usage(stderr);
+            return 2;
         }
-        return 0;
     }
-    if (strcmp(cmd, "--self-test") == 0) {
-        const char *tls_host = "example.com";
-        int skip_net = 0;
-        for (int i = 2; i < argc; ++i) {
-            if (strcmp(argv[i], "--skip-net") == 0) {
-                skip_net = 1;
-            } else if (strcmp(argv[i], "--tls-host") == 0 && i + 1 < argc) {
-                tls_host = argv[++i];
-            } else {
-                fprintf(stderr, "Unknown --self-test option: %s\n", argv[i]);
-                return 2;
-            }
-        }
-        int rc = run_self_test(tls_host, skip_net);
-        nt_net_cleanup();
-        return rc;
-    }
-    if (strcmp(cmd, "--applet") == 0) {
-        const char *name = (argc > 2) ? argv[2] : "(none)";
-        fprintf(stderr, "NTcode applet '%s' is scheduled for M1 (not implemented in M0).\n", name);
+
+    char exe_dir[512] = {0};
+    nt_fs_get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    NtConfig cfg;
+    char cerr[256] = {0};
+    if (nt_config_load_defaults(&cfg, config_path, exe_dir, cerr, sizeof(cerr)) != 0) {
+        fprintf(stderr, "Config error: %s\n", cerr);
         return 2;
     }
 
-    fprintf(stderr, "Unknown argument: %s\n\n", cmd);
-    print_usage(stderr);
-    return 2;
+    if (cli_base_url) snprintf(cfg.base_url, sizeof(cfg.base_url), "%s", cli_base_url);
+    if (cli_api_key)  snprintf(cfg.api_key, sizeof(cfg.api_key), "%s", cli_api_key);
+    if (cli_model)    snprintf(cfg.model, sizeof(cfg.model), "%s", cli_model);
+    if (cli_effort)   snprintf(cfg.reasoning_effort, sizeof(cfg.reasoning_effort), "%s", cli_effort);
+    if (cli_mode) {
+        NtApprovalMode m;
+        if (nt_config_parse_mode(cli_mode, &m) != 0) {
+            fprintf(stderr, "Invalid --mode value: %s (use audit, confirm, or cowboy)\n", cli_mode);
+            nt_config_free(&cfg);
+            return 2;
+        }
+        cfg.approval_mode = m;
+    }
+    if (cli_trust_cwd >= 0)  cfg.trust_cwd = cli_trust_cwd;
+    if (cli_plain >= 0)      cfg.plain_ui = cli_plain;
+    if (cli_verify_tls >= 0) cfg.verify_tls = cli_verify_tls;
+
+    NtOsCaps caps;
+    nt_os_caps_probe(&caps);
+
+    int rc = nt_agent_run(&cfg, &caps, one_shot);
+    nt_net_cleanup();
+    nt_config_free(&cfg);
+    return rc;
 }

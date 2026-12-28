@@ -1,0 +1,181 @@
+#include "core/policy.h"
+#include "core/strbuf.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "yyjson.h"
+
+static void set_reason(char *out, size_t len, const char *msg) {
+    if (!out || len == 0) return;
+    snprintf(out, len, "%s", msg ? msg : "");
+}
+
+static void normalize_lower_slashes(const char *src, char *dst, size_t dst_sz) {
+    size_t i = 0;
+    for (; src && src[i] && i + 1 < dst_sz; ++i) {
+        char c = src[i];
+        if (c == '/') c = '\\';
+        dst[i] = (char)tolower((unsigned char)c);
+    }
+    dst[i] = '\0';
+}
+
+static int is_danger_path(const char *path) {
+    if (!path || !*path) return 0;
+    char norm[512];
+    normalize_lower_slashes(path, norm, sizeof(norm));
+    if (strstr(norm, "\\winnt\\") || strstr(norm, "\\windows\\system32\\") ||
+        strstr(norm, "\\windows\\syswow64\\") || strstr(norm, "boot.ini")) {
+        return 1;
+    }
+    size_t n = strlen(norm);
+    if ((n >= 6 && strcmp(norm + n - 6, "\\winnt") == 0) ||
+        (n >= 17 && strcmp(norm + n - 17, "\\windows\\system32") == 0)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_path_inside_cwd(const char *path, const char *cwd) {
+    if (!path || !*path) return 0;
+    /* Reject parent traversals conservatively. */
+    if (strstr(path, "..")) return 0;
+    /* Relative paths without drive letter or leading slash stay in cwd. */
+    int has_drive = (isalpha((unsigned char)path[0]) && path[1] == ':');
+    int is_abs = has_drive || path[0] == '\\' || path[0] == '/';
+    if (!is_abs) return 1;
+    if (!cwd || !*cwd) return 0;
+
+    char np[512], nc[512];
+    normalize_lower_slashes(path, np, sizeof(np));
+    normalize_lower_slashes(cwd, nc, sizeof(nc));
+    size_t cl = strlen(nc);
+    while (cl > 0 && nc[cl - 1] == '\\') nc[--cl] = '\0';
+    if (cl == 0) return 0;
+    if (strncmp(np, nc, cl) == 0 && (np[cl] == '\0' || np[cl] == '\\')) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_danger_command(const char *cmd) {
+    if (!cmd) return 0;
+    char low[1024];
+    size_t i = 0;
+    for (; cmd[i] && i + 1 < sizeof(low); ++i) {
+        low[i] = (char)tolower((unsigned char)cmd[i]);
+    }
+    low[i] = '\0';
+
+    static const char *const DANGER[] = {
+        "format ", "del /s", "erase /s", "rmdir /s", "rd /s",
+        "reg delete", "shutdown", "net user", "bcdedit", "diskpart",
+        "rm -rf", NULL
+    };
+    for (int k = 0; DANGER[k]; ++k) {
+        if (strstr(low, DANGER[k])) return 1;
+    }
+    return 0;
+}
+
+static int is_safe_readonly_command(const char *cmd) {
+    if (!cmd) return 0;
+    while (*cmd == ' ' || *cmd == '\t') ++cmd;
+    if (!*cmd) return 0;
+
+    /* Reject shell chaining, redirection, or subshell operators. */
+    if (strpbrk(cmd, "&|><;\n\r`")) return 0;
+
+    static const char *const PREFIXES[] = {
+        "dir", "type", "findstr", "sc query", "netstat", "ipconfig",
+        "ver", "whoami", "hostname", "rg", "git status", "git diff", "git log",
+        NULL
+    };
+    for (int k = 0; PREFIXES[k]; ++k) {
+        size_t pl = strlen(PREFIXES[k]);
+        if (nt_strnicmp(cmd, PREFIXES[k], pl) == 0 &&
+            (cmd[pl] == '\0' || cmd[pl] == ' ' || cmd[pl] == '\t')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+NtPolicyDecision nt_policy_check(const NtConfig *cfg,
+                                 const char *cwd,
+                                 const char *tool_name,
+                                 const char *args_json,
+                                 char *reason_out,
+                                 size_t reason_len) {
+    if (!cfg || !tool_name) {
+        set_reason(reason_out, reason_len, "missing config or tool name");
+        return NT_DECISION_DENY;
+    }
+
+    /* Read-only tools are always allowed. */
+    if (strcmp(tool_name, "fs_read") == 0 ||
+        strcmp(tool_name, "fs_glob") == 0 ||
+        strcmp(tool_name, "fs_grep") == 0) {
+        set_reason(reason_out, reason_len, "read-only tool");
+        return NT_DECISION_ALLOW;
+    }
+
+    if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
+        set_reason(reason_out, reason_len, "blocked by audit mode (read-only)");
+        return NT_DECISION_DENY;
+    }
+
+    if (cfg->approval_mode == NT_APPROVAL_COWBOY) {
+        set_reason(reason_out, reason_len, "auto-approved (cowboy mode)");
+        return NT_DECISION_ALLOW;
+    }
+
+    /* Confirm mode: parse relevant fields from args_json. */
+    yyjson_doc *doc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+
+    if (strcmp(tool_name, "fs_edit") == 0 || strcmp(tool_name, "fs_write") == 0) {
+        yyjson_val *pv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "path") : NULL;
+        const char *path = yyjson_is_str(pv) ? yyjson_get_str(pv) : "";
+
+        if (is_danger_path(path)) {
+            if (doc) yyjson_doc_free(doc);
+            set_reason(reason_out, reason_len, "sensitive system path requires confirmation");
+            return NT_DECISION_ASK;
+        }
+        if (cfg->trust_cwd && is_path_inside_cwd(path, cwd)) {
+            if (doc) yyjson_doc_free(doc);
+            set_reason(reason_out, reason_len, "workspace edit allowed (--trust-cwd)");
+            return NT_DECISION_ALLOW;
+        }
+        if (doc) yyjson_doc_free(doc);
+        set_reason(reason_out, reason_len, "file mutation requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
+    if (strcmp(tool_name, "proc_exec") == 0) {
+        yyjson_val *cv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "command") : NULL;
+        const char *cmd = yyjson_is_str(cv) ? yyjson_get_str(cv) : "";
+
+        if (is_danger_command(cmd)) {
+            if (doc) yyjson_doc_free(doc);
+            set_reason(reason_out, reason_len, "potentially destructive command requires confirmation");
+            return NT_DECISION_ASK;
+        }
+        if (is_safe_readonly_command(cmd)) {
+            if (doc) yyjson_doc_free(doc);
+            set_reason(reason_out, reason_len, "read-only command");
+            return NT_DECISION_ALLOW;
+        }
+        if (doc) yyjson_doc_free(doc);
+        set_reason(reason_out, reason_len, "shell command requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
+    if (doc) yyjson_doc_free(doc);
+    set_reason(reason_out, reason_len, "tool call requires confirmation");
+    return NT_DECISION_ASK;
+}

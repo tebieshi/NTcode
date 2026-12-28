@@ -77,8 +77,20 @@ add_executable(ntcode
     src/main.c
     src/platform/utf.c
     src/platform/os_caps.c
+    src/platform/console_ui.c
     src/net/tls_sock.c
+    src/net/http_sse.c
+    src/net/llm_client.c
     src/net/ca_bundle_data.c
+    src/core/strbuf.c
+    src/core/config.c
+    src/core/store.c
+    src/core/policy.c
+    src/core/tools_dispatch.c
+    src/core/agent_loop.c
+    src/tools/fs_tools.c
+    src/tools/proc_tools.c
+    src/applets/applets.c
 )
 
 target_include_directories(ntcode PRIVATE
