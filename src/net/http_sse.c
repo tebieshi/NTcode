@@ -32,6 +32,7 @@ void nt_http_parser_init(NtHttpParser *p, int sse_mode, NtSseDataCb on_sse, void
     p->sse_ctx = sse_ctx;
     p->max_body_bytes = DEFAULT_MAX_BODY;
     nt_sb_init(&p->line_buf);
+    nt_sb_init(&p->sse_line_buf);
     nt_sb_init(&p->headers_raw);
     nt_sb_init(&p->body);
     nt_sb_init(&p->sse_event);
@@ -40,6 +41,7 @@ void nt_http_parser_init(NtHttpParser *p, int sse_mode, NtSseDataCb on_sse, void
 void nt_http_parser_free(NtHttpParser *p) {
     if (!p) return;
     nt_sb_free(&p->line_buf);
+    nt_sb_free(&p->sse_line_buf);
     nt_sb_free(&p->headers_raw);
     nt_sb_free(&p->body);
     nt_sb_free(&p->sse_event);
@@ -131,14 +133,14 @@ static int emit_body_bytes(NtHttpParser *p, const char *data, size_t len) {
         for (size_t i = 0; i < len; ++i) {
             char c = data[i];
             if (c == '\n') {
-                trim_crlf(&p->line_buf);
-                const char *ls = p->line_buf.data ? p->line_buf.data : "";
-                size_t ll = p->line_buf.len;
+                trim_crlf(&p->sse_line_buf);
+                const char *ls = p->sse_line_buf.data ? p->sse_line_buf.data : "";
+                size_t ll = p->sse_line_buf.len;
                 int rc = feed_sse_line(p, ls, ll);
-                nt_sb_clear(&p->line_buf);
+                nt_sb_clear(&p->sse_line_buf);
                 if (rc != 0) return rc;
             } else if (c != '\r') {
-                if (nt_sb_append_char(&p->line_buf, c) != 0) {
+                if (nt_sb_append_char(&p->sse_line_buf, c) != 0) {
                     snprintf(p->err, sizeof(p->err), "out of memory parsing SSE");
                     p->state = HP_ERR;
                     return -1;
@@ -277,10 +279,10 @@ int nt_http_parser_finish(NtHttpParser *p) {
     if (!p) return -1;
     if (p->state == HP_ERR || p->aborted) return -1;
     if (p->sse_mode && p->status_code >= 200 && p->status_code < 300) {
-        if (p->line_buf.len > 0) {
-            trim_crlf(&p->line_buf);
-            if (feed_sse_line(p, p->line_buf.data, p->line_buf.len) < 0) return -1;
-            nt_sb_clear(&p->line_buf);
+        if (p->sse_line_buf.len > 0) {
+            trim_crlf(&p->sse_line_buf);
+            if (feed_sse_line(p, p->sse_line_buf.data, p->sse_line_buf.len) < 0) return -1;
+            nt_sb_clear(&p->sse_line_buf);
         }
         if (flush_sse_event(p) < 0) return -1;
     }

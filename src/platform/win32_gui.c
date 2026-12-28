@@ -45,6 +45,7 @@
 #define WM_APP_TRAY       (WM_APP + 7)
 
 #define NTCODE_TRAY_ID    1
+#define IDI_NTCODE        101
 
 /* Control & menu IDs */
 enum {
@@ -61,6 +62,9 @@ enum {
     ID_STATUSBAR,
     ID_LBL_WORKSPACE,
     ID_LBL_MODE,
+    ID_LBL_TRANSCRIPT,
+    ID_LBL_PROMPT,
+    ID_SPLITTER,
 
     /* Menu commands */
     IDM_FILE_SETTINGS = 2001,
@@ -77,6 +81,7 @@ enum {
     IDM_TOOLS_UNDO,
     IDM_TOOLS_CLEAR,
     IDM_TOOLS_THINKING,
+    IDM_TOOLS_TOKENS,
     IDM_TOOLS_CAPS,
     IDM_TOOLS_REFRESH,
 
@@ -147,6 +152,14 @@ typedef struct GuiState {
     HFONT font_ui;
     HFONT font_bold;
     HFONT font_mono;
+    HICON icon_big;
+    HICON icon_sm;
+    int icons_owned;
+    HCURSOR cur_split;
+
+    int side_w;
+    int dragging_split;
+    int show_token_lines;
 
     HWND h_lbl_ws;
     HWND h_tree;
@@ -156,7 +169,10 @@ typedef struct GuiState {
     HWND h_btn_clear;
     HWND h_btn_refresh;
     HWND h_btn_caps;
+    HWND h_splitter;
+    HWND h_lbl_transcript;
     HWND h_transcript;
+    HWND h_lbl_prompt;
     HWND h_input;
     HWND h_btn_send;
     HWND h_btn_stop;
@@ -335,7 +351,7 @@ static void add_tray_icon(GuiState *g) {
     nid.uID = NTCODE_TRAY_ID;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    nid.hIcon = g->icon_sm ? g->icon_sm : LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
     char tip[160];
     snprintf(tip, sizeof(tip), "NTcode - %s", g->status_text[0] ? g->status_text : "Ready");
     copy_wstr_trunc(nid.szTip, 64, tip);
@@ -408,6 +424,8 @@ static void sync_mode_ui(GuiState *g) {
         int th = g->session ? nt_session_get_thinking(g->session) : 1;
         CheckMenuItem(g->hmenu, IDM_TOOLS_THINKING,
                       MF_BYCOMMAND | (th ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(g->hmenu, IDM_TOOLS_TOKENS,
+                      MF_BYCOMMAND | (g->show_token_lines ? MF_CHECKED : MF_UNCHECKED));
     }
     update_title(g);
     update_status_bar(g);
@@ -1166,6 +1184,7 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_UNDO, L"&Undo Last Turn");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CLEAR, L"&Clear Conversation");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_THINKING, L"Show &Thinking Tokens");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_TOKENS, L"Show Token &Lines");
     AppendMenuW(m_tools, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CAPS, L"&System Capabilities (/caps)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_REFRESH, L"&Refresh Workspace Tree");
@@ -1197,7 +1216,10 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     SendMessageW(g->h_status, SB_SETPARTS, 4, (LPARAM)parts);
 
     int pad = 8;
-    int side_w = 216;
+    int split_gap = 10;
+    int side_w = g->side_w;
+    if (side_w < 140) side_w = 140;
+    if (cw > 420 && side_w > cw - 260) side_w = cw - 260;
     int usable_h = ch - sh;
     if (usable_h < 200) usable_h = 200;
 
@@ -1222,23 +1244,48 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     MoveWindow(g->h_btn_refresh, pad, bottom_row2_y, btn_w, btn_h, TRUE);
     MoveWindow(g->h_btn_caps, pad + btn_w + 6, bottom_row2_y, btn_w, btn_h, TRUE);
 
+    /* Vertical etched splitter grip */
+    int split_x = pad + side_w + (split_gap / 2) - 1;
+    MoveWindow(g->h_splitter, split_x, pad, 2, usable_h - (pad * 2), TRUE);
+
     /* Right main pane */
-    int rx = pad + side_w + pad;
+    int rx = pad + side_w + split_gap;
     int rw = cw - rx - pad;
     if (rw < 200) rw = 200;
 
     int input_h = 74;
     int send_w = 78;
     int input_y = usable_h - pad - input_h;
-    int trans_h = input_y - pad - pad;
+    int prompt_lbl_y = input_y - 18;
+    int trans_y = pad + 18;
+    int trans_h = prompt_lbl_y - 6 - trans_y;
     if (trans_h < 80) trans_h = 80;
 
-    MoveWindow(g->h_transcript, rx, pad, rw, trans_h, TRUE);
+    MoveWindow(g->h_lbl_transcript, rx, pad, rw, 16, TRUE);
+    MoveWindow(g->h_transcript, rx, trans_y, rw, trans_h, TRUE);
+    MoveWindow(g->h_lbl_prompt, rx, prompt_lbl_y, rw - send_w - 6, 16, TRUE);
     MoveWindow(g->h_input, rx, input_y, rw - send_w - 6, input_h, TRUE);
 
     int bx = rx + rw - send_w;
     MoveWindow(g->h_btn_send, bx, input_y, send_w, 34, TRUE);
     MoveWindow(g->h_btn_stop, bx, input_y + 40, send_w, 34, TRUE);
+
+    update_status_bar(g);
+}
+
+static int point_in_splitter(GuiState *g, int x, int y) {
+    if (!g || !g->hwnd) return 0;
+    RECT cr;
+    GetClientRect(g->hwnd, &cr);
+    RECT sr;
+    GetWindowRect(g->h_status, &sr);
+    int sh = sr.bottom - sr.top;
+    int pad = 8;
+    int x0 = pad + g->side_w;
+    int x1 = x0 + 10;
+    int y0 = pad;
+    int y1 = (cr.bottom - sh) - pad;
+    return (x >= x0 && x <= x1 && y >= y0 && y <= y1);
 }
 
 static void show_tray_menu(GuiState *g) {
@@ -1341,6 +1388,17 @@ static void create_main_controls(GuiState *g) {
     SendMessageW(g->h_btn_refresh, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(g->h_btn_caps, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
+    /* Etched vertical divider for draggable splitter */
+    g->h_splitter = CreateWindowExW(0, L"STATIC", L"",
+                                    WS_CHILD | WS_VISIBLE | SS_ETCHEDVERT,
+                                    0, 0, 2, 100, g->hwnd, (HMENU)(intptr_t)ID_SPLITTER, g->hinst, NULL);
+
+    /* Transcript label (directly precedes h_transcript for Win2K MSAA association) */
+    g->h_lbl_transcript = CreateWindowExW(0, L"STATIC", L"Transcript",
+                                          WS_CHILD | WS_VISIBLE,
+                                          0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_TRANSCRIPT, g->hinst, NULL);
+    SendMessageW(g->h_lbl_transcript, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
     /* Transcript pane: RichEdit20W if available, fallback to multiline EDIT */
     const wchar_t *tcls = g->use_riched ? RICHEDIT_CLASSW : L"EDIT";
     g->h_transcript = CreateWindowExW(
@@ -1354,6 +1412,12 @@ static void create_main_controls(GuiState *g) {
         SendMessageW(g->h_transcript, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
         SendMessageW(g->h_transcript, EM_LIMITTEXT, (WPARAM)(4 * 1024 * 1024), 0);
     }
+
+    /* Prompt label (directly precedes h_input for Win2K MSAA association) */
+    g->h_lbl_prompt = CreateWindowExW(0, L"STATIC", L"Prompt (Ctrl+Enter to send)",
+                                      WS_CHILD | WS_VISIBLE,
+                                      0, 0, 200, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_PROMPT, g->hinst, NULL);
+    SendMessageW(g->h_lbl_prompt, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
     /* Multiline prompt input box */
     g->h_input = CreateWindowExW(
@@ -1406,6 +1470,55 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             mmi->ptMinTrackSize.y = 440;
             return 0;
         }
+
+        case WM_SETCURSOR:
+            if (g && LOWORD(lp) == HTCLIENT && g->cur_split) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (g->dragging_split || point_in_splitter(g, pt.x, pt.y)) {
+                    SetCursor(g->cur_split);
+                    return TRUE;
+                }
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+            if (g && point_in_splitter(g, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+                g->dragging_split = 1;
+                SetCapture(hwnd);
+                if (g->cur_split) SetCursor(g->cur_split);
+                return 0;
+            }
+            break;
+
+        case WM_MOUSEMOVE:
+            if (g && g->dragging_split) {
+                RECT cr;
+                GetClientRect(hwnd, &cr);
+                int nx = (int)(short)LOWORD(lp);
+                int new_w = nx - 8 - 5;
+                if (new_w < 140) new_w = 140;
+                if (cr.right > 420 && new_w > cr.right - 260) new_w = cr.right - 260;
+                if (new_w != g->side_w) {
+                    g->side_w = new_w;
+                    layout_controls(g, cr.right, cr.bottom);
+                }
+                return 0;
+            }
+            break;
+
+        case WM_LBUTTONUP:
+            if (g && g->dragging_split) {
+                g->dragging_split = 0;
+                ReleaseCapture();
+                return 0;
+            }
+            break;
+
+        case WM_CAPTURECHANGED:
+            if (g) g->dragging_split = 0;
+            return 0;
 
         case WM_NOTIFY: {
             NMHDR *nh = (NMHDR *)lp;
@@ -1555,6 +1668,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             next ? "Thinking display: on" : "Thinking display: hidden");
                     }
                     return 0;
+                case IDM_TOOLS_TOKENS:
+                    g->show_token_lines = !g->show_token_lines;
+                    sync_mode_ui(g);
+                    append_transcript_line(g, NT_COL_GREEN,
+                        g->show_token_lines ? "Token lines: shown" : "Token lines: hidden (see status bar)");
+                    return 0;
             }
             break;
         }
@@ -1575,15 +1694,17 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (tot && tot->has_usage) {
                     g->last_total_usage = *tot;
                 }
-                char line[160];
-                snprintf(line, sizeof(line),
-                         "[tokens: in=%lu (cached=%lu) out=%lu (reason=%lu) total=%lu]",
-                         (unsigned long)u->prompt_tokens,
-                         (unsigned long)u->cached_tokens,
-                         (unsigned long)u->completion_tokens,
-                         (unsigned long)u->reasoning_tokens,
-                         (unsigned long)u->total_tokens);
-                append_transcript_line(g, NT_COL_DIM, line);
+                if (g->show_token_lines) {
+                    char line[160];
+                    snprintf(line, sizeof(line),
+                             "[tokens: in=%lu (cached=%lu) out=%lu (reason=%lu) total=%lu]",
+                             (unsigned long)u->prompt_tokens,
+                             (unsigned long)u->cached_tokens,
+                             (unsigned long)u->completion_tokens,
+                             (unsigned long)u->reasoning_tokens,
+                             (unsigned long)u->total_tokens);
+                    append_transcript_line(g, NT_COL_DIM, line);
+                }
                 update_status_bar(g);
                 free(u);
             }
@@ -1664,8 +1785,21 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     g.hinst = GetModuleHandleW(NULL);
     g.cfg = cfg;
     g.caps = caps;
+    g.side_w = 200;
+    g.show_token_lines = 0;
+    g.cur_split = LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE);
     strcpy(g.status_text, "Ready");
     nt_sb_init(&g.transcript_log);
+
+    g.icon_big = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(IDI_NTCODE),
+                                   IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+    g.icon_sm  = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(IDI_NTCODE),
+                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    if (g.icon_big || g.icon_sm) {
+        g.icons_owned = 1;
+    }
+    if (!g.icon_big) g.icon_big = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    if (!g.icon_sm)  g.icon_sm  = g.icon_big;
 
     g.h_riched = LoadLibraryW(L"riched20.dll");
     g.use_riched = g.h_riched ? 1 : 0;
@@ -1684,15 +1818,17 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     g_state = &g;
 
     /* Register main, approval, and settings window classes */
-    WNDCLASSW wc;
+    WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = main_wnd_proc;
     wc.hInstance = g.hinst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wc.hIcon = g.icon_big;
+    wc.hIconSm = g.icon_sm;
     wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
     wc.lpszClassName = NTCODE_MAIN_CLASS;
-    if (!RegisterClassW(&wc)) {
+    if (!RegisterClassExW(&wc)) {
         return 1;
     }
 
@@ -1752,6 +1888,11 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     cbs.ctx = &g;
 
     g.session = nt_session_create(cfg, caps, &cbs);
+    {
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        layout_controls(&g, cr.right, cr.bottom);
+    }
     sync_mode_ui(&g);
     refresh_workspace_tree(&g);
     print_welcome_banner(&g);
@@ -1780,6 +1921,10 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     if (g.font_ui) DeleteObject(g.font_ui);
     if (g.font_bold) DeleteObject(g.font_bold);
     if (g.font_mono) DeleteObject(g.font_mono);
+    if (g.icons_owned) {
+        if (g.icon_sm && g.icon_sm != g.icon_big) DestroyIcon(g.icon_sm);
+        if (g.icon_big) DestroyIcon(g.icon_big);
+    }
     if (g.h_riched) FreeLibrary(g.h_riched);
     g_state = NULL;
     return (int)msg.wParam;

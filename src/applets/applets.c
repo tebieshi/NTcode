@@ -97,13 +97,36 @@ static int applet_curl(int argc, char **argv) {
             include_headers = 1;
         } else if (strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--insecure") == 0) {
             verify_tls = 0;
-        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0) {
-            /* Already quiet by default. */
+        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0 ||
+                   strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--fail") == 0 ||
+                   strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--show-error") == 0 ||
+                   strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
+            /* Already quiet by default; HTTP >= 400 returns exit 22. */
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: curl [-X METHOD] [-H \"K: V\"] [-d DATA] [-o FILE] [-i] [-k] <url>\n");
+            printf("Usage: curl [-X METHOD] [-H \"K: V\"] [-d DATA] [-o FILE] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n");
             for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
             return 0;
-        } else if (!url) {
+        } else if (argv[i][0] == '-' && argv[i][1] != '-' && argv[i][1] != '\0') {
+            /* Handle combined short-flag clusters such as -fsS, -fsSL, -sSL, -ik. */
+            const char *fp = argv[i] + 1;
+            int all_known = 1;
+            for (const char *c = fp; *c; ++c) {
+                if (*c != 'f' && *c != 's' && *c != 'S' && *c != 'L' && *c != 'i' && *c != 'k') {
+                    all_known = 0;
+                    break;
+                }
+            }
+            if (all_known) {
+                for (const char *c = fp; *c; ++c) {
+                    if (*c == 'i') include_headers = 1;
+                    else if (*c == 'k') verify_tls = 0;
+                }
+            } else {
+                fprintf(stderr, "curl: unsupported flag: %s\n", argv[i]);
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
+        } else if (argv[i][0] != '-' && !url) {
             url = argv[i];
         }
     }
@@ -178,6 +201,7 @@ static yyjson_val *jq_select(yyjson_val *root, const char *expr) {
 
 static int applet_jq(int argc, char **argv) {
     int raw_out = 0;
+    int exit_status = 0;
     const char *expr = ".";
     const char *file_path = NULL;
     int got_expr = 0;
@@ -185,8 +209,13 @@ static int applet_jq(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) {
         if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--raw-output") == 0) {
             raw_out = 1;
+        } else if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--exit-status") == 0) {
+            exit_status = 1;
+        } else if (strcmp(argv[i], "-er") == 0 || strcmp(argv[i], "-re") == 0) {
+            raw_out = 1;
+            exit_status = 1;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: jq [-r] [query] [file]\n");
+            printf("Usage: jq [-r] [-e] [query] [file]\n");
             return 0;
         } else if (!got_expr) {
             expr = argv[i];
@@ -228,7 +257,12 @@ static int applet_jq(int argc, char **argv) {
     if (!val) {
         printf("null\n");
         yyjson_doc_free(doc);
-        return 0;
+        return exit_status ? 1 : 0;
+    }
+
+    int rc = 0;
+    if (exit_status && (yyjson_is_null(val) || (yyjson_is_bool(val) && !yyjson_get_bool(val)))) {
+        rc = 1;
     }
 
     if (raw_out && yyjson_is_str(val)) {
@@ -241,7 +275,7 @@ static int applet_jq(int argc, char **argv) {
         }
     }
     yyjson_doc_free(doc);
-    return 0;
+    return rc;
 }
 
 int nt_applet_main(const char *name, int argc, char **argv) {

@@ -26,7 +26,8 @@ typedef struct NtHttpParser {
     int sse_done;
     int aborted;
 
-    NtStrBuf line_buf;      /* header / chunk-size / SSE line scratch */
+    NtStrBuf line_buf;      /* header / chunk-size / trailer scratch */
+    NtStrBuf sse_line_buf;  /* dedicated SSE line buffer (survives chunk boundaries) */
     NtStrBuf headers_raw;   /* optional raw header lines */
     NtStrBuf body;          /* decoded body (raw mode, or error body on non-2xx) */
     NtStrBuf sse_event;     /* accumulated multi-line SSE data: buffer */

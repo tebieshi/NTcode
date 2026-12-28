@@ -275,6 +275,7 @@ extern "C" char *nt_wmi_query_json(const char *wql, const char *ns, int max_rows
     if (did_coinit) CoUninitialize();
 
     yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    yyjson_mut_obj_add_str(doc, root, "kind", "wmi");
     yyjson_mut_obj_add_str(doc, root, "namespace", use_ns);
     yyjson_mut_obj_add_int(doc, root, "count", count);
     yyjson_mut_obj_add_bool(doc, root, "truncated", truncated != 0);

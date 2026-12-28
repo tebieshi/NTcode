@@ -79,6 +79,7 @@ add_executable(ntcode
     src/platform/os_caps.c
     src/platform/console_ui.c
     src/platform/win32_gui.c
+    assets/ntcode.rc
     src/net/tls_sock.c
     src/net/http_sse.c
     src/net/llm_client.c

@@ -416,6 +416,47 @@ static int test_sse_cancel(void) {
     return 0;
 }
 
+static int test_chunked_sse_midline_split(void) {
+    NtLlmStreamAcc acc;
+    nt_llm_stream_init(&acc, 1, NULL);
+
+    NtHttpParser p;
+    nt_http_parser_init(&p, 1, sse_to_llm, &acc);
+
+    const char *c1 = "data: {\"choices\":[{\"";
+    const char *c2 = "delta\":{\"content\":\"Hello\"";
+    const char *c3 = "}}]}\n\ndata: [DONE]\n\n";
+    NtStrBuf wire;
+    nt_sb_init(&wire);
+    nt_sb_append_str(&wire, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+    const char *parts[] = { c1, c2, c3 };
+    for (size_t i = 0; i < 3; ++i) {
+        size_t l = strlen(parts[i]);
+        nt_sb_appendf(&wire, "%lx\r\n", (unsigned long)l);
+        nt_sb_append(&wire, parts[i], l);
+        nt_sb_append_str(&wire, "\r\n");
+    }
+    nt_sb_append_str(&wire, "0\r\n\r\n");
+
+    /* Feed in tiny 7-byte slices to stress every state boundary too. */
+    for (size_t off = 0; off < wire.len; off += 7) {
+        size_t chunk = (wire.len - off < 7) ? (wire.len - off) : 7;
+        int rc = nt_http_parser_feed(&p, wire.data + off, chunk);
+        CHECK(rc >= 0, "mid-line split chunked SSE must not fail");
+        if (rc == 1) break;
+    }
+    CHECK(nt_http_parser_finish(&p) == 0, "mid-line split parser finish");
+    CHECK(acc.assistant.content.data != NULL &&
+          strcmp(acc.assistant.content.data, "Hello") == 0,
+          "mid-line split content mismatch");
+
+    nt_sb_free(&wire);
+    nt_http_parser_free(&p);
+    nt_llm_stream_free(&acc);
+    printf("[PASS] chunked_sse_midline_split\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -424,12 +465,13 @@ int main(void) {
     fails += test_opaque_reasoning();
     fails += test_request_json();
     fails += test_chunked_sse_parallel_tools();
-    fails += test_store_undo();
-    fails += test_policy();
     fails += test_config_save_roundtrip();
     fails += test_sse_cancel();
+    fails += test_chunked_sse_midline_split();
+    fails += test_store_undo();
+    fails += test_policy();
     if (fails == 0) {
-        printf("All 10 M5 host tests PASSED.\n");
+        printf("All 11 M5.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);
