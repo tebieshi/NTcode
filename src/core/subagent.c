@@ -44,6 +44,7 @@ typedef struct NtSubSlot {
     NtConfig child_cfg;
     NtSubagentState state;
     int notify_on_done;
+    int waited;
     int stop_req;
     DWORD start_tick;
     DWORD end_tick;
@@ -81,6 +82,7 @@ static void fill_sub_info_locked(const NtSubSlot *s, NtSubagentInfo *out) {
     copy_str(out->prompt, sizeof(out->prompt), s->prompt_preview);
     out->state = s->state;
     out->notify_on_done = s->notify_on_done;
+    out->waited = s->waited;
     out->prompt_tokens = s->prompt_tokens;
     out->completion_tokens = s->completion_tokens;
     out->total_tokens = s->total_tokens;
@@ -218,7 +220,7 @@ static DWORD WINAPI subagent_thread_proc(LPVOID param) {
     copy_str(label, sizeof(label), s->label);
     copy_str(role, sizeof(role), s->role);
     make_sub_summary(&s->final_text, &s->transcript, summary, sizeof(summary));
-    want_wakeup = (final_st != NT_SUB_STOPPED && s->notify_on_done && !mgr->shutting_down);
+    want_wakeup = (final_st != NT_SUB_STOPPED && s->notify_on_done && !s->waited && !mgr->shutting_down);
     if (!mgr->shutting_down) {
         cb = mgr->on_event;
         ctx = mgr->user_ctx;
@@ -564,6 +566,7 @@ int nt_sub_wait(NtSubagentMgr *mgr, int sub_id, uint32_t timeout_ms,
     EnterCriticalSection(&mgr->cs);
     for (size_t i = 0; i < SUB_MAX_SLOTS; ++i) {
         if (mgr->slots[i].in_use && mgr->slots[i].id == sub_id) {
+            mgr->slots[i].waited = 1;
             hDone = mgr->slots[i].hDoneEvent;
             break;
         }

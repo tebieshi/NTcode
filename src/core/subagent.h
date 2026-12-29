@@ -31,6 +31,7 @@ typedef struct NtSubagentInfo {
     char prompt[256];
     NtSubagentState state;
     int notify_on_done;
+    int waited;
     unsigned long elapsed_sec;
     unsigned int prompt_tokens;
     unsigned int completion_tokens;

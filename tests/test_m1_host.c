@@ -1515,7 +1515,7 @@ int main(void) {
     fails += test_policy_tasks_and_subagents();
     fails += test_config_max_subagents();
     if (fails == 0) {
-        printf("All 31 v1.4.0 host tests PASSED.\n");
+        printf("All 31 v1.4.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

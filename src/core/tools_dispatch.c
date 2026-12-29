@@ -374,7 +374,7 @@ static const char *const TOOLS_SCHEMA_JSON =
 "    \"type\": \"function\","
 "    \"function\": {"
 "      \"name\": \"subagent_wait\","
-"      \"description\": \"Wait for a running subagent to finish (up to timeout_ms, default 120000).\","
+"      \"description\": \"Wait for a running subagent to finish (up to timeout_ms, default 120000) and return its final output once done.\","
 "      \"parameters\": {"
 "        \"type\": \"object\","
 "        \"properties\": {"
@@ -556,9 +556,9 @@ static char *handle_task_list(NtToolExecCtx *ctx) {
         yyjson_mut_arr_add_val(arr, o);
     }
     yyjson_mut_obj_add_val(od, r, "tasks", arr);
-    free(items);
-    char *s = yyjson_mut_write(od, 0, NULL);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     yyjson_mut_doc_free(od);
+    free(items);
     return s;
 }
 
@@ -598,9 +598,9 @@ static char *handle_task_output(NtToolExecCtx *ctx, const char *args_json) {
     yyjson_mut_obj_add_uint(od, r, "total_bytes", total);
     yyjson_mut_obj_add_bool(od, r, "truncated", trunc != 0);
     yyjson_mut_obj_add_str(od, r, "output", out.data ? out.data : "");
-    nt_sb_free(&out);
-    char *s = yyjson_mut_write(od, 0, NULL);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     yyjson_mut_doc_free(od);
+    nt_sb_free(&out);
     return s;
 }
 
@@ -697,9 +697,9 @@ static char *handle_subagent_list(NtToolExecCtx *ctx) {
         yyjson_mut_arr_add_val(arr, o);
     }
     yyjson_mut_obj_add_val(od, r, "subagents", arr);
-    free(items);
-    char *s = yyjson_mut_write(od, 0, NULL);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     yyjson_mut_doc_free(od);
+    free(items);
     return s;
 }
 
@@ -735,9 +735,9 @@ static char *handle_subagent_output(NtToolExecCtx *ctx, const char *args_json) {
     yyjson_mut_obj_add_str(od, r, "state", nt_sub_state_name(st));
     if (err[0]) yyjson_mut_obj_add_str(od, r, "error", err);
     yyjson_mut_obj_add_str(od, r, "output", out.data ? out.data : "");
-    nt_sb_free(&out);
-    char *s = yyjson_mut_write(od, 0, NULL);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     yyjson_mut_doc_free(od);
+    nt_sb_free(&out);
     return s;
 }
 
@@ -772,8 +772,16 @@ static char *handle_subagent_wait(NtToolExecCtx *ctx, const char *args_json) {
     yyjson_mut_obj_add_uint(od, r, "elapsed_sec", info.elapsed_sec);
     yyjson_mut_obj_add_uint(od, r, "total_tokens", info.total_tokens);
     if (info.error[0]) yyjson_mut_obj_add_str(od, r, "error", info.error);
-    char *s = yyjson_mut_write(od, 0, NULL);
+    NtStrBuf out;
+    nt_sb_init(&out);
+    if (!timed_out && info.state != NT_SUB_RUNNING) {
+        NtSubagentState st_dummy = info.state;
+        nt_sub_get_output(ctx->sub_mgr, sid, 0, &out, &st_dummy, NULL, 0);
+        yyjson_mut_obj_add_str(od, r, "output", out.data ? out.data : "");
+    }
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     yyjson_mut_doc_free(od);
+    nt_sb_free(&out);
     return s;
 }
 

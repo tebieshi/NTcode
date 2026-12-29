@@ -2,6 +2,16 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.4.1] - 2026-12-29
+
+### Fixed
+- **Task & subagent JSON `(null result)` use-after-free (`src/core/tools_dispatch.c`):** Fixed `handle_task_list`, `handle_task_output`, `handle_subagent_list`, and `handle_subagent_output` freeing their backing buffers before calling `yyjson_mut_write()` (which reads zero-copy string pointers). Added `YYJSON_WRITE_ALLOW_INVALID_UNICODE` so raw OEM/CP437 console bytes never fail serialization.
+- **`subagent_wait` output & duplicate auto-wakeup suppression:** `subagent_wait` now returns the subagent's final `"output"` once finished and marks the subagent as `waited`, suppressing redundant queued `notify_on_done` auto-wakeups both in `subagent.c` and in the GUI's `WM_APP_TURN_DONE` queue.
+- **Activity Panel & Viewer polish (`src/platform/win32_gui.c`):** Widened the **Background Tasks** `State` column (`56` → `64px`) so `stopped*` fits cleanly, and enabled word-wrap inside the **Subagent Live Transcript Viewer** (keeping horizontal scrolling for raw background task logs).
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.4.1`.
+
 ## [1.4.0] - 2026-12-29
 
 ### Added

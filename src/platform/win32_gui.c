@@ -434,7 +434,7 @@ typedef struct GuiState {
     CRITICAL_SECTION appr_cs;
     int appr_cs_init;
     NtApprovalReply appr_reply;
-    char **pending_wakeups;
+    struct PendingWakeup *pending_wakeups;
     size_t pending_wakeup_count;
     int last_bg_tasks;
     int last_bg_subs;
@@ -4579,30 +4579,40 @@ static void do_clear_action(GuiState *g) {
 
 /* --- Pending async wakeup queue --- */
 
+typedef struct PendingWakeup {
+    int is_subagent;
+    int item_id;
+    char *prompt;
+} PendingWakeup;
+
 static void clear_pending_wakeups(GuiState *g) {
     if (!g) return;
     for (size_t i = 0; i < g->pending_wakeup_count; ++i) {
-        free(g->pending_wakeups[i]);
+        free(g->pending_wakeups[i].prompt);
     }
     free(g->pending_wakeups);
     g->pending_wakeups = NULL;
     g->pending_wakeup_count = 0;
 }
 
-static void enqueue_wakeup(GuiState *g, const char *prompt) {
+static void enqueue_wakeup(GuiState *g, int is_subagent, int item_id, const char *prompt) {
     if (!g || !prompt || !prompt[0]) return;
     if (g->pending_wakeup_count >= 16) return;
     char *dup = nt_strdup(prompt);
     if (!dup) return;
-    char **na = (char **)realloc(g->pending_wakeups, (g->pending_wakeup_count + 1) * sizeof(char *));
+    PendingWakeup *na = (PendingWakeup *)realloc(
+        g->pending_wakeups, (g->pending_wakeup_count + 1) * sizeof(PendingWakeup));
     if (!na) { free(dup); return; }
     g->pending_wakeups = na;
-    g->pending_wakeups[g->pending_wakeup_count++] = dup;
+    g->pending_wakeups[g->pending_wakeup_count].is_subagent = is_subagent;
+    g->pending_wakeups[g->pending_wakeup_count].item_id = item_id;
+    g->pending_wakeups[g->pending_wakeup_count].prompt = dup;
+    g->pending_wakeup_count++;
 }
 
-static char *pop_wakeup(GuiState *g) {
-    if (!g || g->pending_wakeup_count == 0) return NULL;
-    char *first = g->pending_wakeups[0];
+static int pop_wakeup(GuiState *g, PendingWakeup *out) {
+    if (!g || !out || g->pending_wakeup_count == 0) return 0;
+    *out = g->pending_wakeups[0];
     for (size_t i = 1; i < g->pending_wakeup_count; ++i) {
         g->pending_wakeups[i - 1] = g->pending_wakeups[i];
     }
@@ -4611,7 +4621,7 @@ static char *pop_wakeup(GuiState *g) {
         free(g->pending_wakeups);
         g->pending_wakeups = NULL;
     }
-    return first;
+    return 1;
 }
 
 /* --- Modeless Live Log / Subagent Transcript Viewer --- */
@@ -4829,9 +4839,10 @@ static void open_log_viewer(GuiState *g, int is_subagent, int item_id) {
                                  0, 0, 100, 18, dlg, (HMENU)(intptr_t)ID_LOGV_META, g->hinst, NULL);
     SendMessageW(lv->h_meta, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
+    DWORD edit_style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL;
+    if (!is_subagent) edit_style |= WS_HSCROLL | ES_AUTOHSCROLL;
     lv->h_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
-                                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+                                 edit_style,
                                  0, 0, 100, 100, dlg, (HMENU)(intptr_t)ID_LOGV_EDIT, g->hinst, NULL);
     SendMessageW(lv->h_edit, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
     SendMessageW(lv->h_edit, EM_LIMITTEXT, (WPARAM)(256 * 1024), 0);
@@ -5574,7 +5585,7 @@ static void create_main_controls(GuiState *g) {
     SendMessageW(g->h_lv_tasks, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(g->h_lv_tasks, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT);
     lv_add_column(g->h_lv_tasks, 0, L"ID", 28);
-    lv_add_column(g->h_lv_tasks, 1, L"State", 56);
+    lv_add_column(g->h_lv_tasks, 1, L"State", 64);
     lv_add_column(g->h_lv_tasks, 2, L"Label", 96);
     lv_add_column(g->h_lv_tasks, 3, L"Time", 36);
 }
@@ -6224,7 +6235,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         append_transcript_line(g, NT_COL_DIM, "[auto-wakeup] Resuming agent with background result...");
                         start_worker(g, wp_buf.data ? wp_buf.data : "", 0);
                     } else {
-                        enqueue_wakeup(g, wp_buf.data ? wp_buf.data : "");
+                        enqueue_wakeup(g, ev->is_subagent, ev->item_id, wp_buf.data ? wp_buf.data : "");
                     }
                     nt_sb_free(&wp_buf);
                 }
@@ -6250,12 +6261,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyWindow(hwnd);
                 return 0;
             }
-            if (g->pending_wakeup_count > 0 && InterlockedCompareExchange(&g->cancel_flag, 0, 0) == 0) {
-                char *next_wake = pop_wakeup(g);
-                if (next_wake) {
+            while (g->pending_wakeup_count > 0 && InterlockedCompareExchange(&g->cancel_flag, 0, 0) == 0) {
+                PendingWakeup next_wake;
+                if (!pop_wakeup(g, &next_wake)) break;
+                if (next_wake.is_subagent && g->session) {
+                    NtSubagentInfo si;
+                    if (nt_sub_get_info(nt_session_sub_mgr(g->session), next_wake.item_id, &si) == 0 && si.waited) {
+                        free(next_wake.prompt);
+                        continue;
+                    }
+                }
+                if (next_wake.prompt) {
                     append_transcript_line(g, NT_COL_DIM, "[auto-wakeup] Delivering queued background result...");
-                    start_worker(g, next_wake, 0);
-                    free(next_wake);
+                    start_worker(g, next_wake.prompt, 0);
+                    free(next_wake.prompt);
                     return 0;
                 }
             }
