@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.2.1] - 2026-12-28
+
+### Fixed
+- **Win2K `SysTreeView32` checkboxes:** Explicitly cleared `TVIS_STATEIMAGEMASK` via `TVM_SETITEMW` after `TVM_INSERTITEMW` (classic `comctl32.dll` v5.81 ignores `state=0` during insert on `TVS_CHECKBOXES` trees) and guarded non-toggleable nodes against `Space`, removing empty checkboxes from **Providers & Models**, **Tools**, **MCP Servers**, **Skills**, and model nodes.
+- **Splitter label redraw:** Invalidated sidebar/pane `STATIC` labels on layout and repainted the window during/after splitter drags so etched splitter lines leave zero ghost trails over `"Prompt (Ctrl+Enter to send)"`.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.2.1`.
+
 ## [1.2.0] - 2026-12-28
 
 ### Added

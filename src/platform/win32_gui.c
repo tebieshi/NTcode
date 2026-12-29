@@ -2443,7 +2443,22 @@ static HTREEITEM cap_insert_node(HWND h_tree, HTREEITEM parent, const char *labe
 
     HTREEITEM h = (HTREEITEM)SendMessageW(h_tree, TVM_INSERTITEMW, 0, (LPARAM)&tvi);
     free(wl);
-    if (!h) free(data);
+    if (!h) {
+        free(data);
+        return NULL;
+    }
+
+    /* Classic Win2K comctl32.dll v5.81 ignores state=0 on TVS_CHECKBOXES during insert;
+     * explicitly apply TVM_SETITEMW afterwards so headers/models render with NO checkbox. */
+    TVITEMW st;
+    memset(&st, 0, sizeof(st));
+    st.mask = TVIF_STATE;
+    st.hItem = h;
+    st.stateMask = TVIS_STATEIMAGEMASK;
+    st.state = has_checkbox
+        ? INDEXTOSTATEIMAGEMASK(checked ? 2 : 1)
+        : INDEXTOSTATEIMAGEMASK(0);
+    SendMessageW(h_tree, TVM_SETITEMW, 0, (LPARAM)&st);
     return h;
 }
 
@@ -2674,6 +2689,15 @@ static void cap_handle_check(GuiState *g, HTREEITEM h_item) {
         save_workspace_config_quiet(g);
         if (g->session) nt_session_refresh_system_prompt(g->session);
         refresh_capabilities_tree(g);
+    } else {
+        /* Never allow Win2K to re-enable a checkbox on non-toggleable nodes (e.g. via Space). */
+        TVITEMW st;
+        memset(&st, 0, sizeof(st));
+        st.mask = TVIF_STATE;
+        st.hItem = h_item;
+        st.stateMask = TVIS_STATEIMAGEMASK;
+        st.state = INDEXTOSTATEIMAGEMASK(0);
+        SendMessageW(g->h_cap_tree, TVM_SETITEMW, 0, (LPARAM)&st);
     }
 }
 
@@ -3179,6 +3203,10 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     MoveWindow(g->h_btn_send, bx, input_y, send_w, 34, TRUE);
     MoveWindow(g->h_btn_stop, bx, input_y + 40, send_w, 34, TRUE);
 
+    if (g->h_lbl_ws) InvalidateRect(g->h_lbl_ws, NULL, TRUE);
+    if (g->h_lbl_caps) InvalidateRect(g->h_lbl_caps, NULL, TRUE);
+    if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
+    if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
     update_status_bar(g);
 }
 
@@ -3461,6 +3489,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (new_w != g->side_w) {
                     g->side_w = new_w;
                     layout_controls(g, cr.right, cr.bottom);
+                    InvalidateRect(hwnd, NULL, TRUE);
+                    UpdateWindow(hwnd);
                 }
                 return 0;
             }
@@ -3473,6 +3503,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (new_ws_h != g->ws_pane_h) {
                     g->ws_pane_h = new_ws_h;
                     layout_controls(g, cr.right, cr.bottom);
+                    InvalidateRect(hwnd, NULL, TRUE);
+                    UpdateWindow(hwnd);
                 }
                 return 0;
             }
@@ -3483,6 +3515,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 g->dragging_split = 0;
                 g->dragging_hsplit = 0;
                 ReleaseCapture();
+                InvalidateRect(hwnd, NULL, TRUE);
+                UpdateWindow(hwnd);
                 return 0;
             }
             break;
