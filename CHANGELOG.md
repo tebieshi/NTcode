@@ -2,6 +2,14 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.0.2] - 2026-12-28
+
+### Added
+- Optional **Add NTcode folder to your user PATH** checkbox in the Win2K Setup Wizard and prompt in CLI `--setup` (writes `HKCU\Environment\Path` as `REG_EXPAND_SZ`, deduplicates case-insensitively, and broadcasts `WM_SETTINGCHANGE` so new `cmd.exe` windows pick it up immediately with zero admin required).
+
+### Changed
+- Bumped version strings, `User-Agent`, and Win32 `VS_VERSION_INFO` to `1.0.2`.
+
 ## [1.0.1] - 2026-12-28
 
 Public-release polish update.

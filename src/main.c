@@ -20,7 +20,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.0.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.0.2 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -126,6 +126,7 @@ static int run_cli_setup(NtConfig *cfg, const NtOsCaps *caps) {
 
     int do_copy = prompt_yes_no("Copy ntcode.exe into Documents\\NTcode\\?", 1);
     int do_lnk = prompt_yes_no("Create \"NTcode\" shortcut on Desktop?", 1);
+    int do_path = prompt_yes_no("Add NTcode folder to your user PATH?", 1);
 
     const char *save_path = global_cfg[0] ? global_cfg : "ntcode.json";
     char err[256] = {0};
@@ -166,6 +167,27 @@ static int run_cli_setup(NtConfig *cfg, const NtOsCaps *caps) {
             printf("[OK] Created shortcut: %s\n", lnk_out);
         } else {
             fprintf(stderr, "[WARN] Failed to create shortcut: %s\n", err);
+        }
+    }
+
+    if (do_path) {
+        char path_dir[512] = {0};
+        if (do_copy && global_dir[0]) {
+            snprintf(path_dir, sizeof(path_dir), "%s", global_dir);
+        } else if (target_exe[0]) {
+            snprintf(path_dir, sizeof(path_dir), "%s", target_exe);
+            char *sep = strrchr(path_dir, '\\');
+            if (sep) *sep = '\0';
+        }
+        if (path_dir[0]) {
+            int already = 0;
+            err[0] = '\0';
+            if (nt_install_add_to_user_path(path_dir, &already, err, sizeof(err)) == 0) {
+                if (already) printf("[OK] Already in user PATH: %s\n", path_dir);
+                else printf("[OK] Added to user PATH (open a new cmd.exe to use): %s\n", path_dir);
+            } else {
+                fprintf(stderr, "[WARN] Failed to update user PATH: %s\n", err);
+            }
         }
     }
     printf("--------------------------------------------------\n\n");

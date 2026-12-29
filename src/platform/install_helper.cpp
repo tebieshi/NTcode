@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/strbuf.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
 
@@ -177,6 +178,90 @@ int nt_install_create_desktop_shortcut(const char *exe_path, const char *work_di
     return 0;
 }
 
+int nt_install_add_to_user_path(const char *dir, int *already_present_out,
+                                char *errbuf, size_t errlen) {
+    if (already_present_out) *already_present_out = 0;
+    if (!dir || !dir[0]) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "missing directory for PATH");
+        return -1;
+    }
+
+    HKEY hk = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Environment", 0, NULL,
+                              REG_OPTION_NON_VOLATILE,
+                              KEY_QUERY_VALUE | KEY_SET_VALUE,
+                              NULL, &hk, NULL);
+    if (rc != ERROR_SUCCESS) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "cannot open HKCU\\Environment (err %ld)", rc);
+        }
+        return -1;
+    }
+
+    DWORD type = 0;
+    DWORD byte_len = 0;
+    char *existing_u = NULL;
+    rc = RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &byte_len);
+    if (rc == ERROR_SUCCESS && byte_len > 0 && (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        wchar_t *wbuf = (wchar_t *)calloc((byte_len / sizeof(wchar_t)) + 2, sizeof(wchar_t));
+        if (wbuf) {
+            DWORD actual = byte_len;
+            if (RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)wbuf, &actual) == ERROR_SUCCESS) {
+                existing_u = nt_utf16_to_utf8(wbuf);
+            }
+            free(wbuf);
+        }
+    } else if (rc != ERROR_FILE_NOT_FOUND && rc != ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "cannot read HKCU\\Environment\\Path (err %ld)", rc);
+        }
+        return -1;
+    }
+
+    NtStrBuf updated;
+    nt_sb_init(&updated);
+    int app_rc = nt_path_append_if_missing(existing_u ? existing_u : "", dir, &updated);
+    free(existing_u);
+
+    if (app_rc < 0) {
+        nt_sb_free(&updated);
+        RegCloseKey(hk);
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid PATH entry");
+        return -1;
+    }
+    if (app_rc == 0) {
+        nt_sb_free(&updated);
+        RegCloseKey(hk);
+        if (already_present_out) *already_present_out = 1;
+        return 0;
+    }
+
+    wchar_t *wnew = nt_utf8_to_utf16(updated.data ? updated.data : dir);
+    nt_sb_free(&updated);
+    if (!wnew) {
+        RegCloseKey(hk);
+        if (errbuf && errlen) snprintf(errbuf, errlen, "UTF-8 conversion failed");
+        return -1;
+    }
+
+    DWORD write_bytes = (DWORD)((wcslen(wnew) + 1) * sizeof(wchar_t));
+    rc = RegSetValueExW(hk, L"Path", 0, REG_EXPAND_SZ, (const BYTE *)wnew, write_bytes);
+    free(wnew);
+    RegCloseKey(hk);
+
+    if (rc != ERROR_SUCCESS) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "cannot write HKCU\\Environment\\Path (err %ld)", rc);
+        }
+        return -1;
+    }
+
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                        (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 1000, NULL);
+    return 0;
+}
+
 #else
 
 int nt_install_get_global_dir(char *out, size_t out_len) {
@@ -199,6 +284,12 @@ int nt_install_create_desktop_shortcut(const char *exe_path, const char *work_di
                                        char *lnk_path_out, size_t lnk_path_len,
                                        char *errbuf, size_t errlen) {
     (void)exe_path; (void)work_dir; (void)lnk_path_out; (void)lnk_path_len; (void)errbuf; (void)errlen;
+    return -1;
+}
+
+int nt_install_add_to_user_path(const char *dir, int *already_present_out,
+                                char *errbuf, size_t errlen) {
+    (void)dir; (void)already_present_out; (void)errbuf; (void)errlen;
     return -1;
 }
 

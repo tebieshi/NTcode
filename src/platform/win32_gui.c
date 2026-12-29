@@ -1989,10 +1989,11 @@ typedef struct WizState {
     HWND h_mode;
     HWND h_trust;
     /* Page 2 (Install Location & Shortcut) */
-    HWND p2[6];
+    HWND p2[7];
     HWND h_chk_save_cfg;
     HWND h_chk_copy_exe;
     HWND h_chk_shortcut;
+    HWND h_chk_path;
     /* Page 3 (Finish) */
     HWND p3[3];
     HWND h_summary;
@@ -2037,6 +2038,7 @@ static void wiz_update_summary(WizState *ws) {
     int do_save = (SendMessageW(ws->h_chk_save_cfg, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int do_copy = (SendMessageW(ws->h_chk_copy_exe, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int do_lnk  = (SendMessageW(ws->h_chk_shortcut, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int do_path = (SendMessageW(ws->h_chk_path, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     char sum[1536];
     snprintf(sum, sizeof(sum),
@@ -2048,7 +2050,8 @@ static void wiz_update_summary(WizState *ws) {
              "\r\n"
              "Save config:       %s\r\n"
              "Copy ntcode.exe:   %s\r\n"
-             "Desktop shortcut:  %s",
+             "Desktop shortcut:  %s\r\n"
+             "Add to user PATH:  %s",
              ws->cfg->base_url[0] ? ws->cfg->base_url : "(empty)",
              ws->cfg->api_key[0] ? "(configured)" : "(blank - local endpoint)",
              ws->cfg->model[0] ? ws->cfg->model : "(empty)",
@@ -2057,7 +2060,8 @@ static void wiz_update_summary(WizState *ws) {
              ws->cfg->trust_cwd ? "yes" : "no",
              do_save ? ws->global_cfg : "(skip)",
              do_copy ? ws->global_dir : "(skip)",
-             do_lnk ? "Desktop\\NTcode.lnk" : "(skip)");
+             do_lnk ? "Desktop\\NTcode.lnk" : "(skip)",
+             do_path ? (do_copy ? ws->global_dir : "(current exe folder)") : "(skip)");
     set_window_utf8(ws->h_summary, sum);
 }
 
@@ -2069,7 +2073,7 @@ static void wiz_set_page(WizState *ws, int page) {
     wiz_show_arr(ws->p0, 2, page == 0);
     wiz_show_arr(ws->p1, 12, page == 1);
     if (ws->h_trust) ShowWindow(ws->h_trust, (page == 1) ? SW_SHOW : SW_HIDE);
-    wiz_show_arr(ws->p2, 6, page == 2);
+    wiz_show_arr(ws->p2, 7, page == 2);
     wiz_show_arr(ws->p3, ws->inside_gui ? 2 : 3, page == 3);
 
     EnableWindow(ws->h_back, page > 0);
@@ -2091,6 +2095,7 @@ static void wiz_finish(WizState *ws) {
     int do_save = (SendMessageW(ws->h_chk_save_cfg, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int do_copy = (SendMessageW(ws->h_chk_copy_exe, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int do_lnk  = (SendMessageW(ws->h_chk_shortcut, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    int do_path = (SendMessageW(ws->h_chk_path, BM_GETCHECK, 0, 0) == BST_CHECKED);
     ws->launch_after = (!ws->inside_gui &&
                         SendMessageW(ws->h_chk_launch, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 
@@ -2133,6 +2138,25 @@ static void wiz_finish(WizState *ws) {
         if (nt_install_create_desktop_shortcut(target_exe, ws->global_dir[0] ? ws->global_dir : NULL,
                                                lnk_out, sizeof(lnk_out), err, sizeof(err)) != 0) {
             nt_sb_appendf(&errs, "Shortcut failed: %s\n", err[0] ? err : "unknown error");
+        }
+    }
+
+    if (do_path) {
+        char path_dir[MAX_PATH];
+        path_dir[0] = '\0';
+        if (do_copy && ws->global_dir[0]) {
+            snprintf(path_dir, sizeof(path_dir), "%s", ws->global_dir);
+        } else if (target_exe[0]) {
+            snprintf(path_dir, sizeof(path_dir), "%s", target_exe);
+            char *sep = strrchr(path_dir, '\\');
+            if (sep) *sep = '\0';
+        }
+        if (path_dir[0]) {
+            char err[256] = {0};
+            int already = 0;
+            if (nt_install_add_to_user_path(path_dir, &already, err, sizeof(err)) != 0) {
+                nt_sb_appendf(&errs, "PATH update failed: %s\n", err[0] ? err : "unknown error");
+            }
         }
     }
 
@@ -2419,20 +2443,24 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
 
     ws.h_chk_save_cfg = ws.p2[2] = CreateWindowExW(0, L"BUTTON",
         L"Save global configuration to config.json",
-        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 144, 456, 20, hwnd, NULL, hinst, NULL);
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 140, 456, 20, hwnd, NULL, hinst, NULL);
     ws.h_chk_copy_exe = ws.p2[3] = CreateWindowExW(0, L"BUTTON",
         L"Copy ntcode.exe into the global NTcode folder (no admin required)",
-        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 174, 456, 20, hwnd, NULL, hinst, NULL);
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 166, 456, 20, hwnd, NULL, hinst, NULL);
     ws.h_chk_shortcut = ws.p2[4] = CreateWindowExW(0, L"BUTTON",
         L"Create an \"NTcode\" shortcut on the Desktop",
-        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 204, 456, 20, hwnd, NULL, hinst, NULL);
-    ws.p2[5] = CreateWindowExW(0, L"STATIC",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 192, 456, 20, hwnd, NULL, hinst, NULL);
+    ws.h_chk_path = ws.p2[5] = CreateWindowExW(0, L"BUTTON",
+        L"Add NTcode folder to your user PATH (run \"ntcode\" from any cmd.exe)",
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 218, 456, 20, hwnd, NULL, hinst, NULL);
+    ws.p2[6] = CreateWindowExW(0, L"STATIC",
         L"Tip: You can re-run this wizard anytime via File -> Run Setup Wizard... or ntcode --setup.",
-        WS_CHILD, 24, 248, 456, 30, hwnd, NULL, hinst, NULL);
-    for (int i = 0; i < 6; ++i) SendMessageW(ws.p2[i], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
+        WS_CHILD, 24, 254, 456, 30, hwnd, NULL, hinst, NULL);
+    for (int i = 0; i < 7; ++i) SendMessageW(ws.p2[i], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);
     SendMessageW(ws.h_chk_save_cfg, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(ws.h_chk_copy_exe, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(ws.h_chk_shortcut, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(ws.h_chk_path, BM_SETCHECK, BST_CHECKED, 0);
 
     /* --- Page 3: Finish --- */
     ws.p3[0] = CreateWindowExW(0, L"STATIC", L"Setup summary:",

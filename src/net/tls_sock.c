@@ -435,7 +435,7 @@ int nt_http_get_probe(const char *host, uint16_t port, const char *path,
     int req_len = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
-                           "User-Agent: NTcode/1.0.1\r\n"
+                           "User-Agent: NTcode/1.0.2\r\n"
                            "Connection: close\r\n\r\n",
                            path ? path : "/", host);
     if (req_len <= 0 || req_len >= (int)sizeof(req)) {

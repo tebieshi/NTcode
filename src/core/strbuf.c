@@ -341,3 +341,57 @@ int nt_base64_encode(const void *data, size_t len, NtStrBuf *out) {
     }
     return 0;
 }
+
+static void trim_path_seg(const char *s, size_t len, const char **out_p, size_t *out_len) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { ++s; --len; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) --len;
+    if (len >= 2 && s[0] == '"' && s[len - 1] == '"') {
+        ++s;
+        len -= 2;
+        while (len > 0 && (*s == ' ' || *s == '\t')) { ++s; --len; }
+        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) --len;
+    }
+    while (len > 0 && (s[len - 1] == '\\' || s[len - 1] == '/')) {
+        --len;
+    }
+    *out_p = s;
+    *out_len = len;
+}
+
+int nt_path_append_if_missing(const char *existing, const char *dir, NtStrBuf *out) {
+    if (!out || !dir) return -1;
+    const char *nd = NULL;
+    size_t nd_len = 0;
+    trim_path_seg(dir, strlen(dir), &nd, &nd_len);
+    if (nd_len == 0) return -1;
+
+    const char *ex = existing ? existing : "";
+    size_t ex_len = strlen(ex);
+
+    size_t pos = 0;
+    while (pos <= ex_len) {
+        const char *semi = strchr(ex + pos, ';');
+        size_t slen = semi ? (size_t)(semi - (ex + pos)) : (ex_len - pos);
+        const char *np = NULL;
+        size_t np_len = 0;
+        trim_path_seg(ex + pos, slen, &np, &np_len);
+        if (np_len == nd_len && nt_strnicmp(np, nd, nd_len) == 0) {
+            nt_sb_clear(out);
+            if (ex_len > 0) nt_sb_append(out, ex, ex_len);
+            else nt_sb_append(out, "", 0);
+            return 0;
+        }
+        if (!semi) break;
+        pos = (size_t)(semi - ex) + 1;
+    }
+
+    nt_sb_clear(out);
+    if (ex_len > 0) {
+        nt_sb_append(out, ex, ex_len);
+        if (ex[ex_len - 1] != ';') {
+            nt_sb_append_char(out, ';');
+        }
+    }
+    nt_sb_append(out, nd, nd_len);
+    return 1;
+}

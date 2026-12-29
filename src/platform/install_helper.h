@@ -22,6 +22,10 @@ int nt_install_create_desktop_shortcut(const char *exe_path, const char *work_di
                                        char *lnk_path_out, size_t lnk_path_len,
                                        char *errbuf, size_t errlen);
 
+/* Add dir to HKCU\Environment\Path (REG_EXPAND_SZ) and broadcast WM_SETTINGCHANGE. */
+int nt_install_add_to_user_path(const char *dir, int *already_present_out,
+                                char *errbuf, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

@@ -44,6 +44,13 @@ int nt_is_opaque_reasoning(const char *s, size_t len);
 /* Standard RFC 4648 base64 encoder (appends encoded ASCII to out). */
 int nt_base64_encode(const void *data, size_t len, NtStrBuf *out);
 
+/*
+ * Append dir to a semicolon-delimited Windows PATH string if not already present.
+ * Compares trimmed, unquoted, trailing-slash-stripped segments case-insensitively.
+ * Returns: 1 = appended, 0 = already present (existing copied to out), -1 = error.
+ */
+int nt_path_append_if_missing(const char *existing, const char *dir, NtStrBuf *out);
+
 #ifdef __cplusplus
 }
 #endif

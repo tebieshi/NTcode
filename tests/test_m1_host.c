@@ -464,12 +464,33 @@ static int test_chunked_sse_midline_split(void) {
     return 0;
 }
 
+static int test_path_append(void) {
+    NtStrBuf out;
+    nt_sb_init(&out);
+
+    CHECK(nt_path_append_if_missing(NULL, "C:\\Docs\\NTcode", &out) == 1 &&
+          strcmp(out.data, "C:\\Docs\\NTcode") == 0, "append to NULL PATH");
+    CHECK(nt_path_append_if_missing("", "C:\\Docs\\NTcode", &out) == 1 &&
+          strcmp(out.data, "C:\\Docs\\NTcode") == 0, "append to empty PATH");
+    CHECK(nt_path_append_if_missing("C:\\WINNT\\System32", "C:\\Docs\\NTcode", &out) == 1 &&
+          strcmp(out.data, "C:\\WINNT\\System32;C:\\Docs\\NTcode") == 0, "append without trailing ;");
+    CHECK(nt_path_append_if_missing("C:\\WINNT\\System32;", "C:\\Docs\\NTcode", &out) == 1 &&
+          strcmp(out.data, "C:\\WINNT\\System32;C:\\Docs\\NTcode") == 0, "append with trailing ;");
+    CHECK(nt_path_append_if_missing("C:\\WINNT;\"c:\\docs\\ntcode\\\";C:\\Tools", "C:\\Docs\\NTcode", &out) == 0,
+          "duplicate quoted/trailing-slash/case-insensitive PATH entry");
+
+    nt_sb_free(&out);
+    printf("[PASS] path_append\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
     fails += test_base64();
     fails += test_line_endings();
     fails += test_opaque_reasoning();
+    fails += test_path_append();
     fails += test_request_json();
     fails += test_chunked_sse_parallel_tools();
     fails += test_config_save_roundtrip();
@@ -478,7 +499,7 @@ int main(void) {
     fails += test_store_undo();
     fails += test_policy();
     if (fails == 0) {
-        printf("All 11 M5.1 host tests PASSED.\n");
+        printf("All 12 v1.0.2 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);
