@@ -21,7 +21,9 @@ typedef struct NtProxyHeader {
 typedef struct NtProxyReq {
     char method[16];
     char target_url[1536];
-    int is_status_req;
+    int is_status_req;    /* 1=GET /, 2=GET /_ntcode/status */
+    int is_browser;
+    int is_msie;
     int is_connect;
     int is_options_local;
     NtProxyHeader headers[NT_PROXY_MAX_HEADERS];

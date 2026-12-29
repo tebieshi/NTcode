@@ -1516,10 +1516,19 @@ static int test_tls_proxy_parser(void) {
     CHECK(nt_proxy_parse_request(r3, strlen(r3), 8088, &req, err, sizeof(err)) == 0, "parse abs URI");
     CHECK(strcmp(req.target_url, "https://example.com/hello") == 0, "target abs URI");
 
-    /* 4. Status endpoint */
+    /* 4. Status endpoints (root HTML vs /_ntcode/status JSON + IE5 detection) */
     const char *r4 = "GET /_ntcode/status HTTP/1.1\r\nHost: 127.0.0.1:8088\r\n\r\n";
-    CHECK(nt_proxy_parse_request(r4, strlen(r4), 8088, &req, err, sizeof(err)) == 0 && req.is_status_req == 1,
-          "status endpoint");
+    CHECK(nt_proxy_parse_request(r4, strlen(r4), 8088, &req, err, sizeof(err)) == 0 &&
+          req.is_status_req == 2 && req.is_browser == 0 && req.is_msie == 0,
+          "status JSON endpoint");
+
+    const char *r4b =
+        "GET / HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8088\r\n"
+        "User-Agent: Mozilla/4.0 (compatible; MSIE 5.01; Windows NT 5.0)\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r4b, strlen(r4b), 8088, &req, err, sizeof(err)) == 0 &&
+          req.is_status_req == 1 && req.is_browser == 1 && req.is_msie == 1,
+          "root IE5 browser status page");
 
     /* 5. CONNECT flagged */
     const char *r5 = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
@@ -1610,7 +1619,7 @@ int main(void) {
     fails += test_tls_proxy_parser();
     fails += test_config_tls_proxy();
     if (fails == 0) {
-        printf("All 33 v1.5.0 host tests PASSED.\n");
+        printf("All 33 v1.5.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

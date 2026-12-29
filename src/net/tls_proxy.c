@@ -22,6 +22,15 @@ static int hdr_eq_ci(const char *a, size_t alen, const char *b) {
     return nt_strnicmp(a, b, alen) == 0;
 }
 
+static int slice_contains_ci(const char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (!hay || nlen == 0 || hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        if (nt_strnicmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
 int nt_proxy_is_hop_by_hop(const char *name, size_t len) {
     if (!name || len == 0) return 1;
     static const char *const SKIP[] = {
@@ -242,6 +251,17 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
             trim_ws(&kn, &klen);
             trim_ws(&kv, &vlen);
 
+            if (hdr_eq_ci(kn, klen, "Accept") && slice_contains_ci(kv, vlen, "text/html")) {
+                out->is_browser = 1;
+            } else if (hdr_eq_ci(kn, klen, "User-Agent")) {
+                if (slice_contains_ci(kv, vlen, "MSIE")) {
+                    out->is_msie = 1;
+                    out->is_browser = 1;
+                } else if (slice_contains_ci(kv, vlen, "Mozilla/")) {
+                    out->is_browser = 1;
+                }
+            }
+
             if (hdr_eq_ci(kn, klen, "X-NTcode-Target")) {
                 x_target = kv;
                 x_target_len = vlen;
@@ -292,7 +312,7 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
         if (nt_stricmp(out->method, "OPTIONS") == 0) {
             out->is_options_local = 1;
         } else {
-            out->is_status_req = 1;
+            out->is_status_req = (strcmp(raw_target, "/") == 0) ? 1 : 2;
         }
         return 0;
     } else {
@@ -506,13 +526,49 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         ec = p->err_count;
         vt = p->verify_tls;
         LeaveCriticalSection(&p->cs);
+        if (req.is_status_req == 1 && req.is_browser) {
+            char hbuf[1600];
+            snprintf(hbuf, sizeof(hbuf),
+                     "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\r\n"
+                     "<html><head><title>NTcode TLS 1.3 Proxy Bridge</title>\r\n"
+                     "<style type=\"text/css\">"
+                     "body{font-family:Tahoma,Arial,sans-serif;font-size:12px;background:#D4D0C8;color:#000;margin:20px;}"
+                     ".box{background:#ECE9D8;border:2px outset #FFF;padding:14px 18px;max-width:560px;}"
+                     "h2{margin:0 0 8px 0;font-size:15px;color:#000080;}"
+                     "table{border-collapse:collapse;margin:8px 0;width:100%%;}"
+                     "td{padding:3px 8px;border:1px solid #ACA899;background:#FFF;}"
+                     "td.k{font-weight:bold;background:#F4F2EC;width:140px;}"
+                     "code{background:#F0ECE4;padding:1px 3px;}"
+                     "ul{margin:6px 0 0 18px;padding:0;}"
+                     "</style></head><body><div class=\"box\">\r\n"
+                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.5.1</h2>\r\n"
+                     "<table>\r\n"
+                     "<tr><td class=\"k\">Listening</td><td><code>http://127.0.0.1:%u/</code> (loopback only)</td></tr>\r\n"
+                     "<tr><td class=\"k\">Proxied Requests</td><td>%lu</td></tr>\r\n"
+                     "<tr><td class=\"k\">Errors</td><td>%lu</td></tr>\r\n"
+                     "<tr><td class=\"k\">Verify TLS Certs</td><td>%s</td></tr>\r\n"
+                     "</table>\r\n"
+                     "<p><b>Usage:</b> <code>http://127.0.0.1:%u/https://example.com/path</code> "
+                     "or send header <code>X-NTcode-Target: https://example.com/path</code>.</p>\r\n"
+                     "<p><b>Quick Tests:</b></p><ul>\r\n"
+                     "<li><a href=\"/https://example.com/\">https://example.com/</a></li>\r\n"
+                     "<li><a href=\"/https://api.github.com/zen\">https://api.github.com/zen</a></li>\r\n"
+                     "<li><a href=\"/_ntcode/status\">/_ntcode/status</a> (raw JSON status)</li>\r\n"
+                     "</ul></div></body></html>\r\n",
+                     (unsigned)port, rc, ec, vt ? "Yes (embedded root CAs)" : "No", (unsigned)port);
+            send_simple_response(c, 200, "text/html; charset=utf-8", hbuf, strlen(hbuf));
+            nt_sb_free(&raw);
+            return;
+        }
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.5.0\","
+                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.5.1\","
                  "\"port\":%u,\"requests\":%lu,\"errors\":%lu,\"verify_tls\":%s,"
                  "\"usage\":\"http://127.0.0.1:%u/https://example.com/path\"}",
                  (unsigned)port, rc, ec, vt ? "true" : "false", (unsigned)port);
-        send_simple_response(c, 200, "application/json", jbuf, strlen(jbuf));
+        send_simple_response(c, 200,
+                             req.is_msie ? "text/plain; charset=utf-8" : "application/json",
+                             jbuf, strlen(jbuf));
         nt_sb_free(&raw);
         return;
     }

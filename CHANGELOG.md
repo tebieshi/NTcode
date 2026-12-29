@@ -2,6 +2,14 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.5.1] - 2026-12-29
+
+### Fixed
+- **IE5-friendly TLS proxy status page & MIME handling (`src/net/tls_proxy.h/.c`):** `GET http://127.0.0.1:8088/` now serves a classic Win2K-styled HTML 4.01 status page (with live request/error counters and clickable test links) to browsers, and `GET /_ntcode/status` serves `text/plain; charset=utf-8` to `MSIE` user agents (since IE5 predates RFC 4627 `application/json` and prompts to download it) while keeping `application/json` for API/script callers.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.5.1`.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added
