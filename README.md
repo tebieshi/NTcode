@@ -4,7 +4,7 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation
 
 Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions, ~8.7 MiB RAM working set with the native GUI open).
 
-## Features in 1.0.4
+## Features in 1.1.0
 
 - **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os` and `-no-pthread` when supported by the toolchain, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
 - **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with embedded system/Mozilla root CAs (128 in official macOS builds; `TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
@@ -15,7 +15,9 @@ Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB 
   - *Tier 2 Win32 UI:* `win32_ui` (`list_windows`, `tree`, `menus`, `menu_cmd`, `click`, `set_text`, `focus`, `close`, `find_dialogs`).
   - *Tier 3 Accessibility:* `a11y_tree` (dynamic `oleacc.dll` MSAA on Win2K/XP, `CUIAutomation` UIA on Win7+).
   - *Tier 4 Vision & Input:* `screen_capture` (`BitBlt` + `stb_image_write` PNG with base64 attachment) & `input_send` (`SendInput`).
-- **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `yolo` + `--trust-cwd`).
+- **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), a native **Undo / Mutations Inspector** with unified diffs and selective per-item/per-turn restore, plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `yolo` + `--trust-cwd`).
+- **Workspace Config Split:** Shareable non-secret `.ntcode\workspace.json` overrides (`model`, `reasoning_effort`, `approval_mode`, `trust_cwd`, `disabled_tools`, `extra_body`) overlaid cleanly onto global `Documents\NTcode\config.json` without ever reading or saving API keys or base URLs.
+- **Session Persistence & Compaction:** SQLite-backed session history with `--resume [id]`, `/sessions`, `/resume <id>`, GUI **File → Sessions / Resume...** picker, and `/compact` conversation summarization.
 - **First-Run Setup Wizard (`--setup`):** Era-authentic Windows 2000 Wizard97 GUI setup (and CLI setup prompt) on first run when no config exists. Pre-fills the default OpenRouter base URL/model (`https://openrouter.ai/api/v1`, `qwen/qwen3-coder`) for manual editing, saves CRLF config to `Documents\NTcode\config.json` (`My Documents\NTcode\config.json` on Win2K/XP via `SHGetSpecialFolderPathW`), optionally copies `ntcode.exe` there, creates a Desktop `NTcode.lnk` shortcut via `IShellLinkW` COM, and adds the folder to your user `PATH` (`HKCU\Environment\Path`).
 - **Native Windows 2000 GUI (`--gui`):** Classic `Tahoma 8pt` `COLOR_3DFACE` interface sharing the exact same `NtAgentSession` engine, featuring a lazy-expanding `SysTreeView32` workspace browser with an `Open...` folder switcher (**File → Open Workspace Folder...**), draggable etched vertical splitter, colorized `RichEdit20W` transcript (with quiet-by-default token lines toggle), MSAA-accessible pane labels, `Ctrl+Enter` multiline prompt, deadlock-free worker-thread `Stop` cancellation, modal tool-approval & CRLF-safe settings dialogs, 4-part status bar, `Shell_NotifyIconW` system tray icon, and embedded retro pixel-art `.ico`.
 
@@ -61,6 +63,7 @@ Pass `--keep-console` alongside `--gui` if you want to keep the launching consol
 | `-p "<prompt>"` | Run a single one-shot prompt and exit |
 | `--config <path>` | Explicit config JSON path |
 | `--cwd <dir>` | Start directly in the specified workspace directory |
+| `--resume [session_id]` | Resume a saved session from `.ntcode\ntcode.db` (default: latest) |
 | `--base-url <url>` | OpenAI-compatible API base URL |
 | `--api-key <key>` | API key |
 | `--model <name>` | Model identifier |
@@ -79,7 +82,7 @@ Pass `--keep-console` alongside `--gui` if you want to keep the launching consol
 
 ### Configuration & Environment Variables
 
-**Precedence** (highest wins): CLI flags → Environment variables → Config file → Built-in defaults.
+**Precedence** (highest wins): CLI flags → Environment variables → Workspace overrides (`.ntcode\workspace.json`, non-secret fields only) → Global/legacy config file → Built-in defaults.
 
 Config file discovery order (unless `--config` is passed):
 1. `./ntcode.json`
@@ -104,7 +107,10 @@ Config file discovery order (unless `--config` is passed):
 ### Slash Commands
 
 - `/help` — command reference
-- `/cd <dir>` — switch workspace folder (rebinds `.ntcode\ntcode.db` and resets conversation)
+- `/cd <dir>` — switch workspace folder (rebinds `.ntcode\ntcode.db`, reloads `.ntcode\workspace.json`, and resets conversation)
+- `/sessions` — list recent workspace sessions stored in SQLite
+- `/resume [id]` — resume a saved session (default: latest)
+- `/compact` — summarize older turns to shrink context window usage
 - `/caps` — detected OS capabilities
 - `/mode <audit|confirm|yolo>` — switch approval mode
 - `/model <name>` — switch model
@@ -127,10 +133,9 @@ ntcode.exe --applet jq [-r] [-e] [query] [file]
 
 ## Planned Release Track
 
-- **1.1.0** — Session resume (`--resume`), SQLite diff/mutations inspector, and `/compact` context compaction.
-- **1.2.0** — GUI power-ups: `RichEdit20W` Markdown styling, CRT Dark theme toggle, `Ctrl+F` find-in-transcript, drag-and-drop files, and `--install-shortcut`.
+- **1.2.0** — Capabilities tree (MCP servers, skills, tools, providers & models), GUI power-ups (`RichEdit20W` Markdown styling, CRT Dark theme toggle, `Ctrl+F` find-in-transcript, drag-and-drop).
 - **1.3.0** — Stage-2 LLM approval judge for gray-area commands + built-in legacy playbooks/skills.
-- **1.4.0** — XP SP3 / Windows 7 SP1 64-bit matrix polish (UIA, WoW64, UAC, `AdvFirewall`, PID ports) + optional local `--serve` bridge.
+- **1.4.0** — Background tasks & subagents + XP SP3 / Windows 7 SP1 64-bit matrix polish.
 
 ## Third-Party Licenses
 

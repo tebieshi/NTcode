@@ -2,8 +2,10 @@
 #define NTCODE_AGENT_LOOP_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "core/config.h"
+#include "core/store.h"
 #include "net/llm_client.h"
 #include "platform/console_ui.h"
 #include "platform/os_caps.h"
@@ -39,17 +41,30 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line);
 
 /* Restore files/registry from last mutated turn. Returns 0=ok, non-zero=error/empty. */
 int nt_session_undo(NtAgentSession *s, char *summary_out, size_t summary_len);
+int nt_session_restore_mutation_by_id(NtAgentSession *s, int64_t mutation_id,
+                                      char *summary_out, size_t summary_len);
+int nt_session_undo_turn_id(NtAgentSession *s, const char *session_id, int turn_id,
+                            char *summary_out, size_t summary_len);
+
+/* Session persistence & context compaction. */
+int nt_session_new(NtAgentSession *s);
+int nt_session_resume(NtAgentSession *s, const char *session_id, char *errbuf, size_t errlen);
+int nt_session_compact(NtAgentSession *s);
 
 void nt_session_clear(NtAgentSession *s);
+void nt_session_sync_base_cfg(NtAgentSession *s);
 int  nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, size_t errlen);
 void nt_session_set_thinking(NtAgentSession *s, int show);
 int  nt_session_get_thinking(const NtAgentSession *s);
 const char *nt_session_cwd(const NtAgentSession *s);
+const char *nt_session_id(const NtAgentSession *s);
+NtStore *nt_session_store(NtAgentSession *s);
 const NtUsage *nt_session_total_usage(const NtAgentSession *s);
 const char *nt_session_version(void);
 
 /* Run interactive console REPL or one-shot prompt (-p). Returns process exit code. */
-int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_prompt);
+int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps,
+                 const char *one_shot_prompt, const char *resume_id);
 
 #ifdef __cplusplus
 }

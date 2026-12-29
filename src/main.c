@@ -20,7 +20,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.0.4 (i686-nt5.0)"
+#define NTCODE_VERSION "1.1.0 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -38,6 +38,7 @@ static void print_usage(FILE *out) {
             "Options:\n"
             "  --config <path>            Config JSON path (default: ./ntcode.json or Documents\\NTcode\\config.json)\n"
             "  --cwd <dir>                Start in the specified workspace directory\n"
+            "  --resume [session_id]      Resume a saved session (default: latest)\n"
             "  --base-url <url>           OpenAI-compatible API base URL\n"
             "  --api-key <key>            API key (or NTCODE_API_KEY / OPENAI_API_KEY)\n"
             "  --model <name>             Model identifier\n"
@@ -485,6 +486,7 @@ int main(int argc, char **argv) {
     /* Parse agent session flags */
     const char *config_path = NULL;
     const char *cli_cwd = NULL;
+    const char *cli_resume = NULL;
     const char *one_shot = NULL;
     const char *cli_base_url = NULL;
     const char *cli_api_key = NULL;
@@ -503,6 +505,12 @@ int main(int argc, char **argv) {
             config_path = argv[++i];
         } else if (strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
             cli_cwd = argv[++i];
+        } else if (strcmp(argv[i], "--resume") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cli_resume = argv[++i];
+            } else {
+                cli_resume = "latest";
+            }
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             one_shot = argv[++i];
         } else if (strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) {
@@ -591,14 +599,14 @@ int main(int argc, char **argv) {
     if (cli_setup) {
         if (cli_gui) {
             int wrc = nt_gui_run_setup_wizard(&cfg, &caps, 0, cli_keep_console);
-            rc = (wrc == 1) ? nt_gui_run(&cfg, &caps, cli_keep_console) : 0;
+            rc = (wrc == 1) ? nt_gui_run(&cfg, &caps, cli_keep_console, cli_resume) : 0;
         } else {
             rc = run_cli_setup(&cfg, &caps);
         }
     } else if (!had_config_file && !had_explicit_conn && !one_shot) {
         if (cli_gui) {
             int wrc = nt_gui_run_setup_wizard(&cfg, &caps, 1, cli_keep_console);
-            rc = (wrc == 1) ? nt_gui_run(&cfg, &caps, cli_keep_console) : 0;
+            rc = (wrc == 1) ? nt_gui_run(&cfg, &caps, cli_keep_console, cli_resume) : 0;
         } else {
 #ifdef _WIN32
             DWORD cm = 0;
@@ -606,12 +614,12 @@ int main(int argc, char **argv) {
                 run_cli_setup(&cfg, &caps);
             }
 #endif
-            rc = nt_agent_run(&cfg, &caps, one_shot);
+            rc = nt_agent_run(&cfg, &caps, one_shot, cli_resume);
         }
     } else {
         rc = cli_gui
-            ? nt_gui_run(&cfg, &caps, cli_keep_console)
-            : nt_agent_run(&cfg, &caps, one_shot);
+            ? nt_gui_run(&cfg, &caps, cli_keep_console, cli_resume)
+            : nt_agent_run(&cfg, &caps, one_shot, cli_resume);
     }
     nt_net_cleanup();
     nt_config_free(&cfg);

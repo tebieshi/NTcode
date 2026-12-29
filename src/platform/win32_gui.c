@@ -15,6 +15,8 @@
 #include <time.h>
 
 #include "core/agent_loop.h"
+#include "core/diff.h"
+#include "core/store.h"
 #include "core/strbuf.h"
 #include "platform/install_helper.h"
 #include "platform/utf.h"
@@ -31,10 +33,12 @@
 #endif
 
 /* Window class names */
-#define NTCODE_MAIN_CLASS     L"NTcodeMainWnd"
-#define NTCODE_APPROVAL_CLASS L"NTcodeApprovalDlg"
-#define NTCODE_SETTINGS_CLASS L"NTcodeSettingsDlg"
-#define NTCODE_WIZARD_CLASS   L"NTcodeSetupWizard"
+#define NTCODE_MAIN_CLASS      L"NTcodeMainWnd"
+#define NTCODE_APPROVAL_CLASS  L"NTcodeApprovalDlg"
+#define NTCODE_SETTINGS_CLASS  L"NTcodeSettingsDlg"
+#define NTCODE_SESSIONS_CLASS  L"NTcodeSessionsDlg"
+#define NTCODE_INSPECTOR_CLASS L"NTcodeInspectorDlg"
+#define NTCODE_WIZARD_CLASS    L"NTcodeSetupWizard"
 
 /* Custom messages */
 #define WM_APP_APPEND     (WM_APP + 1)
@@ -71,7 +75,9 @@ enum {
 
     /* Menu commands */
     IDM_FILE_OPEN_WORKSPACE = 2000,
-    IDM_FILE_SETTINGS = 2001,
+    IDM_FILE_SESSIONS,
+    IDM_FILE_SETTINGS,
+    IDM_FILE_SAVE_WS_CONFIG,
     IDM_FILE_SETUP,
     IDM_FILE_OPEN_CONFIG,
     IDM_FILE_SAVE_TRANSCRIPT,
@@ -84,6 +90,8 @@ enum {
     IDM_MODE_TRUST_CWD,
 
     IDM_TOOLS_UNDO,
+    IDM_TOOLS_INSPECTOR,
+    IDM_TOOLS_COMPACT,
     IDM_TOOLS_CLEAR,
     IDM_TOOLS_THINKING,
     IDM_TOOLS_TOKENS,
@@ -119,7 +127,22 @@ enum {
     ID_WIZ_BACK = 3201,
     ID_WIZ_NEXT,
     ID_WIZ_CANCEL,
-    ID_WIZ_SHOW_KEY
+    ID_WIZ_SHOW_KEY,
+
+    /* Sessions dialog controls */
+    ID_SESS_LIST = 3301,
+    ID_SESS_RESUME,
+    ID_SESS_NEW,
+    ID_SESS_CLOSE,
+
+    /* Undo / Mutations Inspector dialog controls */
+    ID_INSP_ALL = 3401,
+    ID_INSP_LIST,
+    ID_INSP_DIFF,
+    ID_INSP_RESTORE,
+    ID_INSP_UNDO_TURN,
+    ID_INSP_REFRESH,
+    ID_INSP_CLOSE
 };
 
 typedef struct ApprovalReq {
@@ -215,6 +238,7 @@ typedef struct GuiState {
 } GuiState;
 
 static GuiState *g_state = NULL;
+static void print_welcome_banner(GuiState *g);
 
 /* --- Utility helpers --- */
 
@@ -485,12 +509,16 @@ static void set_busy_ui(GuiState *g, int busy) {
     if (g->hmenu) {
         UINT mf = MF_BYCOMMAND | (idle ? MF_ENABLED : MF_GRAYED);
         EnableMenuItem(g->hmenu, IDM_FILE_OPEN_WORKSPACE, mf);
+        EnableMenuItem(g->hmenu, IDM_FILE_SESSIONS, mf);
         EnableMenuItem(g->hmenu, IDM_FILE_SETTINGS, mf);
+        EnableMenuItem(g->hmenu, IDM_FILE_SAVE_WS_CONFIG, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_AUDIT, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_CONFIRM, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_YOLO, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_TRUST_CWD, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_UNDO, mf);
+        EnableMenuItem(g->hmenu, IDM_TOOLS_INSPECTOR, mf);
+        EnableMenuItem(g->hmenu, IDM_TOOLS_COMPACT, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_CLEAR, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_THINKING, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_CAPS, mf);
@@ -1196,7 +1224,547 @@ static void show_settings_dialog(GuiState *g) {
     DestroyWindow(dlg);
 
     if (ss.ok_pressed) {
+        if (g->session) nt_session_sync_base_cfg(g->session);
         sync_mode_ui(g);
+    }
+}
+
+/* --- Modal Sessions / Resume dialog --- */
+
+typedef struct SessionsDlgState {
+    GuiState *g;
+    HWND h_list;
+    NtSessionSummary *items;
+    size_t count;
+    int action; /* 0=close, 1=resume, 2=new */
+    char chosen_id[48];
+    int done;
+} SessionsDlgState;
+
+static void lv_add_column(HWND h_lv, int idx, const wchar_t *text, int width) {
+    LVCOLUMNW col;
+    memset(&col, 0, sizeof(col));
+    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+    col.cx = width;
+    col.pszText = (LPWSTR)text;
+    col.iSubItem = idx;
+    SendMessageW(h_lv, LVM_INSERTCOLUMNW, (WPARAM)idx, (LPARAM)&col);
+}
+
+static void lv_set_subitem_utf8(HWND h_lv, int row, int col, const char *utf8) {
+    wchar_t *w = nt_utf8_to_utf16(utf8 ? utf8 : "");
+    if (!w) return;
+    LVITEMW lvi;
+    memset(&lvi, 0, sizeof(lvi));
+    lvi.iSubItem = col;
+    lvi.pszText = w;
+    SendMessageW(h_lv, LVM_SETITEMTEXTW, (WPARAM)row, (LPARAM)&lvi);
+    free(w);
+}
+
+static int lv_get_selected_index(HWND h_lv) {
+    return (int)SendMessageW(h_lv, LVM_GETNEXTITEM, (WPARAM)-1, (LPARAM)LVNI_SELECTED);
+}
+
+static void sessions_pick_selected(SessionsDlgState *ss) {
+    int idx = lv_get_selected_index(ss->h_list);
+    if (idx < 0 || (size_t)idx >= ss->count) return;
+    snprintf(ss->chosen_id, sizeof(ss->chosen_id), "%s", ss->items[idx].id);
+    ss->action = 1;
+    ss->done = 1;
+}
+
+static LRESULT CALLBACK sessions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    SessionsDlgState *ss = (SessionsDlgState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_NOTIFY: {
+            if (!ss) break;
+            NMHDR *nh = (NMHDR *)lp;
+            if (nh && nh->idFrom == ID_SESS_LIST && nh->code == NM_DBLCLK) {
+                sessions_pick_selected(ss);
+                return 0;
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            if (!ss) break;
+            int id = LOWORD(wp);
+            if (id == ID_SESS_RESUME) {
+                sessions_pick_selected(ss);
+                return 0;
+            }
+            if (id == ID_SESS_NEW) {
+                ss->action = 2;
+                ss->done = 1;
+                return 0;
+            }
+            if (id == ID_SESS_CLOSE || id == IDCANCEL) {
+                ss->action = 0;
+                ss->done = 1;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (ss) {
+                ss->action = 0;
+                ss->done = 1;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_sessions_dialog(GuiState *g) {
+    if (!g || g->is_busy || !g->session) return;
+    NtStore *store = nt_session_store(g->session);
+    if (!store) {
+        MessageBoxW(g->hwnd, L"SQLite session store is unavailable.", L"NTcode Sessions", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    SessionsDlgState ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.g = g;
+    nt_store_list_sessions(store, &ss.items, &ss.count, 50);
+
+    DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD dlg_ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 560, 340 };
+    AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+
+    HWND dlg = CreateWindowExW(dlg_ex, NTCODE_SESSIONS_CLASS, L"NTcode - Sessions / Resume",
+                               dlg_style, 0, 0, win_w, win_h, g->hwnd, NULL, g->hinst, &ss);
+    if (!dlg) {
+        free(ss.items);
+        return;
+    }
+
+    HWND h_lbl = CreateWindowExW(0, L"STATIC", L"Saved sessions in current workspace (.ntcode\\ntcode.db):",
+                                 WS_CHILD | WS_VISIBLE, 12, 10, 536, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(h_lbl, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    ss.h_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                12, 30, 536, 258, dlg, (HMENU)(intptr_t)ID_SESS_LIST, g->hinst, NULL);
+    SendMessageW(ss.h_list, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 (LPARAM)(LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES));
+
+    lv_add_column(ss.h_list, 0, L"Date", 112);
+    lv_add_column(ss.h_list, 1, L"Msgs", 44);
+    lv_add_column(ss.h_list, 2, L"Model", 142);
+    lv_add_column(ss.h_list, 3, L"First Prompt", 230);
+
+    for (size_t i = 0; i < ss.count; ++i) {
+        time_t t = (time_t)ss.items[i].created_at;
+        struct tm *tmv = localtime(&t);
+        char dt[32] = "unknown";
+        if (tmv) strftime(dt, sizeof(dt), "%Y-%m-%d %H:%M", tmv);
+        wchar_t *wdt = nt_utf8_to_utf16(dt);
+        LVITEMW lvi;
+        memset(&lvi, 0, sizeof(lvi));
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = (int)i;
+        lvi.pszText = wdt ? wdt : L"";
+        SendMessageW(ss.h_list, LVM_INSERTITEMW, 0, (LPARAM)&lvi);
+        free(wdt);
+
+        char mbuf[24];
+        snprintf(mbuf, sizeof(mbuf), "%d", ss.items[i].message_count);
+        lv_set_subitem_utf8(ss.h_list, (int)i, 1, mbuf);
+        lv_set_subitem_utf8(ss.h_list, (int)i, 2, ss.items[i].model);
+        lv_set_subitem_utf8(ss.h_list, (int)i, 3,
+                            ss.items[i].preview[0] ? ss.items[i].preview : "(empty)");
+    }
+    if (ss.count > 0) {
+        LVITEMW sel;
+        memset(&sel, 0, sizeof(sel));
+        sel.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        sel.state = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW(ss.h_list, LVM_SETITEMSTATE, 0, (LPARAM)&sel);
+    }
+
+    HWND hb_res = CreateWindowExW(0, L"BUTTON", L"&Resume Session",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  12, 300, 120, 26, dlg, (HMENU)(intptr_t)ID_SESS_RESUME, g->hinst, NULL);
+    HWND hb_new = CreateWindowExW(0, L"BUTTON", L"&New Session",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  140, 300, 108, 26, dlg, (HMENU)(intptr_t)ID_SESS_NEW, g->hinst, NULL);
+    HWND hb_cls = CreateWindowExW(0, L"BUTTON", L"&Close",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  468, 300, 80, 26, dlg, (HMENU)(intptr_t)ID_SESS_CLOSE, g->hinst, NULL);
+    SendMessageW(hb_res, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_new, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_cls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (ss.count == 0) EnableWindow(hb_res, FALSE);
+
+    center_on_owner(dlg, g->hwnd, win_w, win_h);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(ss.h_list);
+
+    MSG msg;
+    while (!ss.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            ss.action = 0;
+            ss.done = 1;
+            break;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+    free(ss.items);
+
+    if (ss.action == 1 && ss.chosen_id[0]) {
+        nt_sb_clear(&g->transcript_log);
+        SetWindowTextW(g->h_transcript, L"");
+        char err[256] = {0};
+        if (nt_session_resume(g->session, ss.chosen_id, err, sizeof(err)) != 0) {
+            append_transcript_line(g, NT_COL_RED, err[0] ? err : "[ERROR] failed to resume session");
+        }
+        sync_mode_ui(g);
+    } else if (ss.action == 2) {
+        nt_session_new(g->session);
+        nt_sb_clear(&g->transcript_log);
+        SetWindowTextW(g->h_transcript, L"");
+        print_welcome_banner(g);
+        sync_mode_ui(g);
+    }
+}
+
+/* --- Modal Undo / Mutations Diff Inspector dialog --- */
+
+typedef struct InspectorDlgState {
+    GuiState *g;
+    HWND h_all;
+    HWND h_list;
+    HWND h_diff;
+    HWND h_btn_restore;
+    HWND h_btn_undo_turn;
+    NtMutationInfo *items;
+    size_t count;
+    int done;
+} InspectorDlgState;
+
+static void inspector_show_diff(InspectorDlgState *is, int row) {
+    if (!is || !is->h_diff) return;
+    if (row < 0 || (size_t)row >= is->count) {
+        SetWindowTextW(is->h_diff, L"Select a mutation above to inspect its backup diff.");
+        EnableWindow(is->h_btn_restore, FALSE);
+        EnableWindow(is->h_btn_undo_turn, FALSE);
+        return;
+    }
+
+    EnableWindow(is->h_btn_restore, TRUE);
+    EnableWindow(is->h_btn_undo_turn, TRUE);
+
+    NtStore *store = nt_session_store(is->g->session);
+    if (!store) return;
+
+    NtMutationInfo mi;
+    void *blob = NULL;
+    size_t blob_len = 0;
+    if (nt_store_get_mutation_before_blob(store, is->items[row].id, &mi, &blob, &blob_len) != 0) {
+        SetWindowTextW(is->h_diff, L"(failed to load backup snapshot from SQLite)");
+        return;
+    }
+
+    NtStrBuf text;
+    nt_sb_init(&text);
+    if (strncmp(mi.kind, "reg_", 4) == 0) {
+        nt_diff_format_reg_snapshot(mi.target_path, mi.before_existed, (const char *)blob, &text);
+    } else if (mi.before_existed && !mi.has_before_blob) {
+        nt_sb_appendf(&text, "File: %s\n\n[backup blob unavailable or exceeded 4 MB backup cap]\n",
+                      mi.target_path);
+    } else {
+        unsigned char *cur_data = NULL;
+        size_t cur_len = 0;
+        int cur_existed = (nt_fs_read_raw(mi.target_path, &cur_data, &cur_len) == 0) ? 1 : 0;
+        nt_diff_unified(mi.target_path,
+                        (const char *)blob, blob_len, mi.before_existed,
+                        (const char *)cur_data, cur_len, cur_existed,
+                        3, &text);
+        free(cur_data);
+    }
+    free(blob);
+
+    NtStrBuf crlf;
+    nt_sb_init(&crlf);
+    nt_normalize_line_endings(text.data ? text.data : "", text.len, 1, &crlf);
+    nt_sb_free(&text);
+    set_window_utf8(is->h_diff, crlf.data ? crlf.data : "");
+    nt_sb_free(&crlf);
+}
+
+static void inspector_reload(InspectorDlgState *is) {
+    if (!is || !is->h_list) return;
+    free(is->items);
+    is->items = NULL;
+    is->count = 0;
+
+    NtStore *store = nt_session_store(is->g->session);
+    if (!store) return;
+
+    int show_all = (SendMessageW(is->h_all, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    const char *sid = show_all ? NULL : nt_session_id(is->g->session);
+    nt_store_list_mutations(store, sid, &is->items, &is->count);
+
+    SendMessageW(is->h_list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(is->h_list, LVM_DELETEALLITEMS, 0, 0);
+    for (size_t i = 0; i < is->count; ++i) {
+        char tbuf[24];
+        snprintf(tbuf, sizeof(tbuf), "%d", is->items[i].turn_id);
+        wchar_t *wt = nt_utf8_to_utf16(tbuf);
+        LVITEMW lvi;
+        memset(&lvi, 0, sizeof(lvi));
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = (int)i;
+        lvi.pszText = wt ? wt : L"";
+        SendMessageW(is->h_list, LVM_INSERTITEMW, 0, (LPARAM)&lvi);
+        free(wt);
+
+        lv_set_subitem_utf8(is->h_list, (int)i, 1, is->items[i].kind);
+        lv_set_subitem_utf8(is->h_list, (int)i, 2, is->items[i].target_path);
+
+        char bbuf[48];
+        if (!is->items[i].before_existed) {
+            snprintf(bbuf, sizeof(bbuf), "(new)");
+        } else if (!is->items[i].has_before_blob) {
+            snprintf(bbuf, sizeof(bbuf), "(no blob)");
+        } else if (strncmp(is->items[i].kind, "reg_", 4) == 0) {
+            snprintf(bbuf, sizeof(bbuf), "(snapshot)");
+        } else {
+            snprintf(bbuf, sizeof(bbuf), "%lu B", (unsigned long)is->items[i].before_size);
+        }
+        lv_set_subitem_utf8(is->h_list, (int)i, 3, bbuf);
+    }
+    SendMessageW(is->h_list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(is->h_list, NULL, TRUE);
+
+    if (is->count > 0) {
+        LVITEMW sel;
+        memset(&sel, 0, sizeof(sel));
+        sel.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        sel.state = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW(is->h_list, LVM_SETITEMSTATE, 0, (LPARAM)&sel);
+        inspector_show_diff(is, 0);
+    } else {
+        inspector_show_diff(is, -1);
+    }
+}
+
+static LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    InspectorDlgState *is = (InspectorDlgState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_NOTIFY: {
+            if (!is) break;
+            NMHDR *nh = (NMHDR *)lp;
+            if (nh && nh->idFrom == ID_INSP_LIST && nh->code == LVN_ITEMCHANGED) {
+                NMLISTVIEW *nmlv = (NMLISTVIEW *)lp;
+                if ((nmlv->uNewState & LVIS_SELECTED) && !(nmlv->uOldState & LVIS_SELECTED)) {
+                    inspector_show_diff(is, nmlv->iItem);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            if (!is) break;
+            int id = LOWORD(wp);
+            if (id == ID_INSP_ALL || id == ID_INSP_REFRESH) {
+                inspector_reload(is);
+                return 0;
+            }
+            if (id == ID_INSP_RESTORE) {
+                int row = lv_get_selected_index(is->h_list);
+                if (row >= 0 && (size_t)row < is->count) {
+                    char sum[512] = {0};
+                    int rc = nt_session_restore_mutation_by_id(is->g->session, is->items[row].id, sum, sizeof(sum));
+                    append_transcript_line(is->g, rc == 0 ? NT_COL_GREEN : NT_COL_RED,
+                                           sum[0] ? sum : "Restore failed.");
+                    refresh_workspace_tree(is->g);
+                    inspector_reload(is);
+                }
+                return 0;
+            }
+            if (id == ID_INSP_UNDO_TURN) {
+                int row = lv_get_selected_index(is->h_list);
+                if (row >= 0 && (size_t)row < is->count) {
+                    char sum[1024] = {0};
+                    int rc = nt_session_undo_turn_id(is->g->session,
+                                                     is->items[row].session_id,
+                                                     is->items[row].turn_id,
+                                                     sum, sizeof(sum));
+                    append_transcript_line(is->g, rc == 0 ? NT_COL_GREEN : NT_COL_RED,
+                                           sum[0] ? sum : "Nothing to undo.");
+                    refresh_workspace_tree(is->g);
+                    inspector_reload(is);
+                }
+                return 0;
+            }
+            if (id == ID_INSP_CLOSE || id == IDCANCEL) {
+                is->done = 1;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (is) is->done = 1;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_inspector_dialog(GuiState *g) {
+    if (!g || g->is_busy || !g->session) return;
+    NtStore *store = nt_session_store(g->session);
+    if (!store) {
+        MessageBoxW(g->hwnd, L"SQLite undo store is unavailable.", L"NTcode Undo Inspector", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    InspectorDlgState is;
+    memset(&is, 0, sizeof(is));
+    is.g = g;
+
+    DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD dlg_ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 660, 470 };
+    AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+
+    HWND dlg = CreateWindowExW(dlg_ex, NTCODE_INSPECTOR_CLASS, L"NTcode - Undo / Mutations Inspector",
+                               dlg_style, 0, 0, win_w, win_h, g->hwnd, NULL, g->hinst, &is);
+    if (!dlg) return;
+
+    HWND h_lbl = CreateWindowExW(0, L"STATIC", L"Recorded file & Registry mutations (newest first):",
+                                 WS_CHILD | WS_VISIBLE, 12, 11, 360, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(h_lbl, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    is.h_all = CreateWindowExW(0, L"BUTTON", L"Show all workspace sessions",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                               458, 9, 190, 20, dlg, (HMENU)(intptr_t)ID_INSP_ALL, g->hinst, NULL);
+    SendMessageW(is.h_all, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    /* Default to showing all workspace sessions when current session has no mutations yet. */
+    if (nt_store_undo_turn_count(store, nt_session_id(g->session)) == 0) {
+        SendMessageW(is.h_all, BM_SETCHECK, BST_CHECKED, 0);
+    }
+
+    is.h_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                12, 32, 636, 168, dlg, (HMENU)(intptr_t)ID_INSP_LIST, g->hinst, NULL);
+    SendMessageW(is.h_list, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(is.h_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                 (LPARAM)(LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES));
+    lv_add_column(is.h_list, 0, L"Turn", 48);
+    lv_add_column(is.h_list, 1, L"Kind", 82);
+    lv_add_column(is.h_list, 2, L"Target", 408);
+    lv_add_column(is.h_list, 3, L"Before", 90);
+
+    HWND h_dlbl = CreateWindowExW(0, L"STATIC", L"Unified diff (SQLite backup vs. current state on disk):",
+                                  WS_CHILD | WS_VISIBLE, 12, 208, 420, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(h_dlbl, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    is.h_diff = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+                                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+                                12, 226, 636, 198, dlg, (HMENU)(intptr_t)ID_INSP_DIFF, g->hinst, NULL);
+    SendMessageW(is.h_diff, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
+    SendMessageW(is.h_diff, EM_LIMITTEXT, (WPARAM)(1024 * 1024), 0);
+
+    is.h_btn_restore = CreateWindowExW(0, L"BUTTON", L"&Restore Selected",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                       12, 434, 124, 26, dlg, (HMENU)(intptr_t)ID_INSP_RESTORE, g->hinst, NULL);
+    is.h_btn_undo_turn = CreateWindowExW(0, L"BUTTON", L"Undo Entire &Turn",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                         144, 434, 124, 26, dlg, (HMENU)(intptr_t)ID_INSP_UNDO_TURN, g->hinst, NULL);
+    HWND hb_ref = CreateWindowExW(0, L"BUTTON", L"&Refresh",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  276, 434, 82, 26, dlg, (HMENU)(intptr_t)ID_INSP_REFRESH, g->hinst, NULL);
+    HWND hb_cls = CreateWindowExW(0, L"BUTTON", L"&Close",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  568, 434, 80, 26, dlg, (HMENU)(intptr_t)ID_INSP_CLOSE, g->hinst, NULL);
+    SendMessageW(is.h_btn_restore, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(is.h_btn_undo_turn, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_ref, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_cls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    inspector_reload(&is);
+
+    center_on_owner(dlg, g->hwnd, win_w, win_h);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(is.h_list);
+
+    MSG msg;
+    while (!is.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            is.done = 1;
+            break;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+    free(is.items);
+}
+
+static void save_workspace_config_action(GuiState *g) {
+    if (!g || g->is_busy) return;
+    const char *ws_path = ".ntcode\\workspace.json";
+    char err[256] = {0};
+    if (nt_config_save_workspace(g->cfg, ws_path, err, sizeof(err)) == 0) {
+        snprintf(g->cfg->workspace_config_path, sizeof(g->cfg->workspace_config_path), "%s", ws_path);
+        char msg[320];
+        snprintf(msg, sizeof(msg), "Saved workspace overrides (no API key) to %s", ws_path);
+        append_transcript_line(g, NT_COL_GREEN, msg);
+        wchar_t *wm = nt_utf8_to_utf16(msg);
+        MessageBoxW(g->hwnd, wm ? wm : L"Saved.", L"NTcode Workspace Config", MB_OK | MB_ICONINFORMATION);
+        free(wm);
+    } else {
+        wchar_t *we = nt_utf8_to_utf16(err[0] ? err : "Failed to save workspace config.");
+        MessageBoxW(g->hwnd, we ? we : L"Save failed.", L"NTcode Workspace Config", MB_OK | MB_ICONERROR);
+        free(we);
     }
 }
 
@@ -1325,6 +1893,7 @@ static void pick_and_switch_workspace(GuiState *g) {
         snprintf(msg, sizeof(msg), "\n--- Workspace: %s (conversation reset) ---",
                  nt_session_cwd(g->session));
         append_transcript_line(g, NT_COL_CYAN, msg);
+        sync_mode_ui(g);
         refresh_workspace_tree(g);
         update_title(g);
     } else {
@@ -1364,8 +1933,10 @@ static HMENU build_menu_bar(void) {
 
     HMENU m_file = CreatePopupMenu();
     AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN_WORKSPACE, L"Open &Workspace Folder...");
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_SESSIONS, L"S&essions / Resume...");
     AppendMenuW(m_file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SETTINGS, L"&Settings / Connection...");
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_SAVE_WS_CONFIG, L"Save Workspace &Overrides...");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SETUP, L"Run Setup &Wizard...");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN_CONFIG, L"&Open Config in Notepad");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SAVE_TRANSCRIPT, L"Save &Transcript");
@@ -1384,6 +1955,8 @@ static HMENU build_menu_bar(void) {
 
     HMENU m_tools = CreatePopupMenu();
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_UNDO, L"&Undo Last Turn");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_INSPECTOR, L"Undo / &Mutations Inspector...");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_COMPACT, L"C&ompact Conversation (/compact)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CLEAR, L"&Clear Conversation");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_THINKING, L"Show &Thinking Tokens");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_TOKENS, L"Show Token &Lines");
@@ -1783,6 +2356,15 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case IDM_TRAY_UNDO:
                     do_undo_action(g);
                     return 0;
+                case IDM_TOOLS_INSPECTOR:
+                    show_inspector_dialog(g);
+                    return 0;
+                case IDM_TOOLS_COMPACT:
+                    if (!g->is_busy) {
+                        append_transcript_line(g, NT_COL_CYAN, "\n> /compact");
+                        start_worker(g, "/compact", 1);
+                    }
+                    return 0;
                 case ID_BTN_CLEAR:
                 case IDM_TOOLS_CLEAR:
                     do_clear_action(g);
@@ -1824,8 +2406,14 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case ID_BTN_OPEN_WS:
                     pick_and_switch_workspace(g);
                     return 0;
+                case IDM_FILE_SESSIONS:
+                    show_sessions_dialog(g);
+                    return 0;
                 case IDM_FILE_SETTINGS:
                     show_settings_dialog(g);
+                    return 0;
+                case IDM_FILE_SAVE_WS_CONFIG:
+                    save_workspace_config_action(g);
                     return 0;
                 case IDM_FILE_SETUP:
                     if (!g->is_busy) {
@@ -1944,6 +2532,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_APP_CWD:
+            sync_mode_ui(g);
             refresh_workspace_tree(g);
             update_title(g);
             return 0;
@@ -2005,7 +2594,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
+int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char *resume_id) {
     if (!cfg || !caps) return 1;
 
     if (!keep_console) {
@@ -2014,7 +2603,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
 
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES;
+    icc.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES;
     InitCommonControlsEx(&icc);
 
     GuiState g;
@@ -2105,6 +2694,26 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     wcs.lpszClassName = NTCODE_SETTINGS_CLASS;
     RegisterClassW(&wcs);
 
+    WNDCLASSW wcse;
+    memset(&wcse, 0, sizeof(wcse));
+    wcse.lpfnWndProc = sessions_wnd_proc;
+    wcse.hInstance = g.hinst;
+    wcse.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcse.hIcon = g.icon_sm;
+    wcse.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wcse.lpszClassName = NTCODE_SESSIONS_CLASS;
+    RegisterClassW(&wcse);
+
+    WNDCLASSW wci;
+    memset(&wci, 0, sizeof(wci));
+    wci.lpfnWndProc = inspector_wnd_proc;
+    wci.hInstance = g.hinst;
+    wci.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wci.hIcon = g.icon_sm;
+    wci.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wci.lpszClassName = NTCODE_INSPECTOR_CLASS;
+    RegisterClassW(&wci);
+
     g.hmenu = build_menu_bar();
     if (g.hmenu) menu_owned = 1;
 
@@ -2151,6 +2760,13 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     sync_mode_ui(&g);
     refresh_workspace_tree(&g);
     print_welcome_banner(&g);
+
+    if (resume_id && resume_id[0]) {
+        char rerr[256] = {0};
+        if (nt_session_resume(g.session, resume_id, rerr, sizeof(rerr)) != 0) {
+            append_transcript_line(&g, NT_COL_RED, rerr[0] ? rerr : "[ERROR] failed to resume session");
+        }
+    }
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -2215,6 +2831,8 @@ cleanup:
     if (g.font_mono) DeleteObject(g.font_mono);
     if (g.icon_sm_owned && g.icon_sm) DestroyIcon(g.icon_sm);
     if (g.icon_big_owned && g.icon_big) DestroyIcon(g.icon_big);
+    UnregisterClassW(NTCODE_INSPECTOR_CLASS, g.hinst);
+    UnregisterClassW(NTCODE_SESSIONS_CLASS, g.hinst);
     if (g.h_riched) FreeLibrary(g.h_riched);
     g_state = NULL;
     return exit_code;

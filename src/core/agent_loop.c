@@ -19,7 +19,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.0.4 (i686-nt5.0)"
+#define AGENT_VERSION "1.1.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -39,6 +39,7 @@ static int combined_restore_cb(const char *kind,
 
 struct NtAgentSession {
     NtConfig *cfg;
+    NtConfig base_cfg;
     const NtOsCaps *caps;
     NtAgentCallbacks cbs;
     NtStore *store;
@@ -383,6 +384,7 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     NtAgentSession *s = (NtAgentSession *)calloc(1, sizeof(NtAgentSession));
     if (!s) return NULL;
     s->cfg = cfg;
+    nt_config_copy(&s->base_cfg, cfg);
     s->caps = caps;
     if (cbs) s->cbs = *cbs;
     s->show_thinking = 1;
@@ -415,7 +417,22 @@ void nt_session_destroy(NtAgentSession *s) {
     if (!s) return;
     if (s->store) nt_store_close(s->store);
     nt_history_free(&s->hist);
+    nt_config_free(&s->base_cfg);
     free(s);
+}
+
+void nt_session_sync_base_cfg(NtAgentSession *s) {
+    if (!s || !s->cfg) return;
+    nt_config_copy(&s->base_cfg, s->cfg);
+    s->base_cfg.workspace_config_path[0] = '\0';
+}
+
+NtStore *nt_session_store(NtAgentSession *s) {
+    return s ? s->store : NULL;
+}
+
+const char *nt_session_id(const NtAgentSession *s) {
+    return s ? s->session_id : "";
 }
 
 void nt_session_set_thinking(NtAgentSession *s, int show) {
@@ -466,6 +483,43 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
         snprintf(s->cwd, sizeof(s->cwd), "%s", new_dir);
     }
 
+    /* Restore base config overrides, then apply new workspace's .ntcode\workspace.json (if any) and env vars. */
+    if (s->cfg) {
+        snprintf(s->cfg->model, sizeof(s->cfg->model), "%s", s->base_cfg.model);
+        snprintf(s->cfg->reasoning_effort, sizeof(s->cfg->reasoning_effort), "%s", s->base_cfg.reasoning_effort);
+        s->cfg->reasoning_history = s->base_cfg.reasoning_history;
+        s->cfg->parallel_tool_calls = s->base_cfg.parallel_tool_calls;
+        s->cfg->include_usage = s->base_cfg.include_usage;
+        snprintf(s->cfg->prompt_cache_key, sizeof(s->cfg->prompt_cache_key), "%s", s->base_cfg.prompt_cache_key);
+        s->cfg->has_max_tokens = s->base_cfg.has_max_tokens;
+        s->cfg->max_tokens = s->base_cfg.max_tokens;
+        s->cfg->has_temperature = s->base_cfg.has_temperature;
+        s->cfg->temperature = s->base_cfg.temperature;
+        s->cfg->max_turns = s->base_cfg.max_turns;
+        s->cfg->approval_mode = s->base_cfg.approval_mode;
+        s->cfg->trust_cwd = s->base_cfg.trust_cwd;
+        free(s->cfg->extra_body_json);
+        s->cfg->extra_body_json = s->base_cfg.extra_body_json ? nt_strdup(s->base_cfg.extra_body_json) : NULL;
+        nt_config_clear_disabled_tools(s->cfg);
+        s->cfg->workspace_config_path[0] = '\0';
+
+        const char *ws_path = ".ntcode\\workspace.json";
+        wchar_t *wws = nt_utf8_to_utf16(ws_path);
+        DWORD attr = wws ? GetFileAttributesW(wws) : INVALID_FILE_ATTRIBUTES;
+        free(wws);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            char werr[256] = {0};
+            if (nt_config_load_workspace(s->cfg, ws_path, werr, sizeof(werr)) == 0) {
+                emit_println(s, NT_COL_DIM, "[config] Loaded .ntcode\\workspace.json");
+            } else if (werr[0]) {
+                char warn[300];
+                snprintf(warn, sizeof(warn), "[warn] %s", werr);
+                emit_println(s, NT_COL_YELLOW, warn);
+            }
+        }
+        nt_config_apply_env_overrides(s->cfg);
+    }
+
     /* Rebind SQLite store to the new workspace's .ntcode\ntcode.db. */
     if (s->store) {
         nt_store_close(s->store);
@@ -511,6 +565,353 @@ int nt_session_undo(NtAgentSession *s, char *summary_out, size_t summary_len) {
     }
     nt_sb_free(&sum);
     return rc;
+}
+
+int nt_session_restore_mutation_by_id(NtAgentSession *s, int64_t mutation_id,
+                                      char *summary_out, size_t summary_len) {
+    if (summary_out && summary_len) summary_out[0] = '\0';
+    if (!s || !s->store) {
+        if (summary_out && summary_len) snprintf(summary_out, summary_len, "Undo store unavailable.");
+        return -1;
+    }
+    NtStrBuf sum;
+    nt_sb_init(&sum);
+    int rc = nt_store_undo_mutation_by_id(s->store, mutation_id,
+                                          combined_restore_cb, (void *)s->caps, &sum);
+    if (summary_out && summary_len) {
+        snprintf(summary_out, summary_len, "%s", sum.data ? sum.data : "Restore failed.");
+    }
+    nt_sb_free(&sum);
+    return rc;
+}
+
+int nt_session_undo_turn_id(NtAgentSession *s, const char *session_id, int turn_id,
+                            char *summary_out, size_t summary_len) {
+    if (summary_out && summary_len) summary_out[0] = '\0';
+    if (!s || !s->store) {
+        if (summary_out && summary_len) snprintf(summary_out, summary_len, "Undo store unavailable.");
+        return -1;
+    }
+    NtStrBuf sum;
+    nt_sb_init(&sum);
+    int restored = 0;
+    const char *sid = (session_id && session_id[0]) ? session_id : s->session_id;
+    int rc = nt_store_undo_turn(s->store, sid, turn_id,
+                                combined_restore_cb, (void *)s->caps,
+                                &sum, &restored);
+    if (summary_out && summary_len) {
+        snprintf(summary_out, summary_len, "%s", sum.data ? sum.data : "Nothing to undo.");
+    }
+    nt_sb_free(&sum);
+    return rc;
+}
+
+static char *serialize_tool_calls_json(const NtMessage *m) {
+    if (!m || m->tool_call_count == 0) return NULL;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+    for (size_t i = 0; i < m->tool_call_count; ++i) {
+        const NtToolCall *tc = &m->tool_calls[i];
+        yyjson_mut_val *obj = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, obj, "id", tc->id);
+        yyjson_mut_obj_add_str(doc, obj, "name", tc->name);
+        yyjson_mut_obj_add_str(doc, obj, "arguments", tc->arguments.data ? tc->arguments.data : "{}");
+        yyjson_mut_arr_add_val(arr, obj);
+    }
+    char *json = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return json;
+}
+
+static size_t calc_history_bytes(const NtChatHistory *h, size_t from_idx) {
+    if (!h) return 0;
+    size_t total = 0;
+    for (size_t i = from_idx; i < h->count; ++i) {
+        const NtMessage *m = &h->items[i];
+        total += m->content.len + m->reasoning_content.len;
+        for (size_t j = 0; j < m->tool_call_count; ++j) {
+            total += m->tool_calls[j].name[0] ? strlen(m->tool_calls[j].name) : 0;
+            total += m->tool_calls[j].arguments.len;
+        }
+    }
+    return total;
+}
+
+int nt_session_new(NtAgentSession *s) {
+    if (!s) return -1;
+    make_session_id(s->session_id);
+    s->user_turn = 0;
+    memset(&s->total_usage, 0, sizeof(s->total_usage));
+    if (s->store) {
+        nt_store_create_session(s->store, s->session_id, s->cfg->model, s->cwd, NULL, 0);
+    }
+    nt_history_clear(&s->hist);
+    add_system_prompt(s);
+    return 0;
+}
+
+int nt_session_resume(NtAgentSession *s, const char *session_id, char *errbuf, size_t errlen) {
+    if (!s || !s->store) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "SQLite store unavailable.");
+        return -1;
+    }
+
+    char resolved[48] = {0};
+    if (!session_id || !session_id[0] || nt_stricmp(session_id, "latest") == 0) {
+        if (nt_store_find_latest_session(s->store, s->session_id, resolved, sizeof(resolved)) != 0) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "No previous sessions with messages found in this workspace.");
+            return -1;
+        }
+    } else {
+        if (nt_store_resolve_session(s->store, session_id, resolved, sizeof(resolved), errbuf, errlen) != 0) {
+            return -1;
+        }
+    }
+
+    NtChatHistory loaded;
+    nt_history_init(&loaded);
+    int max_turn = 0;
+    if (nt_store_load_messages(s->store, resolved, &loaded, &max_turn) != 0) {
+        nt_history_free(&loaded);
+        if (errbuf && errlen) snprintf(errbuf, errlen, "Failed to load messages for session %s.", resolved);
+        return -1;
+    }
+
+    /* Commit into session: fresh system prompt + loaded messages. */
+    nt_history_clear(&s->hist);
+    add_system_prompt(s);
+    for (size_t i = 0; i < loaded.count; ++i) {
+        NtMessage *slot = nt_history_push(&s->hist, loaded.items[i].role, loaded.items[i].user_turn_idx);
+        if (!slot) break;
+        nt_message_free(slot);
+        *slot = loaded.items[i];
+        memset(&loaded.items[i], 0, sizeof(loaded.items[i]));
+    }
+    nt_history_free(&loaded);
+
+    snprintf(s->session_id, sizeof(s->session_id), "%s", resolved);
+    s->user_turn = max_turn;
+
+    size_t replayed = (s->hist.count > 1) ? (s->hist.count - 1) : 0;
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr), "--- Resumed session %s (%lu message%s, turn %d) ---",
+             s->session_id, (unsigned long)replayed, replayed == 1 ? "" : "s", s->user_turn);
+    emit_println(s, NT_COL_CYAN, hdr);
+
+    for (size_t i = 1; i < s->hist.count; ++i) {
+        const NtMessage *m = &s->hist.items[i];
+        if (strcmp(m->role, "user") == 0) {
+            emit_print(s, NT_COL_CYAN, "\nYou> ");
+            emit_println(s, NT_COL_DEFAULT, m->content.data ? m->content.data : "");
+        } else if (strcmp(m->role, "assistant") == 0) {
+            if (m->content.data && m->content.len > 0) {
+                emit_println(s, NT_COL_BRIGHT, m->content.data);
+            }
+            for (size_t j = 0; j < m->tool_call_count; ++j) {
+                char tline[180];
+                snprintf(tline, sizeof(tline), "[tool] %s", m->tool_calls[j].name);
+                emit_println(s, NT_COL_YELLOW, tline);
+            }
+        }
+    }
+    emit_println(s, NT_COL_DEFAULT, "");
+    return 0;
+}
+
+int nt_session_compact(NtAgentSession *s) {
+    if (!s) return -1;
+    if (s->hist.count <= 3) {
+        emit_println(s, NT_COL_DIM, "Nothing to compact yet (conversation is still short).");
+        return 0;
+    }
+
+    size_t keep_from = s->hist.count;
+    for (size_t i = s->hist.count; i-- > 1; ) {
+        const NtMessage *m = &s->hist.items[i];
+        if (strcmp(m->role, "user") == 0 && m->image_data_url.len == 0) {
+            keep_from = i;
+            break;
+        }
+    }
+    if (keep_from <= 1) {
+        keep_from = s->hist.count;
+    }
+
+    size_t before_msgs = s->hist.count - 1;
+    size_t before_bytes = calc_history_bytes(&s->hist, 1);
+
+    NtStrBuf transcript;
+    nt_sb_init(&transcript);
+    const size_t max_src_bytes = 48u * 1024u;
+
+    for (size_t i = 1; i < keep_from; ++i) {
+        if (transcript.len >= max_src_bytes) {
+            nt_sb_append_str(&transcript, "\n[earlier messages truncated for compaction]\n");
+            break;
+        }
+        const NtMessage *m = &s->hist.items[i];
+        if (strcmp(m->role, "user") == 0) {
+            nt_sb_append_str(&transcript, "USER: ");
+            if (m->content.data && m->content.len > 0) {
+                size_t cap = (m->content.len > 4000) ? 4000 : m->content.len;
+                nt_sb_append(&transcript, m->content.data, cap);
+                if (m->content.len > cap) nt_sb_append_str(&transcript, "...");
+            }
+            nt_sb_append_char(&transcript, '\n');
+        } else if (strcmp(m->role, "assistant") == 0) {
+            nt_sb_append_str(&transcript, "ASSISTANT: ");
+            if (m->content.data && m->content.len > 0) {
+                size_t cap = (m->content.len > 4000) ? 4000 : m->content.len;
+                nt_sb_append(&transcript, m->content.data, cap);
+                if (m->content.len > cap) nt_sb_append_str(&transcript, "...");
+            }
+            for (size_t j = 0; j < m->tool_call_count; ++j) {
+                nt_sb_appendf(&transcript, " [tool_call %s]", m->tool_calls[j].name);
+            }
+            nt_sb_append_char(&transcript, '\n');
+        } else if (strcmp(m->role, "tool") == 0) {
+            nt_sb_append_str(&transcript, "TOOL_RESULT: ");
+            if (m->content.data && m->content.len > 0) {
+                size_t cap = (m->content.len > 500) ? 500 : m->content.len;
+                nt_sb_append(&transcript, m->content.data, cap);
+                if (m->content.len > cap) nt_sb_append_str(&transcript, "...");
+            }
+            nt_sb_append_char(&transcript, '\n');
+        }
+    }
+
+    NtChatHistory sum_hist;
+    nt_history_init(&sum_hist);
+    NtMessage *ssys = nt_history_push(&sum_hist, "system", 0);
+    if (ssys) {
+        nt_sb_append_str(&ssys->content,
+            "Summarize the following conversation transcript concisely so work can continue seamlessly. "
+            "Preserve: key user goals, exact file paths, Registry keys, commands/settings changed, "
+            "errors encountered and how they were fixed, and any remaining next steps. "
+            "Do not invent facts. Output plain text or compact bullet points.");
+    }
+    NtMessage *susr = nt_history_push(&sum_hist, "user", 0);
+    if (susr) {
+        nt_sb_append(&susr->content, transcript.data ? transcript.data : "", transcript.len);
+    }
+    nt_sb_free(&transcript);
+
+    emit_status(s, "Compacting conversation...");
+
+    StreamUiCtx sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.sess = s;
+    sc.show_thinking = 0;
+    nt_sb_init(&sc.reason_probe);
+
+    NtStreamCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.should_cancel = on_stream_cancel;
+    cbs.ctx = &sc;
+
+    NtMessage summary_msg;
+    memset(&summary_msg, 0, sizeof(summary_msg));
+    NtUsage usage;
+    memset(&usage, 0, sizeof(usage));
+    char finish_reason[32] = {0};
+    char err[512] = {0};
+
+    int rc = nt_llm_chat_stream(s->cfg, s->session_id, &sum_hist, s->user_turn,
+                                NULL, &cbs, &summary_msg, &usage,
+                                finish_reason, sizeof(finish_reason), err, sizeof(err));
+    nt_sb_free(&sc.reason_probe);
+    nt_history_free(&sum_hist);
+
+    if (rc != 0) {
+        nt_message_free(&summary_msg);
+        emit_status(s, "Ready");
+        if (is_cancelled(s)) {
+            emit_println(s, NT_COL_YELLOW, "[compaction cancelled]");
+            return 0;
+        }
+        char msg[560];
+        snprintf(msg, sizeof(msg), "[ERROR] compaction failed: %s", err[0] ? err : "request failed");
+        emit_println(s, NT_COL_RED, msg);
+        return -1;
+    }
+
+    if (usage.has_usage) {
+        s->total_usage.has_usage = 1;
+        s->total_usage.prompt_tokens += usage.prompt_tokens;
+        s->total_usage.completion_tokens += usage.completion_tokens;
+        s->total_usage.total_tokens += usage.total_tokens;
+        s->total_usage.cached_tokens += usage.cached_tokens;
+        s->total_usage.reasoning_tokens += usage.reasoning_tokens;
+        if (s->cbs.on_usage) {
+            s->cbs.on_usage(&usage, s->cbs.ctx);
+        }
+    }
+
+    if (!summary_msg.content.data || summary_msg.content.len == 0) {
+        nt_message_free(&summary_msg);
+        emit_status(s, "Ready");
+        emit_println(s, NT_COL_RED, "[ERROR] compaction returned an empty summary.");
+        return -1;
+    }
+
+    /* Rebuild history: fresh system prompt + compacted pair + kept recent messages. */
+    NtChatHistory new_hist;
+    nt_history_init(&new_hist);
+    /* Preserve existing system prompt verbatim. */
+    if (s->hist.count > 0) {
+        NtMessage *sys_slot = nt_history_push(&new_hist, "system", 0);
+        if (sys_slot && s->hist.items[0].content.data) {
+            nt_sb_append(&sys_slot->content, s->hist.items[0].content.data, s->hist.items[0].content.len);
+        }
+    }
+
+    NtMessage *cu = nt_history_push(&new_hist, "user", s->user_turn);
+    if (cu) {
+        nt_sb_append_str(&cu->content, "[Compacted conversation summary]\n\n");
+        nt_sb_append(&cu->content, summary_msg.content.data, summary_msg.content.len);
+    }
+    NtMessage *ca = nt_history_push(&new_hist, "assistant", s->user_turn);
+    if (ca) {
+        nt_sb_append_str(&ca->content, "Understood. Continuing from the compacted context.");
+    }
+
+    for (size_t i = keep_from; i < s->hist.count; ++i) {
+        NtMessage *slot = nt_history_push(&new_hist, s->hist.items[i].role, s->hist.items[i].user_turn_idx);
+        if (!slot) break;
+        nt_message_free(slot);
+        *slot = s->hist.items[i];
+        memset(&s->hist.items[i], 0, sizeof(s->hist.items[i]));
+    }
+
+    nt_history_free(&s->hist);
+    s->hist = new_hist;
+
+    if (s->store) {
+        NtStrBuf logged;
+        nt_sb_init(&logged);
+        nt_sb_append_str(&logged, "[Compacted conversation summary]\n\n");
+        nt_sb_append(&logged, summary_msg.content.data, summary_msg.content.len);
+        nt_store_log_message(s->store, s->session_id, s->user_turn, "user",
+                             logged.data ? logged.data : "", NULL);
+        nt_sb_free(&logged);
+        nt_store_log_message(s->store, s->session_id, s->user_turn, "assistant",
+                             "Understood. Continuing from the compacted context.", NULL);
+    }
+
+    nt_message_free(&summary_msg);
+
+    size_t after_msgs = (s->hist.count > 1) ? (s->hist.count - 1) : 0;
+    size_t after_bytes = calc_history_bytes(&s->hist, 1);
+    char report[200];
+    snprintf(report, sizeof(report),
+             "Compacted conversation: %lu -> %lu messages (%lu -> %lu bytes).",
+             (unsigned long)before_msgs, (unsigned long)after_msgs,
+             (unsigned long)before_bytes, (unsigned long)after_bytes);
+    emit_println(s, NT_COL_GREEN, report);
+    emit_status(s, "Ready");
+    return 0;
 }
 
 int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) {
@@ -615,8 +1016,11 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
         slot->user_turn_idx = s->user_turn;
 
         if (s->store) {
-            nt_store_log_message(s->store, s->session_id, s->user_turn, "assistant",
-                                 slot->content.data, slot->reasoning_content.data);
+            char *tc_json = serialize_tool_calls_json(slot);
+            nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "assistant",
+                                    slot->content.data, slot->reasoning_content.data,
+                                    NULL, tc_json);
+            free(tc_json);
         }
 
         if (slot->tool_call_count == 0) {
@@ -666,7 +1070,8 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                     nt_sb_append_str(&tm->content, stop_json);
                 }
                 if (s->store) {
-                    nt_store_log_message(s->store, s->session_id, s->user_turn, "tool", stop_json, NULL);
+                    nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "tool",
+                                            stop_json, NULL, ids[i], NULL);
                 }
                 continue;
             }
@@ -688,7 +1093,13 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
             emit_println(s, NT_COL_DEFAULT, "");
 
             char reason[160] = {0};
-            NtPolicyDecision dec = nt_policy_check(s->cfg, s->cwd, names[i], args[i], reason, sizeof(reason));
+            NtPolicyDecision dec;
+            if (nt_config_is_tool_disabled(s->cfg, names[i])) {
+                dec = NT_DECISION_DENY;
+                snprintf(reason, sizeof(reason), "tool disabled in workspace.json");
+            } else {
+                dec = nt_policy_check(s->cfg, s->cwd, names[i], args[i], reason, sizeof(reason));
+            }
             if (dec == NT_DECISION_ASK && allow_turn) {
                 dec = NT_DECISION_ALLOW;
             }
@@ -738,7 +1149,8 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                 nt_sb_append_str(&tm->content, result_json ? result_json : "{\"ok\":false}");
             }
             if (s->store) {
-                nt_store_log_message(s->store, s->session_id, s->user_turn, "tool", result_json, NULL);
+                nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "tool",
+                                        result_json, NULL, ids[i], NULL);
             }
             free(result_json);
         }
@@ -787,6 +1199,9 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "Commands:\n"
             "  /help                  Show this help\n"
             "  /cd <dir>              Switch workspace folder (resets conversation)\n"
+            "  /sessions              List recent workspace sessions in SQLite\n"
+            "  /resume [id]           Resume a saved session (default: latest)\n"
+            "  /compact               Summarize older turns to shrink context\n"
             "  /caps                  Show detected OS capabilities\n"
             "  /mode <audit|confirm|yolo>\n"
             "  /model <name>          Switch active model\n"
@@ -809,6 +1224,51 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
         } else {
             emit_println(s, NT_COL_RED, err[0] ? err : "Failed to switch workspace.");
         }
+        return 0;
+    }
+    if (strcmp(line, "/sessions") == 0) {
+        if (!s->store) {
+            emit_println(s, NT_COL_RED, "SQLite store unavailable.");
+            return 0;
+        }
+        NtSessionSummary *list = NULL;
+        size_t count = 0;
+        if (nt_store_list_sessions(s->store, &list, &count, 15) != 0 || count == 0) {
+            free(list);
+            emit_println(s, NT_COL_DIM, "No saved sessions found in this workspace.");
+            return 0;
+        }
+        NtStrBuf out;
+        nt_sb_init(&out);
+        nt_sb_appendf(&out, "Recent workspace sessions (%lu):\n", (unsigned long)count);
+        for (size_t i = 0; i < count; ++i) {
+            time_t t = (time_t)list[i].created_at;
+            struct tm *tmv = localtime(&t);
+            char dt[32] = "unknown";
+            if (tmv) strftime(dt, sizeof(dt), "%Y-%m-%d %H:%M", tmv);
+            const char *mark = (strcmp(list[i].id, s->session_id) == 0) ? "*" : " ";
+            nt_sb_appendf(&out, "%s %s  %s  msgs=%d muts=%d  %s\n",
+                          mark, list[i].id, dt,
+                          list[i].message_count, list[i].mutation_count,
+                          list[i].preview[0] ? list[i].preview : "(empty)");
+        }
+        nt_sb_append_str(&out, "Use /resume <id> to load a session.");
+        emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
+        nt_sb_free(&out);
+        free(list);
+        return 0;
+    }
+    if (strcmp(line, "/resume") == 0 || strncmp(line, "/resume ", 8) == 0) {
+        const char *id = (strncmp(line, "/resume ", 8) == 0) ? (line + 8) : "latest";
+        while (*id == ' ' || *id == '\t') ++id;
+        char err[256] = {0};
+        if (nt_session_resume(s, id[0] ? id : "latest", err, sizeof(err)) != 0) {
+            emit_println(s, NT_COL_RED, err[0] ? err : "Failed to resume session.");
+        }
+        return 0;
+    }
+    if (strcmp(line, "/compact") == 0) {
+        nt_session_compact(s);
         return 0;
     }
     if (strcmp(line, "/caps") == 0) {
@@ -907,7 +1367,8 @@ static NtApprovalReply console_on_ask_approval(const char *tool_name,
     return nt_ui_ask_approval((NtConsoleUI *)ctx, tool_name, args_preview, reason);
 }
 
-int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_prompt) {
+int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps,
+                 const char *one_shot_prompt, const char *resume_id) {
     NtConsoleUI ui;
     nt_ui_init(&ui, cfg->plain_ui);
 
@@ -922,6 +1383,13 @@ int nt_agent_run(NtConfig *cfg, const NtOsCaps *caps, const char *one_shot_promp
     if (!s) {
         nt_ui_println(&ui, NT_COL_RED, "[ERROR] failed to initialize agent session");
         return 1;
+    }
+
+    if (resume_id && resume_id[0]) {
+        char rerr[256] = {0};
+        if (nt_session_resume(s, resume_id, rerr, sizeof(rerr)) != 0) {
+            nt_ui_println(&ui, NT_COL_RED, rerr[0] ? rerr : "[ERROR] failed to resume session");
+        }
     }
 
     int exit_code = 0;

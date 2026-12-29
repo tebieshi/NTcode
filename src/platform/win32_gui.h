@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Launch the authentic Windows 2000 native Tahoma 8pt Win32 GUI. Returns exit code. */
-int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console);
+int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char *resume_id);
 
 /*
  * Classic Windows 2000 Wizard97-style Setup Wizard (no provider presets — manual entry).

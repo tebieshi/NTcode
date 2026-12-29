@@ -47,15 +47,30 @@ typedef struct NtConfig {
 
     char db_path[780];
     char config_path[780];
+    char workspace_config_path[780];
+
+    char **disabled_tools;
+    size_t disabled_tool_count;
 } NtConfig;
 
 void nt_config_init(NtConfig *cfg);
 void nt_config_free(NtConfig *cfg);
+int  nt_config_copy(NtConfig *dst, const NtConfig *src);
+void nt_config_clear_disabled_tools(NtConfig *cfg);
+int  nt_config_is_tool_disabled(const NtConfig *cfg, const char *tool_name);
+void nt_config_apply_env_overrides(NtConfig *cfg);
 
 /* Load JSON config file into cfg (fields absent from JSON are left unchanged). */
 int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t errlen);
 
-/* Load defaults -> config file (explicit, ./ntcode.json, Documents\NTcode\config.json, or exe-dir) -> env vars. */
+/* Load non-secret workspace overrides from .ntcode/workspace.json (never touches api_key/base_url). */
+int nt_config_load_workspace(NtConfig *cfg, const char *path, char *errbuf, size_t errlen);
+
+/* Save non-secret workspace overrides to .ntcode/workspace.json (CRLF, zero secrets). */
+int nt_config_save_workspace(const NtConfig *cfg, const char *path, char *errbuf, size_t errlen);
+
+/* Load defaults -> config file (explicit, ./ntcode.json, Documents\NTcode\config.json, or exe-dir)
+ * -> .ntcode\workspace.json (if present) -> env vars. */
 int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
                             const char *exe_dir, char *errbuf, size_t errlen);
 

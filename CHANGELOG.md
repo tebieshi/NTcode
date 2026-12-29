@@ -2,6 +2,17 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.1.0] - 2026-12-28
+
+### Added
+- **Workspace Config Split (`.ntcode\workspace.json`):** Non-secret per-project overrides (`model`, `reasoning_effort`, `reasoning_history`, `approval_mode`, `trust_cwd`, `max_turns`, `extra_body`, `disabled_tools`) overlaid on top of global `Documents\NTcode\config.json` (precedence: `CLI > Env > Workspace > Global/Legacy > Defaults`). API keys and `base_url` are strictly excluded from workspace configs both on load and save. Added **File → Save Workspace Overrides...** and automatic reload on workspace switch (`/cd` or Open Workspace).
+- **SQLite Session Persistence & Resume:** Backward-compatible idempotent schema migration adding `tool_call_id` and `tool_calls_json` to `messages` (gracefully skipping legacy orphan `tool` rows and synthesizing interrupted-turn responses if a session ended mid-tool). Added `--resume [session_id]`, `/sessions`, `/resume [id]`, and GUI **File → Sessions / Resume...** dialog.
+- **Native Win2K Undo / Mutations Diff Inspector:** Added pure-C unified line diff engine (`src/core/diff.c`, binary/CRLF-safe with bounded LCS DP) and Registry snapshot formatter, wired into **Tools → Undo / Mutations Inspector...** with live backup-vs-disk diffs, workspace-wide session toggle, **Restore Selected**, and **Undo Entire Turn**.
+- **Context Compaction (`/compact`):** Summarizes older turns via the active model while keeping the system prompt and recent turn intact, reporting before/after message and byte counts. Added GUI **Tools → Compact Conversation (`/compact`)**.
+
+### Changed
+- Bumped version strings, `User-Agent`, and Win32 `VS_VERSION_INFO` to `1.1.0`.
+
 ## [1.0.4] - 2026-12-28
 
 ### Added
