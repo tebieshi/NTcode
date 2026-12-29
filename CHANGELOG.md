@@ -2,6 +2,17 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.6.1] - 2026-12-29
+
+### Fixed
+- **Win32 dynamic menu `&` escaping (`src/platform/win32_gui.c`):** Added `escape_menu_ampersands_w()` so literal `&` characters in dynamic menu items (such as the `HTA & WSH Scripting` built-in playbook) are doubled to `&&` before `AppendMenuW` instead of being swallowed as accelerator prefixes.
+
+### Added
+- **Built-in `curl` applet flags (`src/applets/applets.c`):** Added `-A` / `--user-agent` (overrides or sets `User-Agent`), `-m` / `--max-time` (request timeout in seconds, clamped to `1..600`, default `30`), and `--connect-timeout` compatibility handling (used when `-m` is unset).
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.6.1`.
+
 ## [1.6.0] - 2026-12-29
 
 ### Added

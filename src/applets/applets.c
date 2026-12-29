@@ -62,13 +62,38 @@ static int applet_rg(int argc, char **argv) {
 
 /* --- curl applet: HTTP/1.1 + mbedTLS TLS 1.3 client --- */
 
+static int ascii_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int parse_timeout_ms(const char *val, int *out_ms) {
+    if (!val || !*val || !out_ms) return -1;
+    char *endp = NULL;
+    double sec = strtod(val, &endp);
+    if (endp == val || (endp && *endp != '\0') || sec <= 0.0) return -1;
+    double ms = sec * 1000.0;
+    if (ms < 1000.0) ms = 1000.0;
+    if (ms > 600000.0) ms = 600000.0;
+    *out_ms = (int)ms;
+    return 0;
+}
+
 static int applet_curl(int argc, char **argv) {
     const char *method = "GET";
     const char *url = NULL;
     const char *data = NULL;
     const char *out_path = NULL;
+    const char *user_agent = NULL;
     int include_headers = 0;
     int verify_tls = 1;
+    int timeout_ms = 30000;
+    int has_max_time = 0;
     NtHttpHeader headers[16];
     char *hdr_dups[16];
     size_t hcount = 0;
@@ -77,6 +102,44 @@ static int applet_curl(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) {
         if ((strcmp(argv[i], "-X") == 0 || strcmp(argv[i], "--request") == 0) && i + 1 < argc) {
             method = argv[++i];
+        } else if ((strcmp(argv[i], "-A") == 0 || strcmp(argv[i], "--user-agent") == 0) && i + 1 < argc) {
+            user_agent = argv[++i];
+        } else if (strncmp(argv[i], "--user-agent=", 13) == 0) {
+            user_agent = argv[i] + 13;
+        } else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--max-time") == 0) && i + 1 < argc) {
+            const char *tv = argv[++i];
+            if (parse_timeout_ms(tv, &timeout_ms) != 0) {
+                fprintf(stderr, "curl: invalid --max-time value: %s\n", tv);
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
+            has_max_time = 1;
+        } else if (strncmp(argv[i], "--max-time=", 11) == 0) {
+            const char *tv = argv[i] + 11;
+            if (parse_timeout_ms(tv, &timeout_ms) != 0) {
+                fprintf(stderr, "curl: invalid --max-time value: %s\n", tv);
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
+            has_max_time = 1;
+        } else if (strcmp(argv[i], "--connect-timeout") == 0 && i + 1 < argc) {
+            const char *tv = argv[++i];
+            int ct_ms = 0;
+            if (parse_timeout_ms(tv, &ct_ms) != 0) {
+                fprintf(stderr, "curl: invalid --connect-timeout value: %s\n", tv);
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
+            if (!has_max_time) timeout_ms = ct_ms;
+        } else if (strncmp(argv[i], "--connect-timeout=", 18) == 0) {
+            const char *tv = argv[i] + 18;
+            int ct_ms = 0;
+            if (parse_timeout_ms(tv, &ct_ms) != 0) {
+                fprintf(stderr, "curl: invalid --connect-timeout value: %s\n", tv);
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
+            if (!has_max_time) timeout_ms = ct_ms;
         } else if ((strcmp(argv[i], "-H") == 0 || strcmp(argv[i], "--header") == 0) && i + 1 < argc) {
             if (hcount < 16 && dcount < 16) {
                 char *copy = nt_strdup(argv[++i]);
@@ -112,7 +175,10 @@ static int applet_curl(int argc, char **argv) {
                    strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
             /* Already quiet by default; HTTP >= 400 returns exit 22. */
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: curl [-X METHOD] [-H \"K: V\"] [-d DATA] [-o FILE] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
+            printf("Usage: curl [-X METHOD] [-A UA] [-H \"K: V\"] [-d DATA] [-o FILE] [-m SEC] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
+                   "  -A, --user-agent UA   Set User-Agent request header.\n"
+                   "  -m, --max-time SEC    Request timeout in seconds (1..600; default 30).\n"
+                   "  --connect-timeout SEC Accepted for compatibility (used if -m is unset).\n"
                    "  -L is accepted for compatibility (redirects are not followed).\n");
             for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
             return 0;
@@ -147,11 +213,27 @@ static int applet_curl(int argc, char **argv) {
         return 2;
     }
 
+    if (user_agent) {
+        int found_ua = 0;
+        for (size_t k = 0; k < hcount; ++k) {
+            if (ascii_eq_ci(headers[k].name, "User-Agent")) {
+                headers[k].value = user_agent;
+                found_ua = 1;
+                break;
+            }
+        }
+        if (!found_ua && hcount < 16) {
+            headers[hcount].name = "User-Agent";
+            headers[hcount].value = user_agent;
+            ++hcount;
+        }
+    }
+
     NtHttpResponse resp;
     char err[256] = {0};
     int rc = nt_http_request(method, url, headers, hcount,
                              data, data ? strlen(data) : 0,
-                             30000, verify_tls, &resp, err, sizeof(err));
+                             timeout_ms, verify_tls, &resp, err, sizeof(err));
     nt_net_cleanup();
     for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
 

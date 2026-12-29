@@ -1718,7 +1718,7 @@ int main(void) {
     fails += test_judge_response_parser_and_config();
     fails += test_builtin_playbooks();
     if (fails == 0) {
-        printf("All 36 v1.6.0 host tests PASSED.\n");
+        printf("All 36 v1.6.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

@@ -4298,6 +4298,25 @@ static void cap_handle_check(GuiState *g, HTREEITEM h_item) {
     }
 }
 
+static wchar_t *escape_menu_ampersands_w(const wchar_t *src) {
+    if (!src) return NULL;
+    size_t len = 0;
+    size_t amps = 0;
+    for (const wchar_t *p = src; *p; ++p) {
+        ++len;
+        if (*p == L'&') ++amps;
+    }
+    wchar_t *out = (wchar_t *)malloc((len + amps + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    wchar_t *w = out;
+    for (const wchar_t *p = src; *p; ++p) {
+        if (*p == L'&') *w++ = L'&';
+        *w++ = *p;
+    }
+    *w = L'\0';
+    return out;
+}
+
 static void on_cap_tree_rclick(GuiState *g) {
     if (!g || !g->h_cap_tree || g->is_busy) return;
     DWORD mp = GetMessagePos();
@@ -4364,7 +4383,10 @@ static void on_cap_tree_rclick(GuiState *g) {
             const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&pb_count);
             for (size_t i = 0; i < pb_count && i < 16; ++i) {
                 wchar_t *wt = nt_utf8_to_utf16(pbs[i].title);
-                AppendMenuW(pbm, MF_STRING, (UINT_PTR)(20 + i), wt ? wt : L"Playbook");
+                wchar_t *wesc = wt ? escape_menu_ampersands_w(wt) : NULL;
+                AppendMenuW(pbm, MF_STRING, (UINT_PTR)(20 + i),
+                            wesc ? wesc : (wt ? wt : L"Playbook"));
+                free(wesc);
                 free(wt);
             }
             AppendMenuW(pm, MF_POPUP, (UINT_PTR)pbm, L"Install Built-in &Playbooks");
