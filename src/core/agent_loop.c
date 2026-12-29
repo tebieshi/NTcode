@@ -22,7 +22,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.6.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.7.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -460,11 +460,22 @@ static void print_tool_result_summary(NtAgentSession *s, const char *name, const
         yyjson_val *hv = yyjson_obj_get(root, "height");
         yyjson_val *bv = yyjson_obj_get(root, "bytes");
         yyjson_val *av = yyjson_obj_get(root, "attached");
-        snprintf(line, sizeof(line), "  -> OK (%dx%d PNG, %llu bytes%s)",
-                 yyjson_is_int(wv) ? (int)yyjson_get_int(wv) : 0,
-                 yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
-                 yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
-                 (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "");
+        yyjson_val *pv = yyjson_obj_get(root, "path");
+        const char *spath = (yyjson_is_str(pv) && yyjson_get_len(pv) > 0) ? yyjson_get_str(pv) : NULL;
+        if (spath) {
+            snprintf(line, sizeof(line), "  -> OK (%dx%d PNG, %llu bytes%s) [%s]",
+                     yyjson_is_int(wv) ? (int)yyjson_get_int(wv) : 0,
+                     yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
+                     yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
+                     (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "",
+                     spath);
+        } else {
+            snprintf(line, sizeof(line), "  -> OK (%dx%d PNG, %llu bytes%s)",
+                     yyjson_is_int(wv) ? (int)yyjson_get_int(wv) : 0,
+                     yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
+                     yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
+                     (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "");
+        }
         emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "input_send") == 0) {
         yyjson_val *act = yyjson_obj_get(root, "action");

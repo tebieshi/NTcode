@@ -74,13 +74,20 @@ else
     echo "mbedtls already present"
 fi
 
-# 5. stb_image_write.h (public-domain single-header PNG encoder for Tier 4 screen_capture)
+# 5. stb_image_write.h & stb_image.h (public-domain single-header PNG/BMP/JPEG codec)
 if [[ ! -f "$TP_DIR/stb/stb_image_write.h" ]]; then
     mkdir -p "$TP_DIR/stb"
     fetch "https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h" "$TP_DIR/stb/stb_image_write.h"
     echo "Fetched stb_image_write.h"
 else
     echo "stb_image_write.h already present"
+fi
+if [[ ! -f "$TP_DIR/stb/stb_image.h" ]]; then
+    mkdir -p "$TP_DIR/stb"
+    fetch "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h" "$TP_DIR/stb/stb_image.h"
+    echo "Fetched stb_image.h"
+else
+    echo "stb_image.h already present"
 fi
 
 echo "All dependencies ready in $TP_DIR"

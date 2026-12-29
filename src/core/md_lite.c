@@ -1,5 +1,6 @@
 #include "core/md_lite.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -153,6 +154,43 @@ static int parse_inline(const char *s, size_t len, unsigned flags, int depth, Nt
                 }
                 i = j + 1;
                 continue;
+            }
+        }
+
+        /* Markdown image link: ![alt](url) -> clickable image link with no stray '!' */
+        if (c == '!' && i + 1 < len && s[i + 1] == '[') {
+            size_t rb = i + 2;
+            while (rb < len && s[rb] != ']' && s[rb] != '[') ++rb;
+            if (rb < len && s[rb] == ']' && rb + 1 < len && s[rb + 1] == '(') {
+                size_t rp = rb + 2;
+                while (rp < len && s[rp] != ')') ++rp;
+                if (rp < len && rp > rb + 2) {
+                    const char *lbl = s + i + 2;
+                    size_t llen = rb - (i + 2);
+                    const char *url = s + rb + 2;
+                    size_t ulen = rp - (rb + 2);
+                    unsigned lflags = flags | NT_MD_FLAG_IMAGE;
+                    if (llen == 0) {
+                        const char *base = url;
+                        for (size_t k = 0; k < ulen; ++k) {
+                            if (url[k] == '/' || url[k] == '\\') base = url + k + 1;
+                        }
+                        if (base < url + ulen) {
+                            lbl = base;
+                            llen = (size_t)((url + ulen) - base);
+                        } else {
+                            lbl = "image";
+                            llen = 5;
+                        }
+                    } else if (llen >= 3 && lbl[0] == '`' && lbl[llen - 1] == '`') {
+                        lbl += 1;
+                        llen -= 2;
+                        lflags |= NT_MD_FLAG_CODE;
+                    }
+                    if (push_span_url(out, NT_MD_LINK_TEXT, lbl, llen, url, ulen, lflags) != 0) return -1;
+                    i = rp + 1;
+                    continue;
+                }
             }
         }
 
@@ -423,4 +461,110 @@ int nt_md_is_table_sep(const char *line, size_t len) {
     }
     nt_md_free_cells(cells, count);
     return ok;
+}
+
+static int md_starts_with_ci(const char *s, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (len < plen) return 0;
+    for (size_t i = 0; i < plen; ++i) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i])) return 0;
+    }
+    return 1;
+}
+
+static int md_hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static int md_has_image_ext(const char *p, size_t len) {
+    static const char *const exts[] = { ".png", ".bmp", ".jpg", ".jpeg" };
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
+        size_t el = strlen(exts[i]);
+        if (len > el && md_starts_with_ci(p + (len - el), el, exts[i])) return 1;
+    }
+    return 0;
+}
+
+int nt_md_is_local_image_target(const char *url, size_t url_len, char *path_out, size_t path_cap) {
+    if (!url || url_len == 0) return 0;
+    size_t s = 0, e = url_len;
+    while (s < e && (unsigned char)url[s] <= ' ') ++s;
+    while (e > s && (unsigned char)url[e - 1] <= ' ') --e;
+    if (s >= e) return 0;
+
+    if (e - s >= 2) {
+        char f = url[s], b = url[e - 1];
+        if ((f == '"' && b == '"') || (f == '\'' && b == '\'') || (f == '<' && b == '>')) {
+            ++s;
+            --e;
+        }
+    }
+    while (s < e && (unsigned char)url[s] <= ' ') ++s;
+    while (e > s && (unsigned char)url[e - 1] <= ' ') --e;
+    if (s >= e) return 0;
+
+    const char *p = url + s;
+    size_t len = e - s;
+    for (size_t i = 0; i < len; ++i) {
+        if ((unsigned char)p[i] < 0x20) return 0;
+    }
+
+    if (md_starts_with_ci(p, len, "http://") ||
+        md_starts_with_ci(p, len, "https://") ||
+        md_starts_with_ci(p, len, "ftp://") ||
+        md_starts_with_ci(p, len, "mailto:") ||
+        md_starts_with_ci(p, len, "data:") ||
+        md_starts_with_ci(p, len, "javascript:")) {
+        return 0;
+    }
+
+    int is_file_uri = 0;
+    if (md_starts_with_ci(p, len, "file://")) {
+        is_file_uri = 1;
+        p += 7;
+        len -= 7;
+        if (len >= 3 && p[0] == '/' && isalpha((unsigned char)p[1]) && p[2] == ':') {
+            p += 1;
+            len -= 1;
+        }
+    }
+
+    size_t cut = len;
+    for (size_t i = 0; i < len; ++i) {
+        if (p[i] == '?' || p[i] == '#') {
+            cut = i;
+            break;
+        }
+    }
+    len = cut;
+    if (len == 0) return 0;
+
+    char decoded[1024];
+    size_t out_len = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (out_len + 1 >= sizeof(decoded)) return 0;
+        if (is_file_uri && p[i] == '%' && i + 2 < len) {
+            int hi = md_hex_val(p[i + 1]);
+            int lo = md_hex_val(p[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                char ch = (char)((hi << 4) | lo);
+                if ((unsigned char)ch < 0x20) return 0;
+                decoded[out_len++] = (ch == '/') ? '\\' : ch;
+                i += 2;
+                continue;
+            }
+        }
+        decoded[out_len++] = (p[i] == '/') ? '\\' : p[i];
+    }
+    decoded[out_len] = '\0';
+
+    if (!md_has_image_ext(decoded, out_len)) return 0;
+    if (path_out && path_cap > 0) {
+        if (out_len + 1 > path_cap) return 0;
+        memcpy(path_out, decoded, out_len + 1);
+    }
+    return 1;
 }

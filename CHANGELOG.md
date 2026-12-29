@@ -2,6 +2,17 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.7.0] - 2026-12-29
+
+### Added
+- **Built-in Native Win2K Image Viewer (`src/platform/win32_imgview.h/.c`):** Modeless Win32 viewer using vendored `stb_image.h` (`STBI_NO_SIMD`, `STBI_ONLY_PNG`, `STBI_ONLY_BMP`, `STBI_ONLY_JPEG`) and stock `gdi32.dll` `CreateDIBSection` + `HALFTONE` `StretchDIBits` (zero new static DLL imports; dynamic `comdlg32!GetSaveFileNameW` for Save BMP). Supports **Fit / 1:1**, zoom steps (`25%..400%`, wheel, `+`/`-`/`0`/`1`), drag-panning & scrollbars, transparency checkerboard, **Copy (`CF_DIB`)**, **Save BMP...**, **Reveal in Explorer**, **Reload (`F5`)**, `Esc` close, and up to 8 open windows.
+- **Markdown Image Links & Local Image Detection (`src/core/md_lite.h/.c`):** Added `![alt](path)` parsing (`NT_MD_FLAG_IMAGE`, stripping leading `!` and deriving basename labels when alt is empty) and `nt_md_is_local_image_target()` with `file://`, `%XX`, and `.png`/`.bmp`/`.jpg`/`.jpeg` handling.
+- **Integrated Entry Points (`src/core/agent_loop.c`, `src/platform/win32_gui.c`):** `screen_capture` result lines now render a clickable `[View <file>]` link; clicking local image links in the transcript opens the Image Viewer (Shift+click still copies the path); Workspace tree files support double-click and right-click **View Image** (default menu item).
+
+### Changed
+- Updated `scripts/fetch_deps.sh`, `CMakeLists.txt`, and `THIRD_PARTY_LICENSES.md` for `stb_image.h`.
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.7.0`.
+
 ## [1.6.1] - 2026-12-29
 
 ### Fixed

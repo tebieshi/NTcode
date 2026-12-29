@@ -24,6 +24,7 @@
 #include "net/mcp_client.h"
 #include "platform/install_helper.h"
 #include "platform/utf.h"
+#include "platform/win32_imgview.h"
 #include "tools/fs_tools.h"
 
 #ifndef EM_EXLIMITTEXT
@@ -738,6 +739,45 @@ static int copy_transcript_selection_with_urls(GuiState *g) {
     return (rc == 0) ? 0 : -1;
 }
 
+static const char *path_basename_utf8(const char *path) {
+    if (!path) return "";
+    const char *last = path;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '\\' || *p == '/') last = p + 1;
+    }
+    return last;
+}
+
+static void resolve_workspace_path(GuiState *g, const char *rel_or_abs, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!rel_or_abs || !rel_or_abs[0]) return;
+    int is_abs = 0;
+    if ((rel_or_abs[0] == '\\' && rel_or_abs[1] == '\\') ||
+        (((rel_or_abs[0] >= 'A' && rel_or_abs[0] <= 'Z') || (rel_or_abs[0] >= 'a' && rel_or_abs[0] <= 'z')) &&
+         rel_or_abs[1] == ':')) {
+        is_abs = 1;
+    }
+    if (is_abs) {
+        size_t rl = strlen(rel_or_abs);
+        if (rl >= cap) rl = cap - 1;
+        memcpy(out, rel_or_abs, rl);
+        out[rl] = '\0';
+    } else {
+        const char *cwd = (g && g->session) ? nt_session_cwd(g->session) : ".";
+        size_t cl = strlen(cwd);
+        if (cl + 1 < cap) {
+            memcpy(out, cwd, cl);
+            out[cl] = '\\';
+            size_t avail = cap - cl - 2;
+            size_t rl = strlen(rel_or_abs);
+            if (rl > avail) rl = avail;
+            memcpy(out + cl + 1, rel_or_abs, rl);
+            out[cl + 1 + rl] = '\0';
+        }
+    }
+}
+
 static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     GuiState *g = g_state;
     if (!g) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -764,7 +804,28 @@ static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
             int my = (int)(short)HIWORD(lp);
             const char *url = find_link_at_point(g, mx, my);
             if (url && url[0]) {
-                if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
+                char img_rel[MAX_PATH * 2];
+                if (!(GetKeyState(VK_SHIFT) & 0x8000) &&
+                    nt_md_is_local_image_target(url, strlen(url), img_rel, sizeof(img_rel))) {
+                    char full[MAX_PATH * 2];
+                    resolve_workspace_path(g, img_rel, full, sizeof(full));
+                    wchar_t *wfull = nt_utf8_to_utf16(full);
+                    DWORD attr = INVALID_FILE_ATTRIBUTES;
+                    if (wfull) {
+                        attr = GetFileAttributesW(wfull);
+                        free(wfull);
+                    }
+                    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                        nt_imgview_open(g->hwnd, g->hinst, g->font_ui, g->font_bold, full);
+                        char msgbuf[160];
+                        snprintf(msgbuf, sizeof(msgbuf), "Opened image: %.120s", path_basename_utf8(full));
+                        set_status_text(g, msgbuf);
+                    } else if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
+                        char msgbuf[160];
+                        snprintf(msgbuf, sizeof(msgbuf), "Image not found (copied path): %.110s", url);
+                        set_status_text(g, msgbuf);
+                    }
+                } else if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
                     char msgbuf[128];
                     snprintf(msgbuf, sizeof(msgbuf), "Copied URL: %.100s", url);
                     set_status_text(g, msgbuf);
@@ -1180,6 +1241,35 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
     COLORREF fg = RGB(20, 20, 20);
     int bold = 0;
     color_to_style_themed(g, col, &fg, &bold);
+    if (col == NT_COL_GREEN && len > 8 && memchr(data, '[', len)) {
+        size_t trim = len;
+        while (trim > 0 && (data[trim - 1] == '\r' || data[trim - 1] == '\n')) --trim;
+        if (trim > 4 && data[trim - 1] == ']') {
+            size_t lb = trim - 1;
+            while (lb > 0 && data[lb] != '[') --lb;
+            if (lb > 1 && data[lb - 1] == ' ' && data[lb] == '[') {
+                const char *cand = data + lb + 1;
+                size_t cand_len = (trim - 1) - (lb + 1);
+                char img_norm[MAX_PATH * 2];
+                int has_png = 0;
+                for (size_t k = 0; k + 4 <= lb; ++k) {
+                    if (memcmp(data + k, "PNG,", 4) == 0) { has_png = 1; break; }
+                }
+                if (has_png && nt_md_is_local_image_target(cand, cand_len, img_norm, sizeof(img_norm))) {
+                    const GuiThemePalette *p = get_theme_palette(g);
+                    riched_append_fmt(g, data, lb, fg, 0, 0, bold, 0, 0, 1, 180);
+                    char label[MAX_PATH + 16];
+                    snprintf(label, sizeof(label), "[View %s]", path_basename_utf8(img_norm));
+                    riched_append_fmt_link(g, label, strlen(label), p->link_fg, 0, 0,
+                                           0, 0, 1, 1, 180, cand, cand_len, 1);
+                    if (trim < len) {
+                        riched_append_fmt(g, data + trim, len - trim, fg, 0, 0, bold, 0, 0, 1, 180);
+                    }
+                    return;
+                }
+            }
+        }
+    }
     riched_append_fmt(g, data, len, fg, 0, 0, bold, 0, 0, 1, 180);
 }
 
@@ -1637,6 +1727,12 @@ static void on_tree_dblclk(GuiState *g) {
         }
     }
 
+    char img_norm[MAX_PATH * 2];
+    if (nt_md_is_local_image_target(rel, strlen(rel), img_norm, sizeof(img_norm))) {
+        nt_imgview_open(g->hwnd, g->hinst, g->font_ui, g->font_bold, full);
+        return;
+    }
+
     char ins[MAX_PATH * 2 + 4];
     snprintf(ins, sizeof(ins), "%s ", rel);
     wchar_t *wi = nt_utf8_to_utf16(ins);
@@ -1762,7 +1858,13 @@ static void on_ws_tree_rclick(GuiState *g) {
         }
     }
 
+    int is_image = (!is_dir && nt_md_is_local_image_target(rel, strlen(rel), NULL, 0));
     HMENU pm = CreatePopupMenu();
+    if (is_image) {
+        AppendMenuW(pm, MF_STRING, 6, L"&View Image");
+        SetMenuDefaultItem(pm, 6, FALSE);
+        AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+    }
     AppendMenuW(pm, MF_STRING, 1, L"&Reveal in Explorer");
 
     HMENU sub = CreatePopupMenu();
@@ -1785,7 +1887,9 @@ static void on_ws_tree_rclick(GuiState *g) {
     PostMessageW(g->hwnd, WM_NULL, 0, 0);
     DestroyMenu(pm); /* destroys attached submenu too */
 
-    if (cmd == 1) {
+    if (cmd == 6) {
+        nt_imgview_open(g->hwnd, g->hinst, g->font_ui, g->font_bold, full);
+    } else if (cmd == 1) {
         char arg_u[MAX_PATH * 2 + 16];
         if (rel[0]) snprintf(arg_u, sizeof(arg_u), "/select,\"%s\"", full);
         else snprintf(arg_u, sizeof(arg_u), "\"%s\"", full);
@@ -6472,6 +6576,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_DESTROY:
             KillTimer(hwnd, IDT_ACTIVITY_TIMER);
+            nt_imgview_close_all();
             remove_tray_icon(g);
             PostQuitMessage(0);
             return 0;

@@ -1679,6 +1679,68 @@ static int test_builtin_playbooks(void) {
     return 0;
 }
 
+static int test_md_lite_image_links(void) {
+    NtMdState st;
+    NtMdParsedLine pl;
+    nt_md_state_init(&st);
+    nt_md_line_init(&pl);
+
+    /* Markdown image with alt text strips leading '!' and sets NT_MD_FLAG_IMAGE. */
+    const char *img1 = "Look: ![GitHub Zen](github-zen.png)";
+    CHECK(nt_md_parse_line(&st, img1, strlen(img1), &pl) == 0, "parse md image");
+    int saw_img1 = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        const NtMdSpan *sp = &pl.spans[i];
+        if (sp->kind == NT_MD_LINK_TEXT) {
+            CHECK(sp->len == 10 && memcmp(pl.arena.data + sp->offset, "GitHub Zen", 10) == 0, "img alt label");
+            CHECK(sp->url_len == 14 && memcmp(pl.arena.data + sp->url_offset, "github-zen.png", 14) == 0, "img url");
+            CHECK((sp->flags & NT_MD_FLAG_IMAGE) != 0, "img flag set");
+            saw_img1 = 1;
+        } else if (sp->kind == NT_MD_TEXT) {
+            for (size_t k = 0; k < sp->len; ++k) {
+                CHECK(pl.arena.data[sp->offset + k] != '!', "no stray bang before image");
+            }
+        }
+    }
+    CHECK(saw_img1, "saw md image 1");
+
+    /* Markdown image with empty alt derives basename from URL. */
+    const char *img2 = "![](.ntcode/shot.png)";
+    CHECK(nt_md_parse_line(&st, img2, strlen(img2), &pl) == 0, "parse empty alt md image");
+    int saw_img2 = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        const NtMdSpan *sp = &pl.spans[i];
+        if (sp->kind == NT_MD_LINK_TEXT) {
+            CHECK(sp->len == 8 && memcmp(pl.arena.data + sp->offset, "shot.png", 8) == 0, "basename label");
+            CHECK((sp->flags & NT_MD_FLAG_IMAGE) != 0, "empty alt img flag");
+            saw_img2 = 1;
+        }
+    }
+    CHECK(saw_img2, "saw md image 2");
+    nt_md_line_free(&pl);
+
+    /* Local image target detection */
+    char out[512];
+    CHECK(nt_md_is_local_image_target("github-zen.png", 14, out, sizeof(out)) == 1 &&
+          strcmp(out, "github-zen.png") == 0, "simple png");
+    CHECK(nt_md_is_local_image_target(".ntcode/cap_123.png", 19, out, sizeof(out)) == 1 &&
+          strcmp(out, ".ntcode\\cap_123.png") == 0, "slash normalized png");
+    CHECK(nt_md_is_local_image_target("C:\\Temp\\a.BMP", 13, out, sizeof(out)) == 1 &&
+          strcmp(out, "C:\\Temp\\a.BMP") == 0, "abs bmp");
+    const char *fu = "file:///C:/Documents%20and%20Settings/a.jpeg?v=1#top";
+    CHECK(nt_md_is_local_image_target(fu, strlen(fu), out, sizeof(out)) == 1 &&
+          strcmp(out, "C:\\Documents and Settings\\a.jpeg") == 0, "file uri decoded jpeg");
+
+    CHECK(nt_md_is_local_image_target("https://example.com/a.png", 25, out, sizeof(out)) == 0, "reject https png");
+    CHECK(nt_md_is_local_image_target("http://127.0.0.1:8088/a.png", 27, out, sizeof(out)) == 0, "reject http png");
+    CHECK(nt_md_is_local_image_target("zen.hta", 7, out, sizeof(out)) == 0, "reject hta");
+    CHECK(nt_md_is_local_image_target("readme.txt", 10, out, sizeof(out)) == 0, "reject txt");
+    CHECK(nt_md_is_local_image_target("data:image/png;base64,AAAA", 26, out, sizeof(out)) == 0, "reject data url");
+
+    printf("[PASS] md_lite_image_links\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1717,8 +1779,9 @@ int main(void) {
     fails += test_policy_hard_danger();
     fails += test_judge_response_parser_and_config();
     fails += test_builtin_playbooks();
+    fails += test_md_lite_image_links();
     if (fails == 0) {
-        printf("All 36 v1.6.1 host tests PASSED.\n");
+        printf("All 37 v1.7.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

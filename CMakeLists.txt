@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.6.1 LANGUAGES C CXX)
+project(ntcode VERSION 1.7.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -20,6 +20,7 @@ foreach(req
     "${TP_DIR}/pcre2/CMakeLists.txt"
     "${TP_DIR}/mbedtls/CMakeLists.txt"
     "${TP_DIR}/stb/stb_image_write.h"
+    "${TP_DIR}/stb/stb_image.h"
     "${CMAKE_SOURCE_DIR}/src/net/ca_bundle_data.c"
 )
     if(NOT EXISTS "${req}")
@@ -80,6 +81,7 @@ add_executable(ntcode
     src/platform/os_caps.c
     src/platform/console_ui.c
     src/platform/win32_gui.c
+    src/platform/win32_imgview.c
     src/platform/install_helper.cpp
     assets/ntcode.rc
     src/net/tls_sock.c

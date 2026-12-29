@@ -23,6 +23,7 @@ typedef enum NtMdSpanKind {
 #define NT_MD_FLAG_BOLD   1u
 #define NT_MD_FLAG_ITALIC 2u
 #define NT_MD_FLAG_CODE   4u
+#define NT_MD_FLAG_IMAGE  8u
 
 typedef struct NtMdSpan {
     NtMdSpanKind kind;
@@ -58,6 +59,9 @@ int  nt_md_is_table_row(const char *line, size_t len);
 int  nt_md_is_table_sep(const char *line, size_t len);
 int  nt_md_split_table_row(const char *line, size_t len, char ***cells_out, size_t *count_out);
 void nt_md_free_cells(char **cells, size_t count);
+
+/* Local image link detection (.png, .bmp, .jpg, .jpeg) with file:// and %XX handling. */
+int  nt_md_is_local_image_target(const char *url, size_t url_len, char *path_out, size_t path_cap);
 
 #ifdef __cplusplus
 }
