@@ -9,17 +9,19 @@
 #include "yyjson.h"
 
 #include "core/policy.h"
+#include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
 #include "core/tools_dispatch.h"
 #include "net/llm_client.h"
+#include "net/mcp_client.h"
 #include "platform/console_ui.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.1.0 (i686-nt5.0)"
+#define AGENT_VERSION "1.2.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -44,6 +46,8 @@ struct NtAgentSession {
     NtAgentCallbacks cbs;
     NtStore *store;
     NtChatHistory hist;
+    NtMcpRegistry mcp;
+    NtSkillList skills;
     char session_id[48];
     char cwd[MAX_PATH * 2];
     int user_turn;
@@ -193,14 +197,9 @@ static void ensure_db_parent_dir(const char *db_path) {
     }
 }
 
-static void add_system_prompt(NtAgentSession *s) {
+static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
     char *caps_json = nt_os_caps_to_json(s->caps);
-    NtMessage *sys = nt_history_push(&s->hist, "system", 0);
-    if (!sys) {
-        free(caps_json);
-        return;
-    }
-    nt_sb_appendf(&sys->content,
+    nt_sb_appendf(out,
         "You are NTcode, a native AI coding and legacy Windows automation agent running directly inside %s.\n"
         "Current working directory: %s\n"
         "Approval mode: %s\n\n"
@@ -213,12 +212,30 @@ static void add_system_prompt(NtAgentSession *s) {
         "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
         "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
+        "- If remote MCP tools (mcp_*) are available, use them for up-to-date external docs, code search, or web search.\n"
         "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
         s->caps->os_name,
         s->cwd,
         nt_config_mode_name(s->cfg->approval_mode),
         caps_json ? caps_json : "{}");
     free(caps_json);
+    nt_skills_format_prompt_section(&s->skills, s->cfg, out);
+}
+
+static void add_system_prompt(NtAgentSession *s) {
+    NtMessage *sys = nt_history_push(&s->hist, "system", 0);
+    if (!sys) return;
+    build_system_prompt_text(s, &sys->content);
+}
+
+void nt_session_refresh_system_prompt(NtAgentSession *s) {
+    if (!s) return;
+    if (s->hist.count == 0 || strcmp(s->hist.items[0].role, "system") != 0) {
+        add_system_prompt(s);
+        return;
+    }
+    nt_sb_clear(&s->hist.items[0].content);
+    build_system_prompt_text(s, &s->hist.items[0].content);
 }
 
 static void print_tool_result_summary(NtAgentSession *s, const char *name, const char *res_json) {
@@ -389,10 +406,13 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     if (cbs) s->cbs = *cbs;
     s->show_thinking = 1;
     nt_history_init(&s->hist);
+    nt_mcp_registry_init(&s->mcp);
+    nt_skill_list_init(&s->skills);
     make_session_id(s->session_id);
     if (nt_fs_get_cwd(s->cwd, sizeof(s->cwd)) != 0) {
         strcpy(s->cwd, ".");
     }
+    nt_skills_discover(s->cwd, &s->skills);
 
     /* Warm up .cmd shims (rg, curl, jq) up front. */
     nt_proc_ensure_shims(NULL, 0);
@@ -416,9 +436,57 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
 void nt_session_destroy(NtAgentSession *s) {
     if (!s) return;
     if (s->store) nt_store_close(s->store);
+    nt_skill_list_free(&s->skills);
+    nt_mcp_registry_free(&s->mcp);
     nt_history_free(&s->hist);
     nt_config_free(&s->base_cfg);
     free(s);
+}
+
+NtMcpRegistry *nt_session_mcp(NtAgentSession *s) {
+    return s ? &s->mcp : NULL;
+}
+
+const NtSkillList *nt_session_skills(const NtAgentSession *s) {
+    return s ? &s->skills : NULL;
+}
+
+void nt_session_reload_skills(NtAgentSession *s) {
+    if (!s) return;
+    nt_skills_discover(s->cwd, &s->skills);
+    nt_session_refresh_system_prompt(s);
+}
+
+int nt_session_refresh_mcp(NtAgentSession *s, const char *server_name) {
+    if (!s) return -1;
+    if (server_name && server_name[0]) {
+        char err[256] = {0};
+        emit_status(s, "Connecting to MCP server...");
+        int rc = nt_mcp_registry_refresh_server(&s->mcp, s->cfg, server_name, err, sizeof(err));
+        if (rc == 0) {
+            const NtMcpServerState *st = nt_mcp_registry_find(&s->mcp, server_name);
+            char msg[256];
+            snprintf(msg, sizeof(msg), "[mcp] Connected %s (%s, %lu tools)",
+                     server_name, st ? st->active_transport : "?",
+                     (unsigned long)(st ? st->tool_count : 0));
+            emit_println(s, NT_COL_GREEN, msg);
+        } else {
+            char msg[320];
+            snprintf(msg, sizeof(msg), "[mcp] Failed %s: %s", server_name, err[0] ? err : "error");
+            emit_println(s, NT_COL_RED, msg);
+        }
+        emit_status(s, "Ready");
+        return rc;
+    }
+    emit_status(s, "Refreshing MCP servers...");
+    NtStrBuf sum;
+    nt_sb_init(&sum);
+    int rc = nt_mcp_registry_refresh_all(&s->mcp, s->cfg, &sum);
+    emit_println(s, rc == 0 ? NT_COL_GREEN : NT_COL_YELLOW,
+                 sum.data ? sum.data : "No remote MCP servers configured.");
+    nt_sb_free(&sum);
+    emit_status(s, "Ready");
+    return rc;
 }
 
 void nt_session_sync_base_cfg(NtAgentSession *s) {
@@ -501,6 +569,8 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
         free(s->cfg->extra_body_json);
         s->cfg->extra_body_json = s->base_cfg.extra_body_json ? nt_strdup(s->base_cfg.extra_body_json) : NULL;
         nt_config_clear_disabled_tools(s->cfg);
+        nt_config_clear_disabled_mcp(s->cfg);
+        nt_config_clear_disabled_skills(s->cfg);
         s->cfg->workspace_config_path[0] = '\0';
 
         const char *ws_path = ".ntcode\\workspace.json";
@@ -539,6 +609,7 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
         emit_println(s, NT_COL_YELLOW, warn);
     }
 
+    nt_skills_discover(s->cwd, &s->skills);
     nt_history_clear(&s->hist);
     add_system_prompt(s);
 
@@ -965,10 +1036,12 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
         char finish_reason[32] = {0};
         char err[512] = {0};
 
+        char *tools_json = nt_tools_build_merged_schema_json(s->cfg, &s->mcp);
         int rc = nt_llm_chat_stream(s->cfg, s->session_id, &s->hist, s->user_turn,
-                                    nt_tools_schema_json(), &cbs,
+                                    tools_json ? tools_json : nt_tools_schema_json(), &cbs,
                                     &reply, &usage, finish_reason, sizeof(finish_reason),
                                     err, sizeof(err));
+        free(tools_json);
         if (sc.in_reasoning) finish_reasoning_display(&sc);
         nt_sb_free(&sc.reason_probe);
         if (sc.in_content) {
@@ -1137,6 +1210,8 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                 yyjson_mut_obj_add_str(d, r, "error", reason[0] ? reason : "denied");
                 result_json = yyjson_mut_write(d, 0, NULL);
                 yyjson_mut_doc_free(d);
+            } else if (strncmp(names[i], "mcp_", 4) == 0) {
+                result_json = nt_mcp_registry_call_tool(&s->mcp, s->cfg, names[i], args[i]);
             } else {
                 result_json = nt_tools_execute(&tctx, names[i], args[i]);
             }
@@ -1202,6 +1277,8 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "  /sessions              List recent workspace sessions in SQLite\n"
             "  /resume [id]           Resume a saved session (default: latest)\n"
             "  /compact               Summarize older turns to shrink context\n"
+            "  /mcp [refresh [name]]  List or connect remote hosted MCP servers\n"
+            "  /skills [reload]       List or reload workspace/global agent skills\n"
             "  /caps                  Show detected OS capabilities\n"
             "  /mode <audit|confirm|yolo>\n"
             "  /model <name>          Switch active model\n"
@@ -1269,6 +1346,63 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
     }
     if (strcmp(line, "/compact") == 0) {
         nt_session_compact(s);
+        return 0;
+    }
+    if (strcmp(line, "/mcp") == 0) {
+        if (s->cfg->mcp_server_count == 0) {
+            emit_println(s, NT_COL_DIM, "No remote MCP servers configured. Right-click MCP Servers in the GUI Capabilities tree to add one.");
+            return 0;
+        }
+        NtStrBuf out;
+        nt_sb_init(&out);
+        nt_sb_appendf(&out, "Remote MCP servers (%lu):\n", (unsigned long)s->cfg->mcp_server_count);
+        for (size_t i = 0; i < s->cfg->mcp_server_count; ++i) {
+            const NtMcpServerConfig *mc = &s->cfg->mcp_servers[i];
+            const NtMcpServerState *st = nt_mcp_registry_find(&s->mcp, mc->name);
+            int dis = nt_config_is_mcp_disabled(s->cfg, mc->name);
+            const char *state_s = dis ? "disabled" : (st && st->connected == 1 ? "connected" : (st && st->connected == -1 ? "error" : "idle"));
+            nt_sb_appendf(&out, "  %s [%s] %s (%lu tools)%s%s\n",
+                          mc->name, state_s, mc->url,
+                          (unsigned long)(st ? st->tool_count : 0),
+                          (st && st->connected == -1 && st->last_error[0]) ? " - " : "",
+                          (st && st->connected == -1 && st->last_error[0]) ? st->last_error : "");
+        }
+        emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
+        nt_sb_free(&out);
+        return 0;
+    }
+    if (strcmp(line, "/mcp refresh") == 0 || strncmp(line, "/mcp refresh ", 13) == 0) {
+        const char *name = (strncmp(line, "/mcp refresh ", 13) == 0) ? (line + 13) : NULL;
+        if (name) { while (*name == ' ' || *name == '\t') ++name; }
+        nt_session_refresh_mcp(s, (name && name[0]) ? name : NULL);
+        return 0;
+    }
+    if (strcmp(line, "/skills") == 0) {
+        if (s->skills.count == 0) {
+            emit_println(s, NT_COL_DIM, "No agent skills found in .ntcode\\skills or Documents\\NTcode\\skills.");
+            return 0;
+        }
+        NtStrBuf out;
+        nt_sb_init(&out);
+        nt_sb_appendf(&out, "Agent skills (%lu):\n", (unsigned long)s->skills.count);
+        for (size_t i = 0; i < s->skills.count; ++i) {
+            const NtSkill *sk = &s->skills.items[i];
+            int dis = nt_config_is_skill_disabled(s->cfg, sk->name);
+            nt_sb_appendf(&out, "  [%s] %s (%s)%s%s\n",
+                          dis ? "off" : "on", sk->name,
+                          sk->is_workspace ? "workspace" : "global",
+                          sk->description[0] ? " - " : "",
+                          sk->description[0] ? sk->description : "");
+        }
+        emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
+        nt_sb_free(&out);
+        return 0;
+    }
+    if (strcmp(line, "/skills reload") == 0) {
+        nt_session_reload_skills(s);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Reloaded %lu skill(s).", (unsigned long)s->skills.count);
+        emit_println(s, NT_COL_GREEN, msg);
         return 0;
     }
     if (strcmp(line, "/caps") == 0) {

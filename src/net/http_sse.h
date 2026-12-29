@@ -31,6 +31,7 @@ typedef struct NtHttpParser {
     NtStrBuf headers_raw;   /* optional raw header lines */
     NtStrBuf body;          /* decoded body (raw mode, or error body on non-2xx) */
     NtStrBuf sse_event;     /* accumulated multi-line SSE data: buffer */
+    char sse_event_type[64]; /* last SSE "event:" field (cleared after dispatch) */
     char content_type[128];
     char err[160];
 

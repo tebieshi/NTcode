@@ -2,6 +2,21 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.2.0] - 2026-12-28
+
+### Added
+- **Remote Hosted MCP Client (`src/net/mcp_client.c`):** Implements both **Streamable HTTP** (`POST` JSON-RPC 2.0 returning JSON or `text/event-stream`, capturing `Mcp-Session-Id`) and legacy **HTTP+SSE** (`GET` + `event: endpoint` + `POST`) directly on top of `mbedTLS 3.6.3` + `http_sse.c` + `yyjson`. Includes built-in 1-click presets for **Microsoft Learn MCP**, **grep.app (GitHub Search)**, and **You.com Search MCP**, automatic `mcp_<server>_<tool>` schema merging, `mcp_*` policy gating (`audit` deny, `confirm` ask, `yolo` allow), and `/mcp` / `/mcp refresh [name]` slash commands.
+- **Agent Skills Loader (`src/core/skills.c`):** Loads `.md` skills with optional YAML frontmatter (`name`, `description`) from global `Documents\NTcode\skills\` and workspace `<cwd>\.ntcode\skills\` (workspace overrides matching global names), injecting enabled skills into the system prompt with `/skills` / `/skills reload` and a starter template creator.
+- **Global Providers & Models + Workspace Toggle Split:** Global `config.json` now stores named `providers[]` (`name`, `base_url`, `api_key`, `models[]`), `subagent_provider`/`subagent_model`, and `mcp_servers[]`; `.ntcode\workspace.json` stores `disabled_tools[]`, `disabled_mcp_servers[]`, and `disabled_skills[]` while strictly ignoring any secret/provider/MCP definitions.
+- **Split Capabilities Sidebar (`--gui`):** Draggable horizontal splitter between **Workspace** and **Capabilities** (`SysTreeView32` with `TVS_CHECKBOXES` and 8 new custom 16×16 Win2K pixel-art DIB icons `102..109`). Right-click context menus manage **Providers & Models** (*Use for Agent* / *Use for Sub-agent(s)* / Add/Edit/Remove), **Tools** (per-workspace checkboxes), **MCP Servers** (preset-enabled Add/Edit/Connect/Remove), and **Skills** (New/Open in Notepad/Reload/Remove).
+
+### Fixed
+- Escaped `&` as `&&` in the Undo / Mutations Inspector header label (`Recorded file && Registry mutations`) so Win32 does not parse `&R` as a mnemonic underline.
+
+### Changed
+- Added SSE `event:` field parsing (`sse_event_type`) to `NtHttpParser`.
+- Bumped version strings, `User-Agent`, and Win32 `VS_VERSION_INFO` to `1.2.0`.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added

@@ -48,33 +48,294 @@ void nt_config_init(NtConfig *cfg) {
 #endif
 }
 
+static void str_list_clear(char ***arr_io, size_t *count_io) {
+    if (!arr_io || !count_io) return;
+    if (*arr_io) {
+        for (size_t i = 0; i < *count_io; ++i) {
+            free((*arr_io)[i]);
+        }
+        free(*arr_io);
+        *arr_io = NULL;
+    }
+    *count_io = 0;
+}
+
+static int str_list_contains(char *const *arr, size_t count, const char *name) {
+    if (!arr || !name || !name[0]) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (arr[i] && nt_stricmp(arr[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int str_list_set(char ***arr_io, size_t *count_io, const char *name, int present) {
+    if (!arr_io || !count_io || !name || !name[0]) return -1;
+    size_t count = *count_io;
+    char **arr = *arr_io;
+
+    size_t found = count;
+    for (size_t i = 0; i < count; ++i) {
+        if (arr[i] && nt_stricmp(arr[i], name) == 0) {
+            found = i;
+            break;
+        }
+    }
+
+    if (present) {
+        if (found < count) return 0;
+        char *dup = nt_strdup(name);
+        if (!dup) return -1;
+        char **na = (char **)realloc(arr, (count + 1) * sizeof(char *));
+        if (!na) {
+            free(dup);
+            return -1;
+        }
+        na[count] = dup;
+        *arr_io = na;
+        *count_io = count + 1;
+        return 0;
+    }
+
+    if (found >= count) return 0;
+    free(arr[found]);
+    for (size_t i = found + 1; i < count; ++i) {
+        arr[i - 1] = arr[i];
+    }
+    *count_io = count - 1;
+    if (*count_io == 0) {
+        free(arr);
+        *arr_io = NULL;
+    }
+    return 0;
+}
+
+static int str_list_copy(char *const *src, size_t src_count, char ***dst_out, size_t *dst_count_out) {
+    *dst_out = NULL;
+    *dst_count_out = 0;
+    if (!src || src_count == 0) return 0;
+    char **arr = (char **)calloc(src_count, sizeof(char *));
+    if (!arr) return -1;
+    for (size_t i = 0; i < src_count; ++i) {
+        arr[i] = nt_strdup(src[i] ? src[i] : "");
+        if (!arr[i]) {
+            for (size_t j = 0; j < i; ++j) free(arr[j]);
+            free(arr);
+            return -1;
+        }
+    }
+    *dst_out = arr;
+    *dst_count_out = src_count;
+    return 0;
+}
+
+static void str_list_read_json(yyjson_val *v, char ***arr_io, size_t *count_io) {
+    if (!v || !yyjson_is_arr(v)) return;
+    str_list_clear(arr_io, count_io);
+    size_t n = yyjson_arr_size(v);
+    if (n == 0) return;
+    char **arr = (char **)calloc(n, sizeof(char *));
+    if (!arr) return;
+    size_t got = 0;
+    yyjson_val *item;
+    size_t idx, max;
+    yyjson_arr_foreach(v, idx, max, item) {
+        if (yyjson_is_str(item)) {
+            const char *ts = yyjson_get_str(item);
+            if (ts && ts[0]) {
+                char *dup = nt_strdup(ts);
+                if (dup) arr[got++] = dup;
+            }
+        }
+    }
+    if (got > 0) {
+        *arr_io = arr;
+        *count_io = got;
+    } else {
+        free(arr);
+    }
+}
+
+static void str_list_write_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                const char *key, char *const *arr, size_t count) {
+    if (!arr || count == 0) return;
+    yyjson_mut_val *ja = yyjson_mut_arr(doc);
+    for (size_t i = 0; i < count; ++i) {
+        if (arr[i] && arr[i][0]) {
+            yyjson_mut_arr_add_str(doc, ja, arr[i]);
+        }
+    }
+    if (yyjson_mut_arr_size(ja) > 0) {
+        yyjson_mut_obj_add_val(doc, root, key, ja);
+    }
+}
+
+static void clear_providers(NtConfig *cfg) {
+    if (!cfg) return;
+    if (cfg->providers) {
+        for (size_t i = 0; i < cfg->provider_count; ++i) {
+            str_list_clear(&cfg->providers[i].models, &cfg->providers[i].model_count);
+        }
+        free(cfg->providers);
+        cfg->providers = NULL;
+    }
+    cfg->provider_count = 0;
+}
+
+static void clear_mcp_servers(NtConfig *cfg) {
+    if (!cfg) return;
+    free(cfg->mcp_servers);
+    cfg->mcp_servers = NULL;
+    cfg->mcp_server_count = 0;
+}
+
 void nt_config_clear_disabled_tools(NtConfig *cfg) {
     if (!cfg) return;
-    if (cfg->disabled_tools) {
-        for (size_t i = 0; i < cfg->disabled_tool_count; ++i) {
-            free(cfg->disabled_tools[i]);
-        }
-        free(cfg->disabled_tools);
-        cfg->disabled_tools = NULL;
-    }
-    cfg->disabled_tool_count = 0;
+    str_list_clear(&cfg->disabled_tools, &cfg->disabled_tool_count);
 }
 
 int nt_config_is_tool_disabled(const NtConfig *cfg, const char *tool_name) {
-    if (!cfg || !tool_name || !tool_name[0] || !cfg->disabled_tools) return 0;
-    for (size_t i = 0; i < cfg->disabled_tool_count; ++i) {
-        if (cfg->disabled_tools[i] && nt_stricmp(cfg->disabled_tools[i], tool_name) == 0) {
-            return 1;
+    return cfg ? str_list_contains(cfg->disabled_tools, cfg->disabled_tool_count, tool_name) : 0;
+}
+
+int nt_config_set_tool_disabled(NtConfig *cfg, const char *name, int disabled) {
+    return cfg ? str_list_set(&cfg->disabled_tools, &cfg->disabled_tool_count, name, disabled) : -1;
+}
+
+void nt_config_clear_disabled_mcp(NtConfig *cfg) {
+    if (!cfg) return;
+    str_list_clear(&cfg->disabled_mcp_servers, &cfg->disabled_mcp_server_count);
+}
+
+int nt_config_is_mcp_disabled(const NtConfig *cfg, const char *name) {
+    return cfg ? str_list_contains(cfg->disabled_mcp_servers, cfg->disabled_mcp_server_count, name) : 0;
+}
+
+int nt_config_set_mcp_disabled(NtConfig *cfg, const char *name, int disabled) {
+    return cfg ? str_list_set(&cfg->disabled_mcp_servers, &cfg->disabled_mcp_server_count, name, disabled) : -1;
+}
+
+void nt_config_clear_disabled_skills(NtConfig *cfg) {
+    if (!cfg) return;
+    str_list_clear(&cfg->disabled_skills, &cfg->disabled_skill_count);
+}
+
+int nt_config_is_skill_disabled(const NtConfig *cfg, const char *name) {
+    return cfg ? str_list_contains(cfg->disabled_skills, cfg->disabled_skill_count, name) : 0;
+}
+
+int nt_config_set_skill_disabled(NtConfig *cfg, const char *name, int disabled) {
+    return cfg ? str_list_set(&cfg->disabled_skills, &cfg->disabled_skill_count, name, disabled) : -1;
+}
+
+int nt_config_add_or_update_provider(NtConfig *cfg, const char *name,
+                                     const char *base_url, const char *api_key) {
+    if (!cfg || !name || !name[0]) return -1;
+    for (size_t i = 0; i < cfg->provider_count; ++i) {
+        if (nt_stricmp(cfg->providers[i].name, name) == 0) {
+            if (base_url) copy_str(cfg->providers[i].base_url, sizeof(cfg->providers[i].base_url), base_url);
+            if (api_key) copy_str(cfg->providers[i].api_key, sizeof(cfg->providers[i].api_key), api_key);
+            return 0;
         }
     }
+    NtProviderConfig *np = (NtProviderConfig *)realloc(
+        cfg->providers, (cfg->provider_count + 1) * sizeof(NtProviderConfig));
+    if (!np) return -1;
+    cfg->providers = np;
+    NtProviderConfig *p = &cfg->providers[cfg->provider_count++];
+    memset(p, 0, sizeof(*p));
+    copy_str(p->name, sizeof(p->name), name);
+    copy_str(p->base_url, sizeof(p->base_url), base_url ? base_url : "");
+    copy_str(p->api_key, sizeof(p->api_key), api_key ? api_key : "");
     return 0;
+}
+
+int nt_config_remove_provider(NtConfig *cfg, const char *name) {
+    if (!cfg || !name || !name[0]) return -1;
+    for (size_t i = 0; i < cfg->provider_count; ++i) {
+        if (nt_stricmp(cfg->providers[i].name, name) == 0) {
+            str_list_clear(&cfg->providers[i].models, &cfg->providers[i].model_count);
+            for (size_t j = i + 1; j < cfg->provider_count; ++j) {
+                cfg->providers[j - 1] = cfg->providers[j];
+            }
+            cfg->provider_count--;
+            if (cfg->provider_count == 0) {
+                free(cfg->providers);
+                cfg->providers = NULL;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int nt_config_provider_add_model(NtConfig *cfg, const char *provider_name, const char *model_id) {
+    if (!cfg || !provider_name || !provider_name[0] || !model_id || !model_id[0]) return -1;
+    for (size_t i = 0; i < cfg->provider_count; ++i) {
+        if (nt_stricmp(cfg->providers[i].name, provider_name) == 0) {
+            return str_list_set(&cfg->providers[i].models, &cfg->providers[i].model_count, model_id, 1);
+        }
+    }
+    return -1;
+}
+
+int nt_config_provider_remove_model(NtConfig *cfg, const char *provider_name, const char *model_id) {
+    if (!cfg || !provider_name || !provider_name[0] || !model_id || !model_id[0]) return -1;
+    for (size_t i = 0; i < cfg->provider_count; ++i) {
+        if (nt_stricmp(cfg->providers[i].name, provider_name) == 0) {
+            return str_list_set(&cfg->providers[i].models, &cfg->providers[i].model_count, model_id, 0);
+        }
+    }
+    return -1;
+}
+
+int nt_config_add_or_update_mcp(NtConfig *cfg, const NtMcpServerConfig *srv) {
+    if (!cfg || !srv || !srv->name[0] || !srv->url[0]) return -1;
+    for (size_t i = 0; i < cfg->mcp_server_count; ++i) {
+        if (nt_stricmp(cfg->mcp_servers[i].name, srv->name) == 0) {
+            cfg->mcp_servers[i] = *srv;
+            if (!cfg->mcp_servers[i].transport[0]) {
+                copy_str(cfg->mcp_servers[i].transport, sizeof(cfg->mcp_servers[i].transport), "auto");
+            }
+            return 0;
+        }
+    }
+    NtMcpServerConfig *nm = (NtMcpServerConfig *)realloc(
+        cfg->mcp_servers, (cfg->mcp_server_count + 1) * sizeof(NtMcpServerConfig));
+    if (!nm) return -1;
+    cfg->mcp_servers = nm;
+    NtMcpServerConfig *d = &cfg->mcp_servers[cfg->mcp_server_count++];
+    *d = *srv;
+    if (!d->transport[0]) copy_str(d->transport, sizeof(d->transport), "auto");
+    return 0;
+}
+
+int nt_config_remove_mcp(NtConfig *cfg, const char *name) {
+    if (!cfg || !name || !name[0]) return -1;
+    for (size_t i = 0; i < cfg->mcp_server_count; ++i) {
+        if (nt_stricmp(cfg->mcp_servers[i].name, name) == 0) {
+            for (size_t j = i + 1; j < cfg->mcp_server_count; ++j) {
+                cfg->mcp_servers[j - 1] = cfg->mcp_servers[j];
+            }
+            cfg->mcp_server_count--;
+            if (cfg->mcp_server_count == 0) {
+                free(cfg->mcp_servers);
+                cfg->mcp_servers = NULL;
+            }
+            return 0;
+        }
+    }
+    return -1;
 }
 
 void nt_config_free(NtConfig *cfg) {
     if (!cfg) return;
     free(cfg->extra_body_json);
     cfg->extra_body_json = NULL;
+    clear_providers(cfg);
+    clear_mcp_servers(cfg);
     nt_config_clear_disabled_tools(cfg);
+    nt_config_clear_disabled_mcp(cfg);
+    nt_config_clear_disabled_skills(cfg);
 }
 
 int nt_config_copy(NtConfig *dst, const NtConfig *src) {
@@ -87,32 +348,69 @@ int nt_config_copy(NtConfig *dst, const NtConfig *src) {
         if (!new_extra) return -1;
     }
 
-    char **new_dt = NULL;
-    size_t new_dt_count = 0;
-    if (src->disabled_tools && src->disabled_tool_count > 0) {
-        new_dt = (char **)calloc(src->disabled_tool_count, sizeof(char *));
-        if (!new_dt) {
-            free(new_extra);
-            return -1;
-        }
-        for (size_t i = 0; i < src->disabled_tool_count; ++i) {
-            new_dt[i] = nt_strdup(src->disabled_tools[i] ? src->disabled_tools[i] : "");
-            if (!new_dt[i]) {
-                for (size_t j = 0; j < i; ++j) free(new_dt[j]);
-                free(new_dt);
-                free(new_extra);
-                return -1;
+    char **new_dt = NULL, **new_dm = NULL, **new_ds = NULL;
+    size_t new_dt_c = 0, new_dm_c = 0, new_ds_c = 0;
+    NtProviderConfig *new_prov = NULL;
+    size_t new_prov_c = 0;
+    NtMcpServerConfig *new_mcp = NULL;
+    size_t new_mcp_c = 0;
+
+    if (str_list_copy(src->disabled_tools, src->disabled_tool_count, &new_dt, &new_dt_c) != 0 ||
+        str_list_copy(src->disabled_mcp_servers, src->disabled_mcp_server_count, &new_dm, &new_dm_c) != 0 ||
+        str_list_copy(src->disabled_skills, src->disabled_skill_count, &new_ds, &new_ds_c) != 0) {
+        goto fail;
+    }
+
+    if (src->providers && src->provider_count > 0) {
+        new_prov = (NtProviderConfig *)calloc(src->provider_count, sizeof(NtProviderConfig));
+        if (!new_prov) goto fail;
+        for (size_t i = 0; i < src->provider_count; ++i) {
+            copy_str(new_prov[i].name, sizeof(new_prov[i].name), src->providers[i].name);
+            copy_str(new_prov[i].base_url, sizeof(new_prov[i].base_url), src->providers[i].base_url);
+            copy_str(new_prov[i].api_key, sizeof(new_prov[i].api_key), src->providers[i].api_key);
+            if (str_list_copy(src->providers[i].models, src->providers[i].model_count,
+                              &new_prov[i].models, &new_prov[i].model_count) != 0) {
+                goto fail;
             }
+            new_prov_c = i + 1;
         }
-        new_dt_count = src->disabled_tool_count;
+    }
+
+    if (src->mcp_servers && src->mcp_server_count > 0) {
+        new_mcp = (NtMcpServerConfig *)malloc(src->mcp_server_count * sizeof(NtMcpServerConfig));
+        if (!new_mcp) goto fail;
+        memcpy(new_mcp, src->mcp_servers, src->mcp_server_count * sizeof(NtMcpServerConfig));
+        new_mcp_c = src->mcp_server_count;
     }
 
     nt_config_free(dst);
     memcpy(dst, src, sizeof(*dst));
     dst->extra_body_json = new_extra;
     dst->disabled_tools = new_dt;
-    dst->disabled_tool_count = new_dt_count;
+    dst->disabled_tool_count = new_dt_c;
+    dst->disabled_mcp_servers = new_dm;
+    dst->disabled_mcp_server_count = new_dm_c;
+    dst->disabled_skills = new_ds;
+    dst->disabled_skill_count = new_ds_c;
+    dst->providers = new_prov;
+    dst->provider_count = new_prov_c;
+    dst->mcp_servers = new_mcp;
+    dst->mcp_server_count = new_mcp_c;
     return 0;
+
+fail:
+    free(new_extra);
+    str_list_clear(&new_dt, &new_dt_c);
+    str_list_clear(&new_dm, &new_dm_c);
+    str_list_clear(&new_ds, &new_ds_c);
+    if (new_prov) {
+        for (size_t i = 0; i < new_prov_c; ++i) {
+            str_list_clear(&new_prov[i].models, &new_prov[i].model_count);
+        }
+        free(new_prov);
+    }
+    free(new_mcp);
+    return -1;
 }
 
 int nt_config_parse_mode(const char *s, NtApprovalMode *out) {
@@ -281,6 +579,63 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
             cfg->extra_body_json = extra;
         }
     }
+    if ((v = yyjson_obj_get(root, "subagent_provider")) && yyjson_is_str(v))
+        copy_str(cfg->subagent_provider, sizeof(cfg->subagent_provider), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "subagent_model")) && yyjson_is_str(v))
+        copy_str(cfg->subagent_model, sizeof(cfg->subagent_model), yyjson_get_str(v));
+
+    if ((v = yyjson_obj_get(root, "providers")) && yyjson_is_arr(v)) {
+        clear_providers(cfg);
+        yyjson_val *item;
+        size_t idx, max;
+        yyjson_arr_foreach(v, idx, max, item) {
+            if (!yyjson_is_obj(item)) continue;
+            yyjson_val *nv = yyjson_obj_get(item, "name");
+            yyjson_val *bv = yyjson_obj_get(item, "base_url");
+            yyjson_val *kv = yyjson_obj_get(item, "api_key");
+            if (!yyjson_is_str(nv) || !yyjson_get_str(nv)[0]) continue;
+            const char *pname = yyjson_get_str(nv);
+            nt_config_add_or_update_provider(cfg, pname,
+                                             yyjson_is_str(bv) ? yyjson_get_str(bv) : "",
+                                             yyjson_is_str(kv) ? yyjson_get_str(kv) : "");
+            yyjson_val *mv = yyjson_obj_get(item, "models");
+            if (mv && yyjson_is_arr(mv)) {
+                yyjson_val *mi;
+                size_t midx, mmax;
+                yyjson_arr_foreach(mv, midx, mmax, mi) {
+                    if (yyjson_is_str(mi) && yyjson_get_str(mi)[0]) {
+                        nt_config_provider_add_model(cfg, pname, yyjson_get_str(mi));
+                    }
+                }
+            }
+        }
+    }
+
+    if ((v = yyjson_obj_get(root, "mcp_servers")) && yyjson_is_arr(v)) {
+        clear_mcp_servers(cfg);
+        yyjson_val *item;
+        size_t idx, max;
+        yyjson_arr_foreach(v, idx, max, item) {
+            if (!yyjson_is_obj(item)) continue;
+            yyjson_val *nv = yyjson_obj_get(item, "name");
+            yyjson_val *uv = yyjson_obj_get(item, "url");
+            if (!yyjson_is_str(nv) || !yyjson_is_str(uv)) continue;
+            NtMcpServerConfig srv;
+            memset(&srv, 0, sizeof(srv));
+            copy_str(srv.name, sizeof(srv.name), yyjson_get_str(nv));
+            copy_str(srv.url, sizeof(srv.url), yyjson_get_str(uv));
+            yyjson_val *tv = yyjson_obj_get(item, "transport");
+            yyjson_val *ah = yyjson_obj_get(item, "auth_header");
+            yyjson_val *ap = yyjson_obj_get(item, "auth_prefix");
+            yyjson_val *ak = yyjson_obj_get(item, "api_key");
+            copy_str(srv.transport, sizeof(srv.transport),
+                     (tv && yyjson_is_str(tv) && yyjson_get_str(tv)[0]) ? yyjson_get_str(tv) : "auto");
+            if (ah && yyjson_is_str(ah)) copy_str(srv.auth_header, sizeof(srv.auth_header), yyjson_get_str(ah));
+            if (ap && yyjson_is_str(ap)) copy_str(srv.auth_prefix, sizeof(srv.auth_prefix), yyjson_get_str(ap));
+            if (ak && yyjson_is_str(ak)) copy_str(srv.api_key, sizeof(srv.api_key), yyjson_get_str(ak));
+            nt_config_add_or_update_mcp(cfg, &srv);
+        }
+    }
 
     copy_str(cfg->config_path, sizeof(cfg->config_path), path);
     yyjson_doc_free(doc);
@@ -330,33 +685,12 @@ static void apply_workspace_fields(NtConfig *cfg, yyjson_val *root) {
             cfg->extra_body_json = extra;
         }
     }
-    if ((v = yyjson_obj_get(root, "disabled_tools")) && yyjson_is_arr(v)) {
-        nt_config_clear_disabled_tools(cfg);
-        size_t n = yyjson_arr_size(v);
-        if (n > 0) {
-            char **arr = (char **)calloc(n, sizeof(char *));
-            if (arr) {
-                size_t got = 0;
-                yyjson_val *item;
-                size_t idx, max;
-                yyjson_arr_foreach(v, idx, max, item) {
-                    if (yyjson_is_str(item)) {
-                        const char *ts = yyjson_get_str(item);
-                        if (ts && ts[0]) {
-                            char *dup = nt_strdup(ts);
-                            if (dup) arr[got++] = dup;
-                        }
-                    }
-                }
-                if (got > 0) {
-                    cfg->disabled_tools = arr;
-                    cfg->disabled_tool_count = got;
-                } else {
-                    free(arr);
-                }
-            }
-        }
-    }
+    str_list_read_json(yyjson_obj_get(root, "disabled_tools"),
+                       &cfg->disabled_tools, &cfg->disabled_tool_count);
+    str_list_read_json(yyjson_obj_get(root, "disabled_mcp_servers"),
+                       &cfg->disabled_mcp_servers, &cfg->disabled_mcp_server_count);
+    str_list_read_json(yyjson_obj_get(root, "disabled_skills"),
+                       &cfg->disabled_skills, &cfg->disabled_skill_count);
 }
 
 int nt_config_load_workspace(NtConfig *cfg, const char *path, char *errbuf, size_t errlen) {
@@ -662,17 +996,9 @@ int nt_config_save_workspace(const NtConfig *cfg, const char *path, char *errbuf
         }
     }
 
-    if (cfg->disabled_tools && cfg->disabled_tool_count > 0) {
-        yyjson_mut_val *arr = yyjson_mut_arr(doc);
-        for (size_t i = 0; i < cfg->disabled_tool_count; ++i) {
-            if (cfg->disabled_tools[i] && cfg->disabled_tools[i][0]) {
-                yyjson_mut_arr_add_str(doc, arr, cfg->disabled_tools[i]);
-            }
-        }
-        if (yyjson_mut_arr_size(arr) > 0) {
-            yyjson_mut_obj_add_val(doc, root, "disabled_tools", arr);
-        }
-    }
+    str_list_write_json(doc, root, "disabled_tools", cfg->disabled_tools, cfg->disabled_tool_count);
+    str_list_write_json(doc, root, "disabled_mcp_servers", cfg->disabled_mcp_servers, cfg->disabled_mcp_server_count);
+    str_list_write_json(doc, root, "disabled_skills", cfg->disabled_skills, cfg->disabled_skill_count);
 
     size_t raw_len = 0;
     char *raw = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY_TWO_SPACES, &raw_len);
@@ -738,6 +1064,49 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
             yyjson_mut_val *ev = yyjson_val_mut_copy(doc, yyjson_doc_get_root(extra_doc));
             if (ev) yyjson_mut_obj_add_val(doc, root, "extra_body", ev);
         }
+    }
+
+    if (cfg->subagent_provider[0]) {
+        yyjson_mut_obj_add_str(doc, root, "subagent_provider", cfg->subagent_provider);
+    }
+    if (cfg->subagent_model[0]) {
+        yyjson_mut_obj_add_str(doc, root, "subagent_model", cfg->subagent_model);
+    }
+    if (cfg->providers && cfg->provider_count > 0) {
+        yyjson_mut_val *pa = yyjson_mut_arr(doc);
+        for (size_t i = 0; i < cfg->provider_count; ++i) {
+            const NtProviderConfig *p = &cfg->providers[i];
+            if (!p->name[0]) continue;
+            yyjson_mut_val *po = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, po, "name", p->name);
+            yyjson_mut_obj_add_str(doc, po, "base_url", p->base_url);
+            yyjson_mut_obj_add_str(doc, po, "api_key", p->api_key);
+            yyjson_mut_val *ma = yyjson_mut_arr(doc);
+            for (size_t j = 0; j < p->model_count; ++j) {
+                if (p->models[j] && p->models[j][0]) {
+                    yyjson_mut_arr_add_str(doc, ma, p->models[j]);
+                }
+            }
+            yyjson_mut_obj_add_val(doc, po, "models", ma);
+            yyjson_mut_arr_add_val(pa, po);
+        }
+        yyjson_mut_obj_add_val(doc, root, "providers", pa);
+    }
+    if (cfg->mcp_servers && cfg->mcp_server_count > 0) {
+        yyjson_mut_val *ma = yyjson_mut_arr(doc);
+        for (size_t i = 0; i < cfg->mcp_server_count; ++i) {
+            const NtMcpServerConfig *ms = &cfg->mcp_servers[i];
+            if (!ms->name[0] || !ms->url[0]) continue;
+            yyjson_mut_val *mo = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, mo, "name", ms->name);
+            yyjson_mut_obj_add_str(doc, mo, "url", ms->url);
+            yyjson_mut_obj_add_str(doc, mo, "transport", ms->transport[0] ? ms->transport : "auto");
+            if (ms->auth_header[0]) yyjson_mut_obj_add_str(doc, mo, "auth_header", ms->auth_header);
+            if (ms->auth_prefix[0]) yyjson_mut_obj_add_str(doc, mo, "auth_prefix", ms->auth_prefix);
+            if (ms->api_key[0]) yyjson_mut_obj_add_str(doc, mo, "api_key", ms->api_key);
+            yyjson_mut_arr_add_val(ma, mo);
+        }
+        yyjson_mut_obj_add_val(doc, root, "mcp_servers", ma);
     }
 
     size_t raw_len = 0;

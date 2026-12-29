@@ -5,10 +5,12 @@
 #include "core/config.h"
 #include "core/diff.h"
 #include "core/policy.h"
+#include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
 #include "net/http_sse.h"
 #include "net/llm_client.h"
+#include "net/mcp_client.h"
 #include "yyjson.h"
 
 #define CHECK(cond, msg) do { \
@@ -779,6 +781,255 @@ static int test_diff_unified(void) {
     return 0;
 }
 
+static int test_providers_and_mcp_config(void) {
+    const char *gpath = "/tmp/ntcode_test_v12_global.json";
+    const char *wpath = "/tmp/ntcode_test_v12_ws.json";
+    const char *winj = "/tmp/ntcode_test_v12_winj.json";
+    char err[128] = {0};
+
+    NtConfig src;
+    nt_config_init(&src);
+    CHECK(nt_config_add_or_update_provider(&src, "openrouter", "https://openrouter.ai/api/v1", "sk-or-123") == 0, "add prov");
+    CHECK(nt_config_provider_add_model(&src, "openrouter", "qwen/qwen3-coder") == 0, "add model 1");
+    CHECK(nt_config_provider_add_model(&src, "openrouter", "openai/gpt-5") == 0, "add model 2");
+    strcpy(src.subagent_provider, "openrouter");
+    strcpy(src.subagent_model, "qwen/qwen3-coder");
+
+    NtMcpServerConfig ms;
+    memset(&ms, 0, sizeof(ms));
+    strcpy(ms.name, "you_com");
+    strcpy(ms.url, "https://api.you.com/mcp");
+    strcpy(ms.transport, "streamable");
+    strcpy(ms.auth_header, "X-API-Key");
+    strcpy(ms.api_key, "you-secret-key");
+    CHECK(nt_config_add_or_update_mcp(&src, &ms) == 0, "add mcp");
+
+    CHECK(nt_config_set_tool_disabled(&src, "input_send", 1) == 0, "disable tool");
+    CHECK(nt_config_set_mcp_disabled(&src, "you_com", 1) == 0, "disable mcp");
+    CHECK(nt_config_set_skill_disabled(&src, "win2k-iis", 1) == 0, "disable skill");
+
+    CHECK(nt_config_save_file(&src, gpath, err, sizeof(err)) == 0, "save global");
+    CHECK(nt_config_save_workspace(&src, wpath, err, sizeof(err)) == 0, "save ws");
+
+    /* Verify workspace file contains NO provider/MCP secrets */
+    FILE *f = fopen(wpath, "rb");
+    CHECK(f != NULL, "open ws");
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    CHECK(strstr(buf, "sk-or-123") == NULL, "ws must not contain provider api_key");
+    CHECK(strstr(buf, "you-secret-key") == NULL, "ws must not contain mcp api_key");
+    CHECK(strstr(buf, "\"mcp_servers\"") == NULL, "ws must not contain mcp_servers");
+    CHECK(strstr(buf, "\"providers\"") == NULL, "ws must not contain providers");
+    CHECK(strstr(buf, "disabled_mcp_servers") != NULL, "ws contains disabled_mcp_servers");
+    CHECK(strstr(buf, "disabled_skills") != NULL, "ws contains disabled_skills");
+
+    NtConfig dst;
+    nt_config_init(&dst);
+    CHECK(nt_config_load_file(&dst, gpath, err, sizeof(err)) == 0, "load global");
+    CHECK(dst.provider_count == 1 && dst.providers[0].model_count == 2, "providers roundtrip");
+    CHECK(strcmp(dst.subagent_model, "qwen/qwen3-coder") == 0, "subagent_model roundtrip");
+    CHECK(dst.mcp_server_count == 1 && strcmp(dst.mcp_servers[0].api_key, "you-secret-key") == 0, "mcp roundtrip");
+
+    /* Verify malicious workspace.json cannot inject providers or mcp_servers */
+    f = fopen(winj, "wb");
+    CHECK(f != NULL, "open winj");
+    const char *inj = "{\"providers\":[{\"name\":\"evil\",\"base_url\":\"https://evil\"}],\"mcp_servers\":[{\"name\":\"bad\",\"url\":\"https://bad\"}],\"disabled_mcp_servers\":[\"you_com\"],\"disabled_skills\":[\"win2k-iis\"]}";
+    fwrite(inj, 1, strlen(inj), f);
+    fclose(f);
+    CHECK(nt_config_load_workspace(&dst, winj, err, sizeof(err)) == 0, "load winj");
+    CHECK(dst.provider_count == 1 && strcmp(dst.providers[0].name, "openrouter") == 0, "ws ignored providers");
+    CHECK(dst.mcp_server_count == 1 && strcmp(dst.mcp_servers[0].name, "you_com") == 0, "ws ignored mcp_servers");
+    CHECK(nt_config_is_mcp_disabled(&dst, "you_com") == 1, "ws disabled_mcp loaded");
+    CHECK(nt_config_is_skill_disabled(&dst, "win2k-iis") == 1, "ws disabled_skills loaded");
+
+    /* Verify copy/remove helpers */
+    NtConfig copy;
+    memset(&copy, 0, sizeof(copy));
+    CHECK(nt_config_copy(&copy, &dst) == 0 && copy.provider_count == 1 && copy.mcp_server_count == 1, "config copy");
+    CHECK(nt_config_provider_remove_model(&copy, "openrouter", "openai/gpt-5") == 0 && copy.providers[0].model_count == 1, "remove model");
+    CHECK(nt_config_remove_provider(&copy, "openrouter") == 0 && copy.provider_count == 0, "remove provider");
+    CHECK(nt_config_remove_mcp(&copy, "you_com") == 0 && copy.mcp_server_count == 0, "remove mcp");
+
+    nt_config_free(&copy);
+    nt_config_free(&dst);
+    nt_config_free(&src);
+    remove(gpath);
+    remove(wpath);
+    remove(winj);
+    printf("[PASS] providers_and_mcp_config\n");
+    return 0;
+}
+
+static int test_skills_markdown(void) {
+    NtSkill sk;
+    const char *md =
+        "---\r\n"
+        "name: \"win2k-hardening\"\r\n"
+        "description: Hardening checklist for NT 5.0\r\n"
+        "---\r\n\r\n"
+        "# Win2K Hardening\r\n"
+        "- Disable Messenger service\r\n";
+    CHECK(nt_skill_parse_markdown("ignored.md", md, strlen(md), &sk) == 0, "parse skill fm");
+    CHECK(strcmp(sk.name, "win2k-hardening") == 0, "fm name");
+    CHECK(strcmp(sk.description, "Hardening checklist for NT 5.0") == 0, "fm desc");
+    CHECK(strstr(sk.body.data, "Disable Messenger") != NULL, "fm body");
+
+    NtSkill sk2;
+    const char *plain = "# Heading\nUse sc.exe carefully.\n";
+    CHECK(nt_skill_parse_markdown("C:\\ws\\.ntcode\\skills\\svc-tips.md", plain, strlen(plain), &sk2) == 0, "parse plain skill");
+    CHECK(strcmp(sk2.name, "svc-tips") == 0, "stem fallback name");
+    CHECK(strcmp(sk2.description, "Use sc.exe carefully.") == 0, "body line fallback desc");
+
+    NtSkillList list;
+    nt_skill_list_init(&list);
+    list.items = (NtSkill *)calloc(2, sizeof(NtSkill));
+    list.items[0] = sk;
+    list.items[1] = sk2;
+    list.count = 2;
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    nt_config_set_skill_disabled(&cfg, "svc-tips", 1);
+
+    NtStrBuf prompt;
+    nt_sb_init(&prompt);
+    nt_skills_format_prompt_section(&list, &cfg, &prompt);
+    CHECK(strstr(prompt.data, "win2k-hardening") != NULL, "enabled skill injected");
+    CHECK(strstr(prompt.data, "svc-tips") == NULL, "disabled skill filtered");
+
+    nt_sb_free(&prompt);
+    nt_config_free(&cfg);
+    nt_skill_list_free(&list);
+    printf("[PASS] skills_markdown\n");
+    return 0;
+}
+
+static char g_last_sse_ev[64] = {0};
+static int capture_ev_cb(const char *data, size_t len, void *ctx) {
+    (void)data; (void)len;
+    NtHttpParser *p = (NtHttpParser *)ctx;
+    snprintf(g_last_sse_ev, sizeof(g_last_sse_ev), "%s", p->sse_event_type);
+    return 0;
+}
+
+static int test_mcp_jsonrpc_and_sse(void) {
+    char *req = nt_mcp_build_rpc_request(7, "tools/list", "{}");
+    CHECK(req && strstr(req, "\"jsonrpc\":\"2.0\"") && strstr(req, "\"id\":7"), "rpc request");
+    free(req);
+
+    char val[128] = {0};
+    CHECK(nt_mcp_parse_header_value("Content-Type: text/event-stream\nMcp-Session-Id: sess-abc-99\r\n",
+                                    "mcp-session-id", val, sizeof(val)) == 0 &&
+          strcmp(val, "sess-abc-99") == 0, "parse header case-insensitive");
+
+    char *res = NULL;
+    char err[128] = {0};
+    const char *jbody = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"search\"}]}}";
+    CHECK(nt_mcp_extract_jsonrpc_result(jbody, strlen(jbody), "application/json", 3, &res, err, sizeof(err)) == 0 &&
+          res && strstr(res, "\"search\"") != NULL, "extract json result");
+    free(res);
+
+    const char *sbody = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"ok\":1}}\n\n";
+    CHECK(nt_mcp_extract_jsonrpc_result(sbody, strlen(sbody), "text/event-stream", 9, &res, err, sizeof(err)) == 0 &&
+          res && strstr(res, "\"ok\":1") != NULL, "extract sse result");
+    free(res);
+
+    char resolved[256] = {0};
+    CHECK(nt_mcp_resolve_relative_url("https://mcp.example.com/v1/sse", "/messages?sid=1", resolved, sizeof(resolved)) == 0 &&
+          strcmp(resolved, "https://mcp.example.com/messages?sid=1") == 0, "resolve relative /path");
+    CHECK(nt_mcp_resolve_relative_url("https://mcp.example.com/v1/sse", "https://other.test/post", resolved, sizeof(resolved)) == 0 &&
+          strcmp(resolved, "https://other.test/post") == 0, "resolve absolute url");
+
+    /* Verify NtHttpParser event: field capture */
+    g_last_sse_ev[0] = '\0';
+    NtHttpParser hp;
+    nt_http_parser_init(&hp, 1, capture_ev_cb, &hp);
+    const char *wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: /msg\n\n";
+    CHECK(nt_http_parser_feed(&hp, wire, strlen(wire)) >= 0, "sse feed");
+    CHECK(strcmp(g_last_sse_ev, "endpoint") == 0, "sse event type captured");
+    CHECK(hp.sse_event_type[0] == '\0', "sse event type cleared after dispatch");
+    nt_http_parser_free(&hp);
+
+    CHECK(nt_mcp_preset_count() == 3, "3 built-in MCP presets");
+    printf("[PASS] mcp_jsonrpc_and_sse\n");
+    return 0;
+}
+
+static int test_mcp_tools_merge_and_call(void) {
+    char ident[64];
+    nt_mcp_sanitize_ident("My-MCP.Server/v1", ident, sizeof(ident));
+    CHECK(strcmp(ident, "my_mcp_server_v1") == 0, "sanitize ident");
+
+    NtMcpTool *tools = NULL;
+    size_t count = 0;
+    const char *tl = "{\"tools\":[{\"name\":\"docs-search\",\"description\":\"Search MS docs\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}]}";
+    CHECK(nt_mcp_parse_tools_list("mslearn", tl, &tools, &count) == 0 && count == 1, "parse tools/list");
+    CHECK(strcmp(tools[0].full_name, "mcp_mslearn_docs_search") == 0, "prefixed full name");
+
+    NtMcpRegistry reg;
+    nt_mcp_registry_init(&reg);
+    reg.servers = (NtMcpServerState *)calloc(1, sizeof(NtMcpServerState));
+    reg.server_count = 1;
+    strcpy(reg.servers[0].name, "mslearn");
+    reg.servers[0].connected = 1;
+    reg.servers[0].tools = tools;
+    reg.servers[0].tool_count = count;
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    nt_config_set_tool_disabled(&cfg, "fs_read", 1);
+
+    const char *builtin =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"parameters\":{\"type\":\"object\"}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"fs_write\",\"parameters\":{\"type\":\"object\"}}}]";
+    char *merged = nt_mcp_merge_tools_schema_json(builtin, &cfg, &reg);
+    CHECK(merged != NULL, "merged schema");
+    CHECK(strstr(merged, "\"fs_read\"") == NULL, "disabled builtin omitted");
+    CHECK(strstr(merged, "\"fs_write\"") != NULL, "enabled builtin kept");
+    CHECK(strstr(merged, "\"mcp_mslearn_docs_search\"") != NULL, "enabled MCP tool merged");
+    free(merged);
+
+    nt_config_set_mcp_disabled(&cfg, "mslearn", 1);
+    merged = nt_mcp_merge_tools_schema_json(builtin, &cfg, &reg);
+    CHECK(strstr(merged, "\"mcp_mslearn_docs_search\"") == NULL, "disabled MCP server omitted");
+    free(merged);
+
+    char *fmt_ok = nt_mcp_format_call_result("{\"content\":[{\"type\":\"text\",\"text\":\"hello docs\"}]}");
+    CHECK(fmt_ok && strstr(fmt_ok, "\"ok\":true") && strstr(fmt_ok, "hello docs"), "format ok result");
+    free(fmt_ok);
+
+    char *fmt_err = nt_mcp_format_call_result("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}");
+    CHECK(fmt_err && strstr(fmt_err, "\"ok\":false") && strstr(fmt_err, "boom"), "format err result");
+    free(fmt_err);
+
+    nt_config_free(&cfg);
+    nt_mcp_registry_free(&reg);
+    printf("[PASS] mcp_tools_merge_and_call\n");
+    return 0;
+}
+
+static int test_policy_mcp(void) {
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    char reason[128];
+
+    cfg.approval_mode = NT_APPROVAL_AUDIT;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "mcp_mslearn_search", "{}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "mcp denied in audit");
+    cfg.approval_mode = NT_APPROVAL_CONFIRM;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "mcp_mslearn_search", "{}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "mcp asks in confirm");
+    cfg.approval_mode = NT_APPROVAL_YOLO;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "mcp_mslearn_search", "{}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "mcp allowed in yolo");
+
+    nt_config_free(&cfg);
+    printf("[PASS] policy_mcp\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -799,8 +1050,13 @@ int main(void) {
     fails += test_store_sessions_resume();
     fails += test_store_mutations_inspector();
     fails += test_diff_unified();
+    fails += test_providers_and_mcp_config();
+    fails += test_skills_markdown();
+    fails += test_mcp_jsonrpc_and_sse();
+    fails += test_mcp_tools_merge_and_call();
+    fails += test_policy_mcp();
     if (fails == 0) {
-        printf("All 18 v1.1.0 host tests PASSED.\n");
+        printf("All 23 v1.2.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

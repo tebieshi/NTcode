@@ -290,8 +290,26 @@ static const char *const TOOLS_SCHEMA_JSON =
 "  }"
 "]";
 
+static const char *const BUILTIN_TOOL_NAMES[] = {
+    "fs_read", "fs_edit", "fs_write", "fs_glob", "fs_grep",
+    "proc_exec",
+    "reg_query", "reg_write", "svc_manage", "sys_inspect",
+    "com_inspect", "com_eval",
+    "win32_ui", "a11y_tree",
+    "screen_capture", "input_send"
+};
+
 const char *nt_tools_schema_json(void) {
     return TOOLS_SCHEMA_JSON;
+}
+
+const char *const *nt_tools_builtin_names(size_t *count_out) {
+    if (count_out) *count_out = sizeof(BUILTIN_TOOL_NAMES) / sizeof(BUILTIN_TOOL_NAMES[0]);
+    return BUILTIN_TOOL_NAMES;
+}
+
+char *nt_tools_build_merged_schema_json(const NtConfig *cfg, const NtMcpRegistry *mcp) {
+    return nt_mcp_merge_tools_schema_json(TOOLS_SCHEMA_JSON, cfg, mcp);
 }
 
 char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_json) {

@@ -5,8 +5,10 @@
 #include <stdint.h>
 
 #include "core/config.h"
+#include "core/skills.h"
 #include "core/store.h"
 #include "net/llm_client.h"
+#include "net/mcp_client.h"
 #include "platform/console_ui.h"
 #include "platform/os_caps.h"
 
@@ -53,6 +55,11 @@ int nt_session_compact(NtAgentSession *s);
 
 void nt_session_clear(NtAgentSession *s);
 void nt_session_sync_base_cfg(NtAgentSession *s);
+void nt_session_refresh_system_prompt(NtAgentSession *s);
+void nt_session_reload_skills(NtAgentSession *s);
+int  nt_session_refresh_mcp(NtAgentSession *s, const char *server_name);
+NtMcpRegistry *nt_session_mcp(NtAgentSession *s);
+const NtSkillList *nt_session_skills(const NtAgentSession *s);
 int  nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, size_t errlen);
 void nt_session_set_thinking(NtAgentSession *s, int show);
 int  nt_session_get_thinking(const NtAgentSession *s);

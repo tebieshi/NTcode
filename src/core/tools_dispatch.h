@@ -1,8 +1,10 @@
 #ifndef NTCODE_TOOLS_DISPATCH_H
 #define NTCODE_TOOLS_DISPATCH_H
 
+#include "core/config.h"
 #include "core/store.h"
 #include "core/strbuf.h"
+#include "net/mcp_client.h"
 #include "platform/os_caps.h"
 
 #ifdef __cplusplus
@@ -21,6 +23,12 @@ typedef struct NtToolExecCtx {
 
 /* OpenAI function-calling tools JSON array covering all 16 built-in tools. */
 const char *nt_tools_schema_json(void);
+
+/* Canonical list of all 16 built-in tool names. */
+const char *const *nt_tools_builtin_names(size_t *count_out);
+
+/* Build merged tools JSON array filtering disabled built-in tools & adding enabled MCP tools. */
+char *nt_tools_build_merged_schema_json(const NtConfig *cfg, const NtMcpRegistry *mcp);
 
 /* Execute a tool call by name and return heap-allocated JSON result string. */
 char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_json);

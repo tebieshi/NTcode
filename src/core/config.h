@@ -20,6 +20,23 @@ typedef enum NtApprovalMode {
     NT_APPROVAL_YOLO = 2
 } NtApprovalMode;
 
+typedef struct NtProviderConfig {
+    char name[64];
+    char base_url[256];
+    char api_key[256];
+    char **models;
+    size_t model_count;
+} NtProviderConfig;
+
+typedef struct NtMcpServerConfig {
+    char name[64];
+    char url[256];
+    char transport[16];   /* "auto", "streamable", or "sse" */
+    char auth_header[64]; /* e.g. "Authorization", "X-API-Key", or "" */
+    char auth_prefix[32]; /* e.g. "Bearer " or "" */
+    char api_key[256];    /* Global config ONLY */
+} NtMcpServerConfig;
+
 typedef struct NtConfig {
     char base_url[256];
     char api_key[256];
@@ -49,15 +66,48 @@ typedef struct NtConfig {
     char config_path[780];
     char workspace_config_path[780];
 
+    /* Global-only (never loaded from or saved to .ntcode\workspace.json) */
+    NtProviderConfig *providers;
+    size_t provider_count;
+    char subagent_provider[64];
+    char subagent_model[128];
+    NtMcpServerConfig *mcp_servers;
+    size_t mcp_server_count;
+
+    /* Workspace-overridable toggle lists */
     char **disabled_tools;
     size_t disabled_tool_count;
+    char **disabled_mcp_servers;
+    size_t disabled_mcp_server_count;
+    char **disabled_skills;
+    size_t disabled_skill_count;
 } NtConfig;
 
 void nt_config_init(NtConfig *cfg);
 void nt_config_free(NtConfig *cfg);
 int  nt_config_copy(NtConfig *dst, const NtConfig *src);
+
 void nt_config_clear_disabled_tools(NtConfig *cfg);
 int  nt_config_is_tool_disabled(const NtConfig *cfg, const char *tool_name);
+int  nt_config_set_tool_disabled(NtConfig *cfg, const char *name, int disabled);
+
+void nt_config_clear_disabled_mcp(NtConfig *cfg);
+int  nt_config_is_mcp_disabled(const NtConfig *cfg, const char *name);
+int  nt_config_set_mcp_disabled(NtConfig *cfg, const char *name, int disabled);
+
+void nt_config_clear_disabled_skills(NtConfig *cfg);
+int  nt_config_is_skill_disabled(const NtConfig *cfg, const char *name);
+int  nt_config_set_skill_disabled(NtConfig *cfg, const char *name, int disabled);
+
+int  nt_config_add_or_update_provider(NtConfig *cfg, const char *name,
+                                      const char *base_url, const char *api_key);
+int  nt_config_remove_provider(NtConfig *cfg, const char *name);
+int  nt_config_provider_add_model(NtConfig *cfg, const char *provider_name, const char *model_id);
+int  nt_config_provider_remove_model(NtConfig *cfg, const char *provider_name, const char *model_id);
+
+int  nt_config_add_or_update_mcp(NtConfig *cfg, const NtMcpServerConfig *srv);
+int  nt_config_remove_mcp(NtConfig *cfg, const char *name);
+
 void nt_config_apply_env_overrides(NtConfig *cfg);
 
 /* Load JSON config file into cfg (fields absent from JSON are left unchanged). */

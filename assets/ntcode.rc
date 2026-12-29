@@ -1,10 +1,18 @@
 #include <winver.h>
 
 101 ICON "ntcode.ico"
+102 ICON "ico_providers.ico"
+103 ICON "ico_model.ico"
+104 ICON "ico_model_agent.ico"
+105 ICON "ico_model_sub.ico"
+106 ICON "ico_tools.ico"
+107 ICON "ico_mcp.ico"
+108 ICON "ico_skills.ico"
+109 ICON "ico_item.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,1,0,0
- PRODUCTVERSION 1,1,0,0
+ FILEVERSION 1,2,0,0
+ PRODUCTVERSION 1,2,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,12 +25,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "tebieshi\0"
             VALUE "FileDescription",  "NTcode - Native AI coding & legacy Windows automation harness\0"
-            VALUE "FileVersion",      "1.1.0.0\0"
+            VALUE "FileVersion",      "1.2.0.0\0"
             VALUE "InternalName",     "ntcode\0"
             VALUE "LegalCopyright",   "Copyright (c) 2026 tebieshi\0"
             VALUE "OriginalFilename", "ntcode.exe\0"
             VALUE "ProductName",      "NTcode\0"
-            VALUE "ProductVersion",   "1.1.0\0"
+            VALUE "ProductVersion",   "1.2.0\0"
         END
     END
     BLOCK "VarFileInfo"

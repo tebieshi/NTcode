@@ -227,10 +227,116 @@ def write_ico(path: str, grids: list[list[int]]) -> None:
             f.write(dib)
 
 
+def build_cat_providers() -> list[list[int]]:
+    g = make_grid(16, 16)
+    # Classic Win2K server rack / cloud node
+    draw_rect(g, 2, 2, 13, 6, 1)
+    draw_rect(g, 2, 9, 13, 13, 1)
+    for x in range(2, 14):
+        g[2][x] = 2; g[6][x] = 4
+        g[9][x] = 2; g[13][x] = 4
+    draw_rect(g, 3, 3, 12, 5, 5)
+    draw_rect(g, 3, 10, 12, 12, 5)
+    draw_pixel(g, 4, 4, 9); draw_pixel(g, 6, 4, 8)
+    draw_pixel(g, 4, 11, 9); draw_pixel(g, 6, 11, 8)
+    draw_pixel(g, 7, 7, 4); draw_pixel(g, 8, 7, 4)
+    draw_pixel(g, 7, 8, 4); draw_pixel(g, 8, 8, 4)
+    return g
+
+
+def build_cat_model(accent: int) -> list[list[int]]:
+    g = make_grid(16, 16)
+    # Tiny chip / spark icon
+    for x in (5, 7, 9, 11):
+        draw_pixel(g, x, 2, 3); draw_pixel(g, x, 13, 3)
+    for y in (5, 7, 9, 11):
+        draw_pixel(g, 2, y, 3); draw_pixel(g, 13, y, 3)
+    draw_rect(g, 3, 3, 12, 12, 11)
+    draw_rect(g, 4, 4, 11, 11, 7)
+    draw_rect(g, 6, 6, 9, 9, accent)
+    draw_pixel(g, 6, 6, 2)
+    return g
+
+
+def build_cat_tools() -> list[list[int]]:
+    g = make_grid(16, 16)
+    # Crisp classic wrench/tool box
+    draw_rect(g, 2, 5, 13, 13, 1)
+    for x in range(2, 14):
+        g[5][x] = 2; g[13][x] = 4
+    for y in range(5, 14):
+        g[y][2] = 2; g[y][13] = 4
+    draw_rect(g, 5, 2, 10, 4, 11)
+    draw_rect(g, 6, 3, 9, 4, 1)
+    draw_rect(g, 3, 8, 12, 8, 3)
+    draw_rect(g, 7, 7, 8, 9, 8)
+    return g
+
+
+def build_cat_mcp() -> list[list[int]]:
+    g = make_grid(16, 16)
+    # Globe / remote network link
+    draw_rect(g, 4, 2, 11, 13, 6)
+    draw_rect(g, 2, 4, 13, 11, 6)
+    for x in range(4, 12):
+        g[2][x] = 5; g[13][x] = 5
+    for y in range(4, 12):
+        g[y][2] = 5; g[y][13] = 5
+    for x in range(3, 13):
+        g[7][x] = 8
+    for y in range(3, 13):
+        g[y][7] = 8
+    draw_pixel(g, 5, 4, 2); draw_pixel(g, 6, 4, 2)
+    draw_pixel(g, 10, 10, 9); draw_pixel(g, 11, 10, 9)
+    return g
+
+
+def build_cat_skills() -> list[list[int]]:
+    g = make_grid(16, 16)
+    # Crisp Win2K document / playbook page
+    draw_rect(g, 3, 1, 12, 14, 2)
+    for x in range(3, 13):
+        g[1][x] = 11; g[14][x] = 4
+    for y in range(1, 15):
+        g[y][3] = 11; g[y][12] = 4
+    draw_rect(g, 10, 1, 12, 3, 1)
+    draw_rect(g, 5, 4, 9, 4, 5)
+    draw_rect(g, 5, 6, 10, 6, 3)
+    draw_rect(g, 5, 8, 10, 8, 3)
+    draw_rect(g, 5, 10, 8, 10, 9)
+    draw_rect(g, 5, 12, 9, 12, 3)
+    return g
+
+
+def build_cat_item() -> list[list[int]]:
+    g = make_grid(16, 16)
+    draw_rect(g, 4, 4, 11, 11, 11)
+    draw_rect(g, 5, 5, 10, 10, 1)
+    draw_rect(g, 6, 6, 9, 9, 6)
+    draw_pixel(g, 6, 6, 2)
+    return g
+
+
 def main() -> None:
-    out_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "ntcode.ico")
+    assets_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+    out_path = os.path.join(assets_dir, "ntcode.ico")
     write_ico(out_path, [build_icon_32(), build_icon_16()])
     print(f"Wrote {out_path} ({os.path.getsize(out_path)} bytes)")
+
+    extras = [
+        ("ico_providers.ico", build_cat_providers()),
+        ("ico_model.ico", build_cat_model(6)),       # neutral blue
+        ("ico_model_agent.ico", build_cat_model(9)), # phosphor green (active Agent)
+        ("ico_model_sub.ico", build_cat_model(8)),   # bright cyan (Sub-agent)
+        ("ico_tools.ico", build_cat_tools()),
+        ("ico_mcp.ico", build_cat_mcp()),
+        ("ico_skills.ico", build_cat_skills()),
+        ("ico_item.ico", build_cat_item()),
+    ]
+    for fname, grid in extras:
+        p = os.path.join(assets_dir, fname)
+        write_ico(p, [grid])
+        print(f"Wrote {p} ({os.path.getsize(p)} bytes)")
 
 
 if __name__ == "__main__":

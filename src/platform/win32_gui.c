@@ -16,8 +16,11 @@
 
 #include "core/agent_loop.h"
 #include "core/diff.h"
+#include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
+#include "core/tools_dispatch.h"
+#include "net/mcp_client.h"
 #include "platform/install_helper.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
@@ -38,6 +41,9 @@
 #define NTCODE_SETTINGS_CLASS  L"NTcodeSettingsDlg"
 #define NTCODE_SESSIONS_CLASS  L"NTcodeSessionsDlg"
 #define NTCODE_INSPECTOR_CLASS L"NTcodeInspectorDlg"
+#define NTCODE_PROVIDER_CLASS  L"NTcodeProviderDlg"
+#define NTCODE_MCP_CLASS       L"NTcodeMcpDlg"
+#define NTCODE_PROMPT_CLASS    L"NTcodePromptDlg"
 #define NTCODE_WIZARD_CLASS    L"NTcodeSetupWizard"
 
 /* Custom messages */
@@ -49,9 +55,18 @@
 #define WM_APP_TURN_DONE  (WM_APP + 6)
 #define WM_APP_TRAY       (WM_APP + 7)
 #define WM_APP_CWD        (WM_APP + 8)
+#define WM_APP_CAP_CHECK  (WM_APP + 9)
 
-#define NTCODE_TRAY_ID    1
-#define IDI_NTCODE        101
+#define NTCODE_TRAY_ID     1
+#define IDI_NTCODE         101
+#define IDI_CAP_PROVIDERS  102
+#define IDI_CAP_MODEL      103
+#define IDI_CAP_MODEL_AGT  104
+#define IDI_CAP_MODEL_SUB  105
+#define IDI_CAP_TOOLS      106
+#define IDI_CAP_MCP        107
+#define IDI_CAP_SKILLS     108
+#define IDI_CAP_ITEM       109
 
 /* Control & menu IDs */
 enum {
@@ -72,6 +87,9 @@ enum {
     ID_LBL_PROMPT,
     ID_SPLITTER,
     ID_BTN_OPEN_WS,
+    ID_HSPLITTER,
+    ID_LBL_CAPS,
+    ID_CAP_TREE,
 
     /* Menu commands */
     IDM_FILE_OPEN_WORKSPACE = 2000,
@@ -142,7 +160,32 @@ enum {
     ID_INSP_RESTORE,
     ID_INSP_UNDO_TURN,
     ID_INSP_REFRESH,
-    ID_INSP_CLOSE
+    ID_INSP_CLOSE,
+
+    /* Provider / MCP / Prompt dialog controls */
+    ID_PRV_NAME = 3501,
+    ID_PRV_URL,
+    ID_PRV_KEY,
+    ID_PRV_SHOW_KEY,
+    ID_PRV_MODEL,
+    ID_PRV_OK,
+    ID_PRV_CANCEL,
+
+    ID_MCP_PRESET = 3601,
+    ID_MCP_NAME,
+    ID_MCP_URL,
+    ID_MCP_TRANSPORT,
+    ID_MCP_AUTH_HDR,
+    ID_MCP_AUTH_PFX,
+    ID_MCP_KEY,
+    ID_MCP_SHOW_KEY,
+    ID_MCP_CONNECT,
+    ID_MCP_OK,
+    ID_MCP_CANCEL,
+
+    ID_PMT_EDIT = 3701,
+    ID_PMT_OK,
+    ID_PMT_CANCEL
 };
 
 typedef struct ApprovalReq {
@@ -196,14 +239,21 @@ typedef struct GuiState {
     int icon_big_owned;
     int icon_sm_owned;
     HCURSOR cur_split;
+    HCURSOR cur_hsplit;
+    HIMAGELIST h_cap_iml;
 
     int side_w;
+    int ws_pane_h;
     int dragging_split;
+    int dragging_hsplit;
     int show_token_lines;
 
     HWND h_lbl_ws;
     HWND h_btn_open_ws;
     HWND h_tree;
+    HWND h_hsplit;
+    HWND h_lbl_caps;
+    HWND h_cap_tree;
     HWND h_lbl_mode;
     HWND h_mode_combo;
     HWND h_btn_undo;
@@ -1664,7 +1714,7 @@ static void show_inspector_dialog(GuiState *g) {
                                dlg_style, 0, 0, win_w, win_h, g->hwnd, NULL, g->hinst, &is);
     if (!dlg) return;
 
-    HWND h_lbl = CreateWindowExW(0, L"STATIC", L"Recorded file & Registry mutations (newest first):",
+    HWND h_lbl = CreateWindowExW(0, L"STATIC", L"Recorded file && Registry mutations (newest first):",
                                  WS_CHILD | WS_VISIBLE, 12, 11, 360, 16, dlg, NULL, g->hinst, NULL);
     SendMessageW(h_lbl, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
@@ -1765,6 +1815,1068 @@ static void save_workspace_config_action(GuiState *g) {
         wchar_t *we = nt_utf8_to_utf16(err[0] ? err : "Failed to save workspace config.");
         MessageBoxW(g->hwnd, we ? we : L"Save failed.", L"NTcode Workspace Config", MB_OK | MB_ICONERROR);
         free(we);
+    }
+}
+
+/* --- Capabilities SysTreeView32 (Providers & Models, Tools, MCP Servers, Skills) --- */
+
+enum {
+    CAP_CAT_PROVIDERS = 1,
+    CAP_PROVIDER,
+    CAP_MODEL,
+    CAP_CAT_TOOLS,
+    CAP_TOOL,
+    CAP_CAT_MCP,
+    CAP_MCP_SERVER,
+    CAP_MCP_TOOL,
+    CAP_CAT_SKILLS,
+    CAP_SKILL
+};
+
+enum {
+    IC_PROVIDERS = 0,
+    IC_MODEL,
+    IC_MODEL_AGENT,
+    IC_MODEL_SUB,
+    IC_TOOLS,
+    IC_MCP,
+    IC_SKILLS,
+    IC_ITEM
+};
+
+typedef struct CapNodeData {
+    int kind;
+    char name[128];   /* tool/mcp/skill/provider name, or model id */
+    char parent[64];  /* provider name for CAP_MODEL, server name for CAP_MCP_TOOL */
+    char path[780];   /* file path for CAP_SKILL */
+    int is_workspace; /* 1 for workspace skill */
+} CapNodeData;
+
+static void save_global_config_quiet(GuiState *g) {
+    if (!g || !g->cfg) return;
+    char gpath[MAX_PATH * 3];
+    const char *path = NULL;
+    if (g->cfg->config_path[0]) {
+        path = g->cfg->config_path;
+    } else if (nt_install_get_global_config_path(gpath, sizeof(gpath)) == 0) {
+        path = gpath;
+    } else {
+        path = "ntcode.json";
+    }
+    char err[256] = {0};
+    if (nt_config_save_file(g->cfg, path, err, sizeof(err)) == 0) {
+        snprintf(g->cfg->config_path, sizeof(g->cfg->config_path), "%s", path);
+    } else if (err[0]) {
+        append_transcript_line(g, NT_COL_RED, err);
+    }
+}
+
+static void save_workspace_config_quiet(GuiState *g) {
+    if (!g || !g->cfg) return;
+    const char *ws_path = ".ntcode\\workspace.json";
+    char err[256] = {0};
+    if (nt_config_save_workspace(g->cfg, ws_path, err, sizeof(err)) == 0) {
+        snprintf(g->cfg->workspace_config_path, sizeof(g->cfg->workspace_config_path), "%s", ws_path);
+    } else if (err[0]) {
+        append_transcript_line(g, NT_COL_RED, err);
+    }
+}
+
+static void launch_notepad_file(GuiState *g, const char *path) {
+    if (!g || !path || !path[0]) return;
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) return;
+    wchar_t cmd[900];
+    _snwprintf(cmd, 899, L"notepad.exe \"%s\"", wp);
+    cmd[899] = L'\0';
+    free(wp);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        append_transcript_line(g, NT_COL_RED, "[ERROR] failed to launch notepad.exe");
+    }
+}
+
+/* --- Reusable single-field prompt dialog --- */
+
+typedef struct PromptDlgState {
+    HWND h_edit;
+    int ok;
+    int done;
+    char value[256];
+} PromptDlgState;
+
+static LRESULT CALLBACK prompt_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    PromptDlgState *ps = (PromptDlgState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!ps) break;
+            int id = LOWORD(wp);
+            if (id == ID_PMT_OK) {
+                char *v = get_window_utf8(ps->h_edit);
+                if (v) {
+                    snprintf(ps->value, sizeof(ps->value), "%s", v);
+                    free(v);
+                }
+                ps->ok = 1;
+                ps->done = 1;
+                return 0;
+            }
+            if (id == ID_PMT_CANCEL || id == IDCANCEL) {
+                ps->done = 1;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (ps) ps->done = 1;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int show_prompt_dialog(GuiState *g, const wchar_t *title, const wchar_t *label,
+                              const char *initial, char *out, size_t out_len) {
+    if (!g || !out || out_len == 0) return 0;
+    out[0] = '\0';
+    PromptDlgState ps;
+    memset(&ps, 0, sizeof(ps));
+
+    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 380, 108 };
+    AdjustWindowRectEx(&wr, st, FALSE, ex);
+    int ww = wr.right - wr.left;
+    int wh = wr.bottom - wr.top;
+
+    HWND dlg = CreateWindowExW(ex, NTCODE_PROMPT_CLASS, title, st, 0, 0, ww, wh,
+                               g->hwnd, NULL, g->hinst, &ps);
+    if (!dlg) return 0;
+
+    HWND hl = CreateWindowExW(0, L"STATIC", label, WS_CHILD | WS_VISIBLE,
+                              14, 14, 352, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    ps.h_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                14, 34, 352, 22, dlg, (HMENU)(intptr_t)ID_PMT_EDIT, g->hinst, NULL);
+    SendMessageW(ps.h_edit, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (initial && initial[0]) set_window_utf8(ps.h_edit, initial);
+
+    HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&OK",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 198, 68, 78, 26, dlg, (HMENU)(intptr_t)ID_PMT_OK, g->hinst, NULL);
+    HWND hb_cn = CreateWindowExW(0, L"BUTTON", L"&Cancel",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                 286, 68, 80, 26, dlg, (HMENU)(intptr_t)ID_PMT_CANCEL, g->hinst, NULL);
+    SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_cn, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    center_on_owner(dlg, g->hwnd, ww, wh);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(ps.h_edit);
+
+    MSG msg;
+    while (!ps.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) { PostQuitMessage((int)msg.wParam); break; }
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { ps.done = 1; break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+
+    if (ps.ok) {
+        size_t n = strlen(ps.value);
+        if (n >= out_len) n = out_len - 1;
+        memcpy(out, ps.value, n);
+        out[n] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+/* --- Add/Edit Provider dialog --- */
+
+typedef struct ProviderDlgState {
+    HWND h_name;
+    HWND h_url;
+    HWND h_key;
+    HWND h_show;
+    HWND h_model;
+    int is_edit;
+    int ok;
+    int done;
+    char name[64];
+    char url[256];
+    char key[256];
+    char model[128];
+} ProviderDlgState;
+
+static LRESULT CALLBACK provider_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ProviderDlgState *ps = (ProviderDlgState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!ps) break;
+            int id = LOWORD(wp);
+            if (id == ID_PRV_SHOW_KEY) {
+                int show = (SendMessageW(ps->h_show, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                SendMessageW(ps->h_key, EM_SETPASSWORDCHAR, (WPARAM)(show ? 0 : L'*'), 0);
+                InvalidateRect(ps->h_key, NULL, TRUE);
+                return 0;
+            }
+            if (id == ID_PRV_OK) {
+                char *n = get_window_utf8(ps->h_name);
+                char *u = get_window_utf8(ps->h_url);
+                char *k = get_window_utf8(ps->h_key);
+                char *m = ps->h_model ? get_window_utf8(ps->h_model) : NULL;
+                if (n) { snprintf(ps->name, sizeof(ps->name), "%s", n); free(n); }
+                if (u) { snprintf(ps->url, sizeof(ps->url), "%s", u); free(u); }
+                if (k) { snprintf(ps->key, sizeof(ps->key), "%s", k); free(k); }
+                if (m) { snprintf(ps->model, sizeof(ps->model), "%s", m); free(m); }
+                if (!ps->name[0] || !ps->url[0]) {
+                    MessageBoxW(hwnd, L"Provider Name and Base URL are required.", L"NTcode Provider", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                ps->ok = 1;
+                ps->done = 1;
+                return 0;
+            }
+            if (id == ID_PRV_CANCEL || id == IDCANCEL) { ps->done = 1; return 0; }
+            break;
+        }
+        case WM_CLOSE:
+            if (ps) ps->done = 1;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int show_provider_dialog(GuiState *g, const NtProviderConfig *existing) {
+    if (!g) return 0;
+    ProviderDlgState ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.is_edit = existing ? 1 : 0;
+
+    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 446, existing ? 160 : 190 };
+    AdjustWindowRectEx(&wr, st, FALSE, ex);
+    int ww = wr.right - wr.left;
+    int wh = wr.bottom - wr.top;
+
+    HWND dlg = CreateWindowExW(ex, NTCODE_PROVIDER_CLASS,
+                               existing ? L"NTcode - Edit Provider" : L"NTcode - Add Provider",
+                               st, 0, 0, ww, wh, g->hwnd, NULL, g->hinst, &ps);
+    if (!dlg) return 0;
+
+    int y = 14;
+    HWND hl;
+    hl = CreateWindowExW(0, L"STATIC", L"Name:", WS_CHILD | WS_VISIBLE, 14, y + 3, 86, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ps.h_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (existing ? ES_READONLY : 0),
+                                104, y, 326, 22, dlg, (HMENU)(intptr_t)ID_PRV_NAME, g->hinst, NULL);
+    SendMessageW(ps.h_name, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ps.h_name, existing->name);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Base URL:", WS_CHILD | WS_VISIBLE, 14, y + 3, 86, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ps.h_url = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                               104, y, 326, 22, dlg, (HMENU)(intptr_t)ID_PRV_URL, g->hinst, NULL);
+    SendMessageW(ps.h_url, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ps.h_url, existing ? existing->base_url : "https://openrouter.ai/api/v1");
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"API Key:", WS_CHILD | WS_VISIBLE, 14, y + 3, 86, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ps.h_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                               104, y, 266, 22, dlg, (HMENU)(intptr_t)ID_PRV_KEY, g->hinst, NULL);
+    SendMessageW(ps.h_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ps.h_key, existing->api_key);
+    ps.h_show = CreateWindowExW(0, L"BUTTON", L"Show",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                378, y + 2, 54, 18, dlg, (HMENU)(intptr_t)ID_PRV_SHOW_KEY, g->hinst, NULL);
+    SendMessageW(ps.h_show, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    y += 30;
+
+    if (!existing) {
+        hl = CreateWindowExW(0, L"STATIC", L"Initial Model:", WS_CHILD | WS_VISIBLE, 14, y + 3, 86, 16, dlg, NULL, g->hinst, NULL);
+        SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+        ps.h_model = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                     104, y, 326, 22, dlg, (HMENU)(intptr_t)ID_PRV_MODEL, g->hinst, NULL);
+        SendMessageW(ps.h_model, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+        y += 32;
+    } else {
+        y += 6;
+    }
+
+    HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&Save",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 260, y, 80, 26, dlg, (HMENU)(intptr_t)ID_PRV_OK, g->hinst, NULL);
+    HWND hb_cn = CreateWindowExW(0, L"BUTTON", L"&Cancel",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                 350, y, 80, 26, dlg, (HMENU)(intptr_t)ID_PRV_CANCEL, g->hinst, NULL);
+    SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_cn, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    center_on_owner(dlg, g->hwnd, ww, wh);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(existing ? ps.h_url : ps.h_name);
+
+    MSG msg;
+    while (!ps.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) { PostQuitMessage((int)msg.wParam); break; }
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { ps.done = 1; break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+
+    if (ps.ok) {
+        nt_config_add_or_update_provider(g->cfg, ps.name, ps.url, ps.key);
+        if (ps.model[0]) {
+            nt_config_provider_add_model(g->cfg, ps.name, ps.model);
+        }
+        save_global_config_quiet(g);
+        if (g->session) nt_session_sync_base_cfg(g->session);
+        return 1;
+    }
+    return 0;
+}
+
+/* --- Add/Edit Remote Hosted MCP Server dialog --- */
+
+typedef struct McpDlgState {
+    HWND h_preset;
+    HWND h_name;
+    HWND h_url;
+    HWND h_transport;
+    HWND h_auth_hdr;
+    HWND h_auth_pfx;
+    HWND h_key;
+    HWND h_show;
+    HWND h_connect;
+    int is_edit;
+    int connect_now;
+    int ok;
+    int done;
+    NtMcpServerConfig srv;
+} McpDlgState;
+
+static LRESULT CALLBACK mcp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    McpDlgState *ms = (McpDlgState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!ms) break;
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+            if (id == ID_MCP_PRESET && code == CBN_SELCHANGE && ms->h_preset) {
+                int sel = (int)SendMessageW(ms->h_preset, CB_GETCURSEL, 0, 0);
+                if (sel >= 1) {
+                    const NtMcpPreset *pr = nt_mcp_preset_get((size_t)(sel - 1));
+                    if (pr) {
+                        set_window_utf8(ms->h_name, pr->name);
+                        set_window_utf8(ms->h_url, pr->url);
+                        set_window_utf8(ms->h_auth_hdr, pr->auth_header);
+                        set_window_utf8(ms->h_auth_pfx, pr->auth_prefix);
+                        int tsel = 0;
+                        if (strcmp(pr->transport, "streamable") == 0) tsel = 1;
+                        else if (strcmp(pr->transport, "sse") == 0) tsel = 2;
+                        SendMessageW(ms->h_transport, CB_SETCURSEL, (WPARAM)tsel, 0);
+                    }
+                }
+                return 0;
+            }
+            if (id == ID_MCP_SHOW_KEY) {
+                int show = (SendMessageW(ms->h_show, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                SendMessageW(ms->h_key, EM_SETPASSWORDCHAR, (WPARAM)(show ? 0 : L'*'), 0);
+                InvalidateRect(ms->h_key, NULL, TRUE);
+                return 0;
+            }
+            if (id == ID_MCP_OK) {
+                memset(&ms->srv, 0, sizeof(ms->srv));
+                char *n = get_window_utf8(ms->h_name);
+                char *u = get_window_utf8(ms->h_url);
+                char *ah = get_window_utf8(ms->h_auth_hdr);
+                char *ap = get_window_utf8(ms->h_auth_pfx);
+                char *k = get_window_utf8(ms->h_key);
+                if (n) { snprintf(ms->srv.name, sizeof(ms->srv.name), "%s", n); free(n); }
+                if (u) { snprintf(ms->srv.url, sizeof(ms->srv.url), "%s", u); free(u); }
+                if (ah) { snprintf(ms->srv.auth_header, sizeof(ms->srv.auth_header), "%s", ah); free(ah); }
+                if (ap) { snprintf(ms->srv.auth_prefix, sizeof(ms->srv.auth_prefix), "%s", ap); free(ap); }
+                if (k) { snprintf(ms->srv.api_key, sizeof(ms->srv.api_key), "%s", k); free(k); }
+                int tsel = (int)SendMessageW(ms->h_transport, CB_GETCURSEL, 0, 0);
+                snprintf(ms->srv.transport, sizeof(ms->srv.transport), "%s",
+                         tsel == 1 ? "streamable" : (tsel == 2 ? "sse" : "auto"));
+                ms->connect_now = (SendMessageW(ms->h_connect, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+                if (!ms->srv.name[0] || !ms->srv.url[0]) {
+                    MessageBoxW(hwnd, L"Server Name and URL are required.", L"NTcode MCP", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                ms->ok = 1;
+                ms->done = 1;
+                return 0;
+            }
+            if (id == ID_MCP_CANCEL || id == IDCANCEL) { ms->done = 1; return 0; }
+            break;
+        }
+        case WM_CLOSE:
+            if (ms) ms->done = 1;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int show_mcp_dialog(GuiState *g, const NtMcpServerConfig *existing,
+                           char *connect_name_out, size_t connect_name_len) {
+    if (connect_name_out && connect_name_len) connect_name_out[0] = '\0';
+    if (!g) return 0;
+    McpDlgState ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.is_edit = existing ? 1 : 0;
+
+    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 468, existing ? 256 : 288 };
+    AdjustWindowRectEx(&wr, st, FALSE, ex);
+    int ww = wr.right - wr.left;
+    int wh = wr.bottom - wr.top;
+
+    HWND dlg = CreateWindowExW(ex, NTCODE_MCP_CLASS,
+                               existing ? L"NTcode - Edit Remote MCP Server" : L"NTcode - Add Remote MCP Server",
+                               st, 0, 0, ww, wh, g->hwnd, NULL, g->hinst, &ms);
+    if (!dlg) return 0;
+
+    int y = 14;
+    HWND hl;
+    if (!existing) {
+        hl = CreateWindowExW(0, L"STATIC", L"Preset:", WS_CHILD | WS_VISIBLE, 14, y + 3, 92, 16, dlg, NULL, g->hinst, NULL);
+        SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+        ms.h_preset = CreateWindowExW(0, L"COMBOBOX", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                      110, y, 344, 140, dlg, (HMENU)(intptr_t)ID_MCP_PRESET, g->hinst, NULL);
+        SendMessageW(ms.h_preset, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+        SendMessageW(ms.h_preset, CB_ADDSTRING, 0, (LPARAM)L"Custom Remote MCP");
+        for (size_t i = 0; i < nt_mcp_preset_count(); ++i) {
+            const NtMcpPreset *pr = nt_mcp_preset_get(i);
+            wchar_t *wl = nt_utf8_to_utf16(pr->label);
+            SendMessageW(ms.h_preset, CB_ADDSTRING, 0, (LPARAM)(wl ? wl : L"Preset"));
+            free(wl);
+        }
+        SendMessageW(ms.h_preset, CB_SETCURSEL, 0, 0);
+        y += 32;
+    }
+
+    hl = CreateWindowExW(0, L"STATIC", L"Name:", WS_CHILD | WS_VISIBLE, 14, y + 3, 92, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ms.h_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | (existing ? ES_READONLY : 0),
+                                110, y, 344, 22, dlg, (HMENU)(intptr_t)ID_MCP_NAME, g->hinst, NULL);
+    SendMessageW(ms.h_name, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ms.h_name, existing->name);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Server URL:", WS_CHILD | WS_VISIBLE, 14, y + 3, 92, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ms.h_url = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                               110, y, 344, 22, dlg, (HMENU)(intptr_t)ID_MCP_URL, g->hinst, NULL);
+    SendMessageW(ms.h_url, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ms.h_url, existing->url);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Transport:", WS_CHILD | WS_VISIBLE, 14, y + 3, 92, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ms.h_transport = CreateWindowExW(0, L"COMBOBOX", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                     110, y, 160, 120, dlg, (HMENU)(intptr_t)ID_MCP_TRANSPORT, g->hinst, NULL);
+    SendMessageW(ms.h_transport, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ms.h_transport, CB_ADDSTRING, 0, (LPARAM)L"auto (try streamable)");
+    SendMessageW(ms.h_transport, CB_ADDSTRING, 0, (LPARAM)L"streamable (HTTP)");
+    SendMessageW(ms.h_transport, CB_ADDSTRING, 0, (LPARAM)L"sse (legacy HTTP+SSE)");
+    int tsel = 0;
+    if (existing && nt_stricmp(existing->transport, "streamable") == 0) tsel = 1;
+    else if (existing && nt_stricmp(existing->transport, "sse") == 0) tsel = 2;
+    SendMessageW(ms.h_transport, CB_SETCURSEL, (WPARAM)tsel, 0);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"Auth Header:", WS_CHILD | WS_VISIBLE, 14, y + 3, 92, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ms.h_auth_hdr = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                    110, y, 150, 22, dlg, (HMENU)(intptr_t)ID_MCP_AUTH_HDR, g->hinst, NULL);
+    SendMessageW(ms.h_auth_hdr, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ms.h_auth_hdr, existing->auth_header);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Prefix:", WS_CHILD | WS_VISIBLE, 272, y + 3, 44, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ms.h_auth_pfx = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                    320, y, 134, 22, dlg, (HMENU)(intptr_t)ID_MCP_AUTH_PFX, g->hinst, NULL);
+    SendMessageW(ms.h_auth_pfx, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ms.h_auth_pfx, existing->auth_prefix);
+    y += 30;
+
+    hl = CreateWindowExW(0, L"STATIC", L"API Key:", WS_CHILD | WS_VISIBLE, 14, y + 3, 92, 16, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ms.h_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                               110, y, 284, 22, dlg, (HMENU)(intptr_t)ID_MCP_KEY, g->hinst, NULL);
+    SendMessageW(ms.h_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (existing) set_window_utf8(ms.h_key, existing->api_key);
+    ms.h_show = CreateWindowExW(0, L"BUTTON", L"Show",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                402, y + 2, 52, 18, dlg, (HMENU)(intptr_t)ID_MCP_SHOW_KEY, g->hinst, NULL);
+    SendMessageW(ms.h_show, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    y += 30;
+
+    ms.h_connect = CreateWindowExW(0, L"BUTTON", L"Connect and discover tools immediately after saving",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                   110, y, 344, 20, dlg, (HMENU)(intptr_t)ID_MCP_CONNECT, g->hinst, NULL);
+    SendMessageW(ms.h_connect, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ms.h_connect, BM_SETCHECK, BST_CHECKED, 0);
+    y += 34;
+
+    HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&Save",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                 284, y, 80, 26, dlg, (HMENU)(intptr_t)ID_MCP_OK, g->hinst, NULL);
+    HWND hb_cn = CreateWindowExW(0, L"BUTTON", L"&Cancel",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                 374, y, 80, 26, dlg, (HMENU)(intptr_t)ID_MCP_CANCEL, g->hinst, NULL);
+    SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_cn, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    center_on_owner(dlg, g->hwnd, ww, wh);
+    EnableWindow(g->hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(existing ? ms.h_url : ms.h_preset);
+
+    MSG msg;
+    while (!ms.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) { PostQuitMessage((int)msg.wParam); break; }
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { ms.done = 1; break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g->hwnd, TRUE);
+    SetActiveWindow(g->hwnd);
+    DestroyWindow(dlg);
+
+    if (ms.ok) {
+        nt_config_add_or_update_mcp(g->cfg, &ms.srv);
+        save_global_config_quiet(g);
+        if (g->session) nt_session_sync_base_cfg(g->session);
+        if (ms.connect_now && connect_name_out && connect_name_len) {
+            snprintf(connect_name_out, connect_name_len, "%s", ms.srv.name);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static HTREEITEM cap_insert_node(HWND h_tree, HTREEITEM parent, const char *label,
+                                 int icon_idx, int has_checkbox, int checked,
+                                 int bold, CapNodeData *data) {
+    wchar_t *wl = nt_utf8_to_utf16(label ? label : "");
+    if (!wl) { free(data); return NULL; }
+
+    TVINSERTSTRUCTW tvi;
+    memset(&tvi, 0, sizeof(tvi));
+    tvi.hParent = parent;
+    tvi.hInsertAfter = TVI_LAST;
+    tvi.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_STATE;
+    tvi.item.pszText = wl;
+    tvi.item.iImage = icon_idx;
+    tvi.item.iSelectedImage = icon_idx;
+    tvi.item.lParam = (LPARAM)(intptr_t)data;
+    tvi.item.stateMask = TVIS_STATEIMAGEMASK | (bold ? TVIS_BOLD : 0);
+    tvi.item.state = has_checkbox
+        ? INDEXTOSTATEIMAGEMASK(checked ? 2 : 1)
+        : INDEXTOSTATEIMAGEMASK(0);
+    if (bold) tvi.item.state |= TVIS_BOLD;
+
+    HTREEITEM h = (HTREEITEM)SendMessageW(h_tree, TVM_INSERTITEMW, 0, (LPARAM)&tvi);
+    free(wl);
+    if (!h) free(data);
+    return h;
+}
+
+static void refresh_capabilities_tree(GuiState *g) {
+    if (!g || !g->h_cap_tree || !g->cfg) return;
+
+    /* Preserve expanded state of the 4 top-level categories across refreshes. */
+    int exp_prov = 1, exp_tools = 0, exp_mcp = 1, exp_skills = 1;
+    HTREEITEM h_cur = (HTREEITEM)SendMessageW(g->h_cap_tree, TVM_GETNEXTITEM, TVGN_ROOT, 0);
+    while (h_cur) {
+        TVITEMW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.mask = TVIF_PARAM | TVIF_STATE;
+        ti.hItem = h_cur;
+        if (SendMessageW(g->h_cap_tree, TVM_GETITEMW, 0, (LPARAM)&ti) && ti.lParam) {
+            CapNodeData *nd = (CapNodeData *)(intptr_t)ti.lParam;
+            int is_exp = (ti.state & TVIS_EXPANDED) ? 1 : 0;
+            if (nd->kind == CAP_CAT_PROVIDERS) exp_prov = is_exp;
+            else if (nd->kind == CAP_CAT_TOOLS) exp_tools = is_exp;
+            else if (nd->kind == CAP_CAT_MCP) exp_mcp = is_exp;
+            else if (nd->kind == CAP_CAT_SKILLS) exp_skills = is_exp;
+        }
+        h_cur = (HTREEITEM)SendMessageW(g->h_cap_tree, TVM_GETNEXTITEM, TVGN_NEXT, (LPARAM)h_cur);
+    }
+
+    SendMessageW(g->h_cap_tree, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g->h_cap_tree, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT);
+
+    /* 1. Providers & Models */
+    CapNodeData *dp = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+    if (dp) dp->kind = CAP_CAT_PROVIDERS;
+    HTREEITEM hp_root = cap_insert_node(g->h_cap_tree, TVI_ROOT, "Providers & Models",
+                                        IC_PROVIDERS, 0, 0, 1, dp);
+    if (hp_root) {
+        if (g->cfg->provider_count == 0) {
+            CapNodeData *dd = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+            if (dd) dd->kind = CAP_CAT_PROVIDERS;
+            HTREEITEM h_act = cap_insert_node(g->h_cap_tree, hp_root, "(Active Endpoint)",
+                                              IC_PROVIDERS, 0, 0, 0, dd);
+            if (h_act && g->cfg->model[0]) {
+                char ml[192];
+                snprintf(ml, sizeof(ml), "%s [Agent]", g->cfg->model);
+                CapNodeData *dm = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+                if (dm) { dm->kind = CAP_MODEL; snprintf(dm->name, sizeof(dm->name), "%s", g->cfg->model); }
+                cap_insert_node(g->h_cap_tree, h_act, ml, IC_MODEL_AGENT, 0, 0, 1, dm);
+                SendMessageW(g->h_cap_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)h_act);
+            }
+        } else {
+            for (size_t i = 0; i < g->cfg->provider_count; ++i) {
+                const NtProviderConfig *p = &g->cfg->providers[i];
+                CapNodeData *dn = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+                if (dn) {
+                    dn->kind = CAP_PROVIDER;
+                    snprintf(dn->name, sizeof(dn->name), "%s", p->name);
+                }
+                HTREEITEM h_p = cap_insert_node(g->h_cap_tree, hp_root, p->name, IC_PROVIDERS, 0, 0, 0, dn);
+                if (!h_p) continue;
+                int any_active = 0;
+                for (size_t j = 0; j < p->model_count; ++j) {
+                    const char *mid = p->models[j];
+                    int is_agent = (nt_stricmp(g->cfg->base_url, p->base_url) == 0 &&
+                                    nt_stricmp(g->cfg->model, mid) == 0);
+                    int is_sub = (nt_stricmp(g->cfg->subagent_provider, p->name) == 0 &&
+                                  nt_stricmp(g->cfg->subagent_model, mid) == 0);
+                    if (is_agent || is_sub) any_active = 1;
+                    char ml[200];
+                    if (is_agent && is_sub) snprintf(ml, sizeof(ml), "%s [Agent, Sub]", mid);
+                    else if (is_agent) snprintf(ml, sizeof(ml), "%s [Agent]", mid);
+                    else if (is_sub) snprintf(ml, sizeof(ml), "%s [Sub]", mid);
+                    else snprintf(ml, sizeof(ml), "%s", mid);
+                    int ic = is_agent ? IC_MODEL_AGENT : (is_sub ? IC_MODEL_SUB : IC_MODEL);
+                    CapNodeData *dm = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+                    if (dm) {
+                        dm->kind = CAP_MODEL;
+                        snprintf(dm->name, sizeof(dm->name), "%s", mid);
+                        snprintf(dm->parent, sizeof(dm->parent), "%s", p->name);
+                    }
+                    cap_insert_node(g->h_cap_tree, h_p, ml, ic, 0, 0, is_agent, dm);
+                }
+                if (any_active || g->cfg->provider_count == 1) {
+                    SendMessageW(g->h_cap_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)h_p);
+                }
+            }
+        }
+        if (exp_prov) SendMessageW(g->h_cap_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)hp_root);
+    }
+
+    /* 2. Built-in Tools */
+    size_t bt_count = 0;
+    const char *const *bt_names = nt_tools_builtin_names(&bt_count);
+    size_t bt_enabled = 0;
+    for (size_t i = 0; i < bt_count; ++i) {
+        if (!nt_config_is_tool_disabled(g->cfg, bt_names[i])) ++bt_enabled;
+    }
+    char tlbl[64];
+    snprintf(tlbl, sizeof(tlbl), "Tools (%lu/%lu)", (unsigned long)bt_enabled, (unsigned long)bt_count);
+    CapNodeData *dt = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+    if (dt) dt->kind = CAP_CAT_TOOLS;
+    HTREEITEM ht_root = cap_insert_node(g->h_cap_tree, TVI_ROOT, tlbl, IC_TOOLS, 0, 0, 1, dt);
+    if (ht_root) {
+        for (size_t i = 0; i < bt_count; ++i) {
+            int enabled = !nt_config_is_tool_disabled(g->cfg, bt_names[i]);
+            CapNodeData *dn = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+            if (dn) {
+                dn->kind = CAP_TOOL;
+                snprintf(dn->name, sizeof(dn->name), "%s", bt_names[i]);
+            }
+            cap_insert_node(g->h_cap_tree, ht_root, bt_names[i], IC_ITEM, 1, enabled, 0, dn);
+        }
+        if (exp_tools) SendMessageW(g->h_cap_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)ht_root);
+    }
+
+    /* 3. Remote Hosted MCP Servers */
+    char mlbl[64];
+    snprintf(mlbl, sizeof(mlbl), "MCP Servers (%lu)", (unsigned long)g->cfg->mcp_server_count);
+    CapNodeData *dmcp = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+    if (dmcp) dmcp->kind = CAP_CAT_MCP;
+    HTREEITEM hm_root = cap_insert_node(g->h_cap_tree, TVI_ROOT, mlbl, IC_MCP, 0, 0, 1, dmcp);
+    if (hm_root) {
+        NtMcpRegistry *reg = g->session ? nt_session_mcp(g->session) : NULL;
+        for (size_t i = 0; i < g->cfg->mcp_server_count; ++i) {
+            const NtMcpServerConfig *ms = &g->cfg->mcp_servers[i];
+            const NtMcpServerState *st = reg ? nt_mcp_registry_find(reg, ms->name) : NULL;
+            int enabled = !nt_config_is_mcp_disabled(g->cfg, ms->name);
+            char slbl[160];
+            if (st && st->connected == 1) {
+                snprintf(slbl, sizeof(slbl), "%s (%lu tools)", ms->name, (unsigned long)st->tool_count);
+            } else if (st && st->connected == -1) {
+                snprintf(slbl, sizeof(slbl), "%s (error)", ms->name);
+            } else {
+                snprintf(slbl, sizeof(slbl), "%s (idle)", ms->name);
+            }
+            CapNodeData *dn = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+            if (dn) {
+                dn->kind = CAP_MCP_SERVER;
+                snprintf(dn->name, sizeof(dn->name), "%s", ms->name);
+            }
+            HTREEITEM h_s = cap_insert_node(g->h_cap_tree, hm_root, slbl, IC_MCP, 1, enabled, 0, dn);
+            if (h_s && st && st->connected == 1) {
+                for (size_t j = 0; j < st->tool_count; ++j) {
+                    CapNodeData *td = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+                    if (td) {
+                        td->kind = CAP_MCP_TOOL;
+                        snprintf(td->name, sizeof(td->name), "%s", st->tools[j].orig_name);
+                        snprintf(td->parent, sizeof(td->parent), "%s", ms->name);
+                    }
+                    cap_insert_node(g->h_cap_tree, h_s, st->tools[j].orig_name, IC_ITEM, 0, 0, 0, td);
+                }
+            }
+        }
+        if (exp_mcp) SendMessageW(g->h_cap_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)hm_root);
+    }
+
+    /* 4. Agent Skills */
+    const NtSkillList *skills = g->session ? nt_session_skills(g->session) : NULL;
+    char slbl[64];
+    snprintf(slbl, sizeof(slbl), "Skills (%lu)", (unsigned long)(skills ? skills->count : 0));
+    CapNodeData *dsk = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+    if (dsk) dsk->kind = CAP_CAT_SKILLS;
+    HTREEITEM hs_root = cap_insert_node(g->h_cap_tree, TVI_ROOT, slbl, IC_SKILLS, 0, 0, 1, dsk);
+    if (hs_root && skills) {
+        for (size_t i = 0; i < skills->count; ++i) {
+            const NtSkill *sk = &skills->items[i];
+            int enabled = !nt_config_is_skill_disabled(g->cfg, sk->name);
+            char item_lbl[112];
+            snprintf(item_lbl, sizeof(item_lbl), "%s [%s]", sk->name, sk->is_workspace ? "ws" : "global");
+            CapNodeData *dn = (CapNodeData *)calloc(1, sizeof(CapNodeData));
+            if (dn) {
+                dn->kind = CAP_SKILL;
+                snprintf(dn->name, sizeof(dn->name), "%s", sk->name);
+                snprintf(dn->path, sizeof(dn->path), "%s", sk->path);
+                dn->is_workspace = sk->is_workspace;
+            }
+            cap_insert_node(g->h_cap_tree, hs_root, item_lbl, IC_SKILLS, 1, enabled, 0, dn);
+        }
+        if (exp_skills) SendMessageW(g->h_cap_tree, TVM_EXPAND, TVE_EXPAND, (LPARAM)hs_root);
+    }
+
+    SendMessageW(g->h_cap_tree, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g->h_cap_tree, NULL, TRUE);
+}
+
+static void cap_apply_model_for_agent(GuiState *g, const char *provider_name, const char *model_id) {
+    if (!g || g->is_busy || !model_id || !model_id[0]) return;
+    if (provider_name && provider_name[0]) {
+        for (size_t i = 0; i < g->cfg->provider_count; ++i) {
+            if (nt_stricmp(g->cfg->providers[i].name, provider_name) == 0) {
+                snprintf(g->cfg->base_url, sizeof(g->cfg->base_url), "%s", g->cfg->providers[i].base_url);
+                snprintf(g->cfg->api_key, sizeof(g->cfg->api_key), "%s", g->cfg->providers[i].api_key);
+                g->cfg->api_key_from_env = 0;
+                break;
+            }
+        }
+    }
+    snprintf(g->cfg->model, sizeof(g->cfg->model), "%s", model_id);
+    if (g->session) nt_session_sync_base_cfg(g->session);
+    save_global_config_quiet(g);
+    sync_mode_ui(g);
+    refresh_capabilities_tree(g);
+    char msg[220];
+    snprintf(msg, sizeof(msg), "Agent model: %s%s%s",
+             (provider_name && provider_name[0]) ? provider_name : "",
+             (provider_name && provider_name[0]) ? " / " : "",
+             model_id);
+    append_transcript_line(g, NT_COL_GREEN, msg);
+}
+
+static void cap_handle_check(GuiState *g, HTREEITEM h_item) {
+    if (!g || !g->h_cap_tree || !h_item || g->is_busy) return;
+    TVITEMW ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.mask = TVIF_PARAM | TVIF_STATE;
+    ti.hItem = h_item;
+    if (!SendMessageW(g->h_cap_tree, TVM_GETITEMW, 0, (LPARAM)&ti) || !ti.lParam) return;
+    CapNodeData *nd = (CapNodeData *)(intptr_t)ti.lParam;
+    int checked = (((ti.state >> 12) & 0xF) == 2);
+
+    if (nd->kind == CAP_TOOL) {
+        nt_config_set_tool_disabled(g->cfg, nd->name, !checked);
+        save_workspace_config_quiet(g);
+        refresh_capabilities_tree(g);
+    } else if (nd->kind == CAP_MCP_SERVER) {
+        nt_config_set_mcp_disabled(g->cfg, nd->name, !checked);
+        save_workspace_config_quiet(g);
+        refresh_capabilities_tree(g);
+    } else if (nd->kind == CAP_SKILL) {
+        nt_config_set_skill_disabled(g->cfg, nd->name, !checked);
+        save_workspace_config_quiet(g);
+        if (g->session) nt_session_refresh_system_prompt(g->session);
+        refresh_capabilities_tree(g);
+    }
+}
+
+static void on_cap_tree_rclick(GuiState *g) {
+    if (!g || !g->h_cap_tree || g->is_busy) return;
+    DWORD mp = GetMessagePos();
+    POINT pt = { (int)(short)LOWORD(mp), (int)(short)HIWORD(mp) };
+    POINT cpt = pt;
+    ScreenToClient(g->h_cap_tree, &cpt);
+
+    TVHITTESTINFO ht;
+    memset(&ht, 0, sizeof(ht));
+    ht.pt = cpt;
+    HTREEITEM h_hit = (HTREEITEM)SendMessageW(g->h_cap_tree, TVM_HITTEST, 0, (LPARAM)&ht);
+    if (!h_hit) return;
+    SendMessageW(g->h_cap_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h_hit);
+
+    TVITEMW ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.mask = TVIF_PARAM;
+    ti.hItem = h_hit;
+    if (!SendMessageW(g->h_cap_tree, TVM_GETITEMW, 0, (LPARAM)&ti) || !ti.lParam) return;
+    CapNodeData nd = *(CapNodeData *)(intptr_t)ti.lParam; /* copy safely before menu actions mutate tree */
+
+    HMENU pm = CreatePopupMenu();
+    if (!pm) return;
+    switch (nd.kind) {
+        case CAP_CAT_PROVIDERS:
+            AppendMenuW(pm, MF_STRING, 1, L"&Add Provider...");
+            break;
+        case CAP_PROVIDER:
+            AppendMenuW(pm, MF_STRING, 1, L"Add &Model...");
+            AppendMenuW(pm, MF_STRING, 2, L"&Edit Provider...");
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(pm, MF_STRING, 3, L"&Remove Provider");
+            break;
+        case CAP_MODEL:
+            AppendMenuW(pm, MF_STRING, 1, L"Use for &Agent");
+            if (nd.parent[0]) {
+                AppendMenuW(pm, MF_STRING, 2, L"Use for &Sub-agent(s)");
+                AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(pm, MF_STRING, 3, L"&Remove Model");
+            }
+            break;
+        case CAP_CAT_TOOLS:
+            AppendMenuW(pm, MF_STRING, 1, L"&Enable All Tools");
+            AppendMenuW(pm, MF_STRING, 2, L"&Save Workspace Overrides");
+            break;
+        case CAP_CAT_MCP:
+            AppendMenuW(pm, MF_STRING, 1, L"&Add MCP Server...");
+            AppendMenuW(pm, MF_STRING, 2, L"&Connect / Refresh All");
+            break;
+        case CAP_MCP_SERVER:
+            AppendMenuW(pm, MF_STRING, 1, L"&Connect / Refresh");
+            AppendMenuW(pm, MF_STRING, 2, L"&Edit Server...");
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(pm, MF_STRING, 3, L"&Remove Server");
+            break;
+        case CAP_CAT_SKILLS:
+            AppendMenuW(pm, MF_STRING, 1, L"&New Workspace Skill...");
+            AppendMenuW(pm, MF_STRING, 2, L"&Reload Skills");
+            break;
+        case CAP_SKILL:
+            AppendMenuW(pm, MF_STRING, 1, L"&Open in Notepad");
+            AppendMenuW(pm, MF_STRING, 2, L"&Reload Skills");
+            if (nd.is_workspace) {
+                AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(pm, MF_STRING, 3, L"Remo&ve Skill");
+            }
+            break;
+        default:
+            DestroyMenu(pm);
+            return;
+    }
+
+    SetForegroundWindow(g->hwnd);
+    UINT cmd = (UINT)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g->hwnd, NULL);
+    PostMessageW(g->hwnd, WM_NULL, 0, 0);
+    DestroyMenu(pm);
+    if (cmd == 0) return;
+
+    if (nd.kind == CAP_CAT_PROVIDERS && cmd == 1) {
+        if (show_provider_dialog(g, NULL)) refresh_capabilities_tree(g);
+    } else if (nd.kind == CAP_PROVIDER) {
+        if (cmd == 1) {
+            char mid[128] = {0};
+            if (show_prompt_dialog(g, L"NTcode - Add Model", L"Model ID (e.g. qwen/qwen3-coder):", "", mid, sizeof(mid)) && mid[0]) {
+                nt_config_provider_add_model(g->cfg, nd.name, mid);
+                save_global_config_quiet(g);
+                if (g->session) nt_session_sync_base_cfg(g->session);
+                refresh_capabilities_tree(g);
+            }
+        } else if (cmd == 2) {
+            for (size_t i = 0; i < g->cfg->provider_count; ++i) {
+                if (nt_stricmp(g->cfg->providers[i].name, nd.name) == 0) {
+                    if (show_provider_dialog(g, &g->cfg->providers[i])) refresh_capabilities_tree(g);
+                    break;
+                }
+            }
+        } else if (cmd == 3) {
+            nt_config_remove_provider(g->cfg, nd.name);
+            save_global_config_quiet(g);
+            if (g->session) nt_session_sync_base_cfg(g->session);
+            refresh_capabilities_tree(g);
+        }
+    } else if (nd.kind == CAP_MODEL) {
+        if (cmd == 1) {
+            cap_apply_model_for_agent(g, nd.parent, nd.name);
+        } else if (cmd == 2) {
+            snprintf(g->cfg->subagent_provider, sizeof(g->cfg->subagent_provider), "%s", nd.parent);
+            snprintf(g->cfg->subagent_model, sizeof(g->cfg->subagent_model), "%s", nd.name);
+            save_global_config_quiet(g);
+            if (g->session) nt_session_sync_base_cfg(g->session);
+            refresh_capabilities_tree(g);
+            char msg[220];
+            snprintf(msg, sizeof(msg), "Sub-agent model: %s / %s", nd.parent, nd.name);
+            append_transcript_line(g, NT_COL_GREEN, msg);
+        } else if (cmd == 3) {
+            nt_config_provider_remove_model(g->cfg, nd.parent, nd.name);
+            save_global_config_quiet(g);
+            if (g->session) nt_session_sync_base_cfg(g->session);
+            refresh_capabilities_tree(g);
+        }
+    } else if (nd.kind == CAP_CAT_TOOLS) {
+        if (cmd == 1) {
+            nt_config_clear_disabled_tools(g->cfg);
+            save_workspace_config_quiet(g);
+            refresh_capabilities_tree(g);
+        } else if (cmd == 2) {
+            save_workspace_config_action(g);
+        }
+    } else if (nd.kind == CAP_CAT_MCP) {
+        if (cmd == 1) {
+            char conn_name[64] = {0};
+            if (show_mcp_dialog(g, NULL, conn_name, sizeof(conn_name))) {
+                refresh_capabilities_tree(g);
+                if (conn_name[0]) {
+                    char scmd[128];
+                    snprintf(scmd, sizeof(scmd), "/mcp refresh %s", conn_name);
+                    start_worker(g, scmd, 1);
+                }
+            }
+        } else if (cmd == 2) {
+            start_worker(g, "/mcp refresh", 1);
+        }
+    } else if (nd.kind == CAP_MCP_SERVER) {
+        if (cmd == 1) {
+            char scmd[160];
+            snprintf(scmd, sizeof(scmd), "/mcp refresh %s", nd.name);
+            start_worker(g, scmd, 1);
+        } else if (cmd == 2) {
+            for (size_t i = 0; i < g->cfg->mcp_server_count; ++i) {
+                if (nt_stricmp(g->cfg->mcp_servers[i].name, nd.name) == 0) {
+                    char conn_name[64] = {0};
+                    if (show_mcp_dialog(g, &g->cfg->mcp_servers[i], conn_name, sizeof(conn_name))) {
+                        refresh_capabilities_tree(g);
+                        if (conn_name[0]) {
+                            char scmd[128];
+                            snprintf(scmd, sizeof(scmd), "/mcp refresh %s", conn_name);
+                            start_worker(g, scmd, 1);
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if (cmd == 3) {
+            nt_config_remove_mcp(g->cfg, nd.name);
+            save_global_config_quiet(g);
+            if (g->session) nt_session_sync_base_cfg(g->session);
+            refresh_capabilities_tree(g);
+        }
+    } else if (nd.kind == CAP_CAT_SKILLS) {
+        if (cmd == 1) {
+            char sname[64] = {0};
+            if (show_prompt_dialog(g, L"NTcode - New Workspace Skill", L"Skill name (e.g. win2k-iis):", "", sname, sizeof(sname)) && sname[0]) {
+                char out_path[780] = {0};
+                char err[256] = {0};
+                if (nt_skills_create_workspace_starter(nt_session_cwd(g->session), sname,
+                                                       out_path, sizeof(out_path), err, sizeof(err)) == 0) {
+                    nt_session_reload_skills(g->session);
+                    refresh_capabilities_tree(g);
+                    refresh_workspace_tree(g);
+                    launch_notepad_file(g, out_path);
+                } else {
+                    append_transcript_line(g, NT_COL_RED, err[0] ? err : "[ERROR] failed to create skill");
+                }
+            }
+        } else if (cmd == 2) {
+            if (g->session) nt_session_reload_skills(g->session);
+            refresh_capabilities_tree(g);
+        }
+    } else if (nd.kind == CAP_SKILL) {
+        if (cmd == 1) {
+            launch_notepad_file(g, nd.path);
+        } else if (cmd == 2) {
+            if (g->session) nt_session_reload_skills(g->session);
+            refresh_capabilities_tree(g);
+        } else if (cmd == 3 && nd.is_workspace) {
+            nt_fs_delete_raw(nd.path);
+            if (g->session) nt_session_reload_skills(g->session);
+            refresh_capabilities_tree(g);
+            refresh_workspace_tree(g);
+        }
     }
 }
 
@@ -1895,6 +3007,7 @@ static void pick_and_switch_workspace(GuiState *g) {
         append_transcript_line(g, NT_COL_CYAN, msg);
         sync_mode_ui(g);
         refresh_workspace_tree(g);
+        refresh_capabilities_tree(g);
         update_title(g);
     } else {
         append_transcript_line(g, NT_COL_RED, err[0] ? err : "[ERROR] failed to open workspace folder");
@@ -2008,10 +3121,30 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     int bottom_row1_y = bottom_row2_y - 6 - btn_h;
     int mode_y = bottom_row1_y - 8 - 22;
     int tree_y = pad + 21;
-    int tree_h = mode_y - 8 - tree_y;
-    if (tree_h < 60) tree_h = 60;
+    int avail_side_h = mode_y - 8 - tree_y;
+    if (avail_side_h < 140) avail_side_h = 140;
 
-    MoveWindow(g->h_tree, pad, tree_y, side_w, tree_h, TRUE);
+    /* Split left sidebar: Workspace tree (top) + draggable horizontal splitter + Capabilities tree (bottom) */
+    int hsplit_gap = 6;
+    int cap_hdr_h = 18;
+    int ws_h = g->ws_pane_h;
+    if (ws_h <= 0) ws_h = (avail_side_h * 45) / 100;
+    int max_ws_h = avail_side_h - hsplit_gap - cap_hdr_h - 68;
+    if (max_ws_h < 64) max_ws_h = 64;
+    if (ws_h < 64) ws_h = 64;
+    if (ws_h > max_ws_h) ws_h = max_ws_h;
+
+    int hsplit_y = tree_y + ws_h + 2;
+    int cap_lbl_y = tree_y + ws_h + hsplit_gap;
+    int cap_tree_y = cap_lbl_y + cap_hdr_h;
+    int cap_tree_h = (tree_y + avail_side_h) - cap_tree_y;
+    if (cap_tree_h < 56) cap_tree_h = 56;
+
+    MoveWindow(g->h_tree, pad, tree_y, side_w, ws_h, TRUE);
+    MoveWindow(g->h_hsplit, pad, hsplit_y, side_w, 2, TRUE);
+    MoveWindow(g->h_lbl_caps, pad, cap_lbl_y + 1, side_w, 16, TRUE);
+    MoveWindow(g->h_cap_tree, pad, cap_tree_y, side_w, cap_tree_h, TRUE);
+
     MoveWindow(g->h_lbl_mode, pad, mode_y + 4, 40, 16, TRUE);
     MoveWindow(g->h_mode_combo, pad + 42, mode_y, side_w - 42, 120, TRUE);
 
@@ -2047,6 +3180,17 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     MoveWindow(g->h_btn_stop, bx, input_y + 40, send_w, 34, TRUE);
 
     update_status_bar(g);
+}
+
+static int point_in_hsplitter(GuiState *g, int x, int y) {
+    if (!g || !g->h_hsplit) return 0;
+    RECT hr;
+    GetWindowRect(g->h_hsplit, &hr);
+    POINT p1 = { hr.left, hr.top };
+    POINT p2 = { hr.right, hr.bottom };
+    ScreenToClient(g->hwnd, &p1);
+    ScreenToClient(g->hwnd, &p2);
+    return (x >= p1.x && x <= p2.x && y >= p1.y - 4 && y <= p2.y + 4);
 }
 
 static int point_in_splitter(GuiState *g, int x, int y) {
@@ -2139,6 +3283,25 @@ static void create_main_controls(GuiState *g) {
                                 TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS,
                                 0, 0, 100, 100, g->hwnd, (HMENU)(intptr_t)ID_TREE, g->hinst, NULL);
     SendMessageW(g->h_tree, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_hsplit = CreateWindowExW(0, L"STATIC", L"",
+                                  WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
+                                  0, 0, 100, 2, g->hwnd, (HMENU)(intptr_t)ID_HSPLITTER, g->hinst, NULL);
+
+    g->h_lbl_caps = CreateWindowExW(0, L"STATIC", L"Capabilities",
+                                    WS_CHILD | WS_VISIBLE,
+                                    0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_CAPS, g->hinst, NULL);
+    SendMessageW(g->h_lbl_caps, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    g->h_cap_tree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                    TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS |
+                                    TVS_SHOWSELALWAYS | TVS_CHECKBOXES,
+                                    0, 0, 100, 100, g->hwnd, (HMENU)(intptr_t)ID_CAP_TREE, g->hinst, NULL);
+    SendMessageW(g->h_cap_tree, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    if (g->h_cap_iml) {
+        SendMessageW(g->h_cap_tree, TVM_SETIMAGELIST, (WPARAM)TVSIL_NORMAL, (LPARAM)g->h_cap_iml);
+    }
 
     g->h_lbl_mode = CreateWindowExW(0, L"STATIC", L"Mode:",
                                     WS_CHILD | WS_VISIBLE,
@@ -2254,25 +3417,38 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_SETCURSOR:
-            if (g && LOWORD(lp) == HTCLIENT && g->cur_split) {
+            if (g && LOWORD(lp) == HTCLIENT) {
                 POINT pt;
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
-                if (g->dragging_split || point_in_splitter(g, pt.x, pt.y)) {
+                if (g->cur_split && (g->dragging_split || point_in_splitter(g, pt.x, pt.y))) {
                     SetCursor(g->cur_split);
+                    return TRUE;
+                }
+                if (g->cur_hsplit && (g->dragging_hsplit || point_in_hsplitter(g, pt.x, pt.y))) {
+                    SetCursor(g->cur_hsplit);
                     return TRUE;
                 }
             }
             break;
 
-        case WM_LBUTTONDOWN:
-            if (g && point_in_splitter(g, (int)(short)LOWORD(lp), (int)(short)HIWORD(lp))) {
+        case WM_LBUTTONDOWN: {
+            int mx = (int)(short)LOWORD(lp);
+            int my = (int)(short)HIWORD(lp);
+            if (g && point_in_splitter(g, mx, my)) {
                 g->dragging_split = 1;
                 SetCapture(hwnd);
                 if (g->cur_split) SetCursor(g->cur_split);
                 return 0;
             }
+            if (g && point_in_hsplitter(g, mx, my)) {
+                g->dragging_hsplit = 1;
+                SetCapture(hwnd);
+                if (g->cur_hsplit) SetCursor(g->cur_hsplit);
+                return 0;
+            }
             break;
+        }
 
         case WM_MOUSEMOVE:
             if (g && g->dragging_split) {
@@ -2288,18 +3464,34 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 return 0;
             }
+            if (g && g->dragging_hsplit) {
+                RECT cr;
+                GetClientRect(hwnd, &cr);
+                int ny = (int)(short)HIWORD(lp);
+                int new_ws_h = ny - 29;
+                if (new_ws_h < 64) new_ws_h = 64;
+                if (new_ws_h != g->ws_pane_h) {
+                    g->ws_pane_h = new_ws_h;
+                    layout_controls(g, cr.right, cr.bottom);
+                }
+                return 0;
+            }
             break;
 
         case WM_LBUTTONUP:
-            if (g && g->dragging_split) {
+            if (g && (g->dragging_split || g->dragging_hsplit)) {
                 g->dragging_split = 0;
+                g->dragging_hsplit = 0;
                 ReleaseCapture();
                 return 0;
             }
             break;
 
         case WM_CAPTURECHANGED:
-            if (g) g->dragging_split = 0;
+            if (g) {
+                g->dragging_split = 0;
+                g->dragging_hsplit = 0;
+            }
             return 0;
 
         case WM_NOTIFY: {
@@ -2320,9 +3512,62 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     on_tree_dblclk(g);
                     return 0;
                 }
+            } else if (nh && nh->idFrom == ID_CAP_TREE) {
+                if (nh->code == TVN_DELETEITEMW) {
+                    NMTREEVIEWW *tv = (NMTREEVIEWW *)lp;
+                    if (tv->itemOld.lParam != 0) {
+                        free((void *)(intptr_t)tv->itemOld.lParam);
+                    }
+                    return 0;
+                }
+                if (nh->code == NM_RCLICK) {
+                    on_cap_tree_rclick(g);
+                    return 0;
+                }
+                if (nh->code == NM_CLICK) {
+                    DWORD mp = GetMessagePos();
+                    POINT cpt = { (int)(short)LOWORD(mp), (int)(short)HIWORD(mp) };
+                    ScreenToClient(g->h_cap_tree, &cpt);
+                    TVHITTESTINFO ht;
+                    memset(&ht, 0, sizeof(ht));
+                    ht.pt = cpt;
+                    HTREEITEM h_hit = (HTREEITEM)SendMessageW(g->h_cap_tree, TVM_HITTEST, 0, (LPARAM)&ht);
+                    if (h_hit && (ht.flags & TVHT_ONITEMSTATEICON)) {
+                        PostMessageW(hwnd, WM_APP_CAP_CHECK, 0, (LPARAM)h_hit);
+                    }
+                    return 0;
+                }
+                if (nh->code == TVN_KEYDOWN) {
+                    NMTVKEYDOWN *kd = (NMTVKEYDOWN *)lp;
+                    if (kd && kd->wVKey == VK_SPACE) {
+                        HTREEITEM h_sel = (HTREEITEM)SendMessageW(g->h_cap_tree, TVM_GETNEXTITEM, TVGN_CARET, 0);
+                        if (h_sel) PostMessageW(hwnd, WM_APP_CAP_CHECK, 0, (LPARAM)h_sel);
+                    }
+                    return 0;
+                }
+                if (nh->code == NM_DBLCLK) {
+                    HTREEITEM h_sel = (HTREEITEM)SendMessageW(g->h_cap_tree, TVM_GETNEXTITEM, TVGN_CARET, 0);
+                    if (h_sel && !g->is_busy) {
+                        TVITEMW ti;
+                        memset(&ti, 0, sizeof(ti));
+                        ti.mask = TVIF_PARAM;
+                        ti.hItem = h_sel;
+                        if (SendMessageW(g->h_cap_tree, TVM_GETITEMW, 0, (LPARAM)&ti) && ti.lParam) {
+                            CapNodeData *nd = (CapNodeData *)(intptr_t)ti.lParam;
+                            if (nd->kind == CAP_MODEL) {
+                                cap_apply_model_for_agent(g, nd->parent, nd->name);
+                            }
+                        }
+                    }
+                    return 0;
+                }
             }
             break;
         }
+
+        case WM_APP_CAP_CHECK:
+            cap_handle_check(g, (HTREEITEM)lp);
+            return 0;
 
         case WM_COMMAND: {
             int id = LOWORD(wp);
@@ -2372,6 +3617,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case ID_BTN_REFRESH:
                 case IDM_TOOLS_REFRESH:
                     refresh_workspace_tree(g);
+                    refresh_capabilities_tree(g);
                     return 0;
                 case ID_BTN_CAPS:
                 case IDM_TOOLS_CAPS:
@@ -2411,6 +3657,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 case IDM_FILE_SETTINGS:
                     show_settings_dialog(g);
+                    refresh_capabilities_tree(g);
                     return 0;
                 case IDM_FILE_SAVE_WS_CONFIG:
                     save_workspace_config_action(g);
@@ -2534,6 +3781,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_APP_CWD:
             sync_mode_ui(g);
             refresh_workspace_tree(g);
+            refresh_capabilities_tree(g);
             update_title(g);
             return 0;
 
@@ -2563,6 +3811,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             set_busy_ui(g, 0);
             refresh_workspace_tree(g);
+            refresh_capabilities_tree(g);
             sync_mode_ui(g);
             set_status_text(g, "Ready");
             if (InterlockedCompareExchange(&g->closing, 0, 0) != 0 || wp != 0) {
@@ -2611,11 +3860,29 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     g.hinst = GetModuleHandleW(NULL);
     g.cfg = cfg;
     g.caps = caps;
-    g.side_w = 200;
+    g.side_w = 210;
     g.show_token_lines = 0;
     g.cur_split = LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE);
+    g.cur_hsplit = LoadCursorW(NULL, (LPCWSTR)IDC_SIZENS);
     strcpy(g.status_text, "Ready");
     nt_sb_init(&g.transcript_log);
+
+    /* Load 16x16 custom Win2K pixel-art icons for the Capabilities TreeView. */
+    g.h_cap_iml = ImageList_Create(16, 16, ILC_COLOR8 | ILC_MASK, 8, 2);
+    if (g.h_cap_iml) {
+        static const UINT CAP_ICO_IDS[8] = {
+            IDI_CAP_PROVIDERS, IDI_CAP_MODEL, IDI_CAP_MODEL_AGT, IDI_CAP_MODEL_SUB,
+            IDI_CAP_TOOLS, IDI_CAP_MCP, IDI_CAP_SKILLS, IDI_CAP_ITEM
+        };
+        for (int i = 0; i < 8; ++i) {
+            HICON hi = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(CAP_ICO_IDS[i]),
+                                         IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+            if (hi) {
+                ImageList_AddIcon(g.h_cap_iml, hi);
+                DestroyIcon(hi);
+            }
+        }
+    }
 
     g.icon_big = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(IDI_NTCODE),
                                    IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
@@ -2714,6 +3981,36 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     wci.lpszClassName = NTCODE_INSPECTOR_CLASS;
     RegisterClassW(&wci);
 
+    WNDCLASSW wcp;
+    memset(&wcp, 0, sizeof(wcp));
+    wcp.lpfnWndProc = provider_wnd_proc;
+    wcp.hInstance = g.hinst;
+    wcp.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcp.hIcon = g.icon_sm;
+    wcp.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wcp.lpszClassName = NTCODE_PROVIDER_CLASS;
+    RegisterClassW(&wcp);
+
+    WNDCLASSW wcm;
+    memset(&wcm, 0, sizeof(wcm));
+    wcm.lpfnWndProc = mcp_wnd_proc;
+    wcm.hInstance = g.hinst;
+    wcm.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcm.hIcon = g.icon_sm;
+    wcm.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wcm.lpszClassName = NTCODE_MCP_CLASS;
+    RegisterClassW(&wcm);
+
+    WNDCLASSW wcpm;
+    memset(&wcpm, 0, sizeof(wcpm));
+    wcpm.lpfnWndProc = prompt_wnd_proc;
+    wcpm.hInstance = g.hinst;
+    wcpm.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcpm.hIcon = g.icon_sm;
+    wcpm.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wcpm.lpszClassName = NTCODE_PROMPT_CLASS;
+    RegisterClassW(&wcpm);
+
     g.hmenu = build_menu_bar();
     if (g.hmenu) menu_owned = 1;
 
@@ -2759,6 +4056,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     }
     sync_mode_ui(&g);
     refresh_workspace_tree(&g);
+    refresh_capabilities_tree(&g);
     print_welcome_banner(&g);
 
     if (resume_id && resume_id[0]) {
@@ -2831,6 +4129,10 @@ cleanup:
     if (g.font_mono) DeleteObject(g.font_mono);
     if (g.icon_sm_owned && g.icon_sm) DestroyIcon(g.icon_sm);
     if (g.icon_big_owned && g.icon_big) DestroyIcon(g.icon_big);
+    if (g.h_cap_iml) ImageList_Destroy(g.h_cap_iml);
+    UnregisterClassW(NTCODE_PROMPT_CLASS, g.hinst);
+    UnregisterClassW(NTCODE_MCP_CLASS, g.hinst);
+    UnregisterClassW(NTCODE_PROVIDER_CLASS, g.hinst);
     UnregisterClassW(NTCODE_INSPECTOR_CLASS, g.hinst);
     UnregisterClassW(NTCODE_SESSIONS_CLASS, g.hinst);
     if (g.h_riched) FreeLibrary(g.h_riched);

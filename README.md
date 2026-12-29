@@ -4,7 +4,7 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation
 
 Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions, ~8.7 MiB RAM working set with the native GUI open).
 
-## Features in 1.1.0
+## Features in 1.2.0
 
 - **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os` and `-no-pthread` when supported by the toolchain, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
 - **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with embedded system/Mozilla root CAs (128 in official macOS builds; `TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
@@ -16,7 +16,10 @@ Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB 
   - *Tier 3 Accessibility:* `a11y_tree` (dynamic `oleacc.dll` MSAA on Win2K/XP, `CUIAutomation` UIA on Win7+).
   - *Tier 4 Vision & Input:* `screen_capture` (`BitBlt` + `stb_image_write` PNG with base64 attachment) & `input_send` (`SendInput`).
 - **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), a native **Undo / Mutations Inspector** with unified diffs and selective per-item/per-turn restore, plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `yolo` + `--trust-cwd`).
-- **Workspace Config Split:** Shareable non-secret `.ntcode\workspace.json` overrides (`model`, `reasoning_effort`, `approval_mode`, `trust_cwd`, `disabled_tools`, `extra_body`) overlaid cleanly onto global `Documents\NTcode\config.json` without ever reading or saving API keys or base URLs.
+- **Remote Hosted MCP Client:** Native Streamable HTTP and legacy HTTP+SSE JSON-RPC 2.0 client built directly on `mbedTLS 3.6.3` + `http_sse.c` + `yyjson` (zero local subprocesses, Node, or Python). Includes 1-click presets for **Microsoft Learn MCP**, **grep.app**, and **You.com Search MCP**, dynamic `mcp_<server>_<tool>` schema merging, and `/mcp` commands.
+- **Agent Skills Loader:** Discovers Markdown skills with optional YAML frontmatter (`name`, `description`) from `Documents\NTcode\skills\*.md` and `<cwd>\.ntcode\skills\*.md`, injecting enabled skills into the system prompt (`/skills`, `/skills reload`).
+- **Split Capabilities Sidebar (`--gui`):** Draggable horizontal splitter dividing the left sidebar into **Workspace** files and **Capabilities** (`SysTreeView32` with custom 16×16 pixel-art Win2K icons, `TVS_CHECKBOXES`, and full right-click context menus) for **Providers & Models** (*Use for Agent* / *Use for Sub-agent(s)*), **Tools** (per-workspace enable/disable), **MCP Servers**, and **Skills**.
+- **Workspace Config Split:** Shareable non-secret `.ntcode\workspace.json` overrides (`model`, `reasoning_effort`, `approval_mode`, `trust_cwd`, `disabled_tools`, `disabled_mcp_servers`, `disabled_skills`, `extra_body`) overlaid cleanly onto global `Documents\NTcode\config.json` without ever reading or saving API keys, `base_url`, `providers`, or `mcp_servers`.
 - **Session Persistence & Compaction:** SQLite-backed session history with `--resume [id]`, `/sessions`, `/resume <id>`, GUI **File → Sessions / Resume...** picker, and `/compact` conversation summarization.
 - **First-Run Setup Wizard (`--setup`):** Era-authentic Windows 2000 Wizard97 GUI setup (and CLI setup prompt) on first run when no config exists. Pre-fills the default OpenRouter base URL/model (`https://openrouter.ai/api/v1`, `qwen/qwen3-coder`) for manual editing, saves CRLF config to `Documents\NTcode\config.json` (`My Documents\NTcode\config.json` on Win2K/XP via `SHGetSpecialFolderPathW`), optionally copies `ntcode.exe` there, creates a Desktop `NTcode.lnk` shortcut via `IShellLinkW` COM, and adds the folder to your user `PATH` (`HKCU\Environment\Path`).
 - **Native Windows 2000 GUI (`--gui`):** Classic `Tahoma 8pt` `COLOR_3DFACE` interface sharing the exact same `NtAgentSession` engine, featuring a lazy-expanding `SysTreeView32` workspace browser with an `Open...` folder switcher (**File → Open Workspace Folder...**), draggable etched vertical splitter, colorized `RichEdit20W` transcript (with quiet-by-default token lines toggle), MSAA-accessible pane labels, `Ctrl+Enter` multiline prompt, deadlock-free worker-thread `Stop` cancellation, modal tool-approval & CRLF-safe settings dialogs, 4-part status bar, `Shell_NotifyIconW` system tray icon, and embedded retro pixel-art `.ico`.
@@ -111,6 +114,8 @@ Config file discovery order (unless `--config` is passed):
 - `/sessions` — list recent workspace sessions stored in SQLite
 - `/resume [id]` — resume a saved session (default: latest)
 - `/compact` — summarize older turns to shrink context window usage
+- `/mcp [refresh [name]]` — list or connect/refresh remote hosted MCP servers
+- `/skills [reload]` — list or reload workspace/global agent skills
 - `/caps` — detected OS capabilities
 - `/mode <audit|confirm|yolo>` — switch approval mode
 - `/model <name>` — switch model
@@ -133,9 +138,11 @@ ntcode.exe --applet jq [-r] [-e] [query] [file]
 
 ## Planned Release Track
 
-- **1.2.0** — Capabilities tree (MCP servers, skills, tools, providers & models), GUI power-ups (`RichEdit20W` Markdown styling, CRT Dark theme toggle, `Ctrl+F` find-in-transcript, drag-and-drop).
-- **1.3.0** — Stage-2 LLM approval judge for gray-area commands + built-in legacy playbooks/skills.
-- **1.4.0** — Background tasks & subagents + XP SP3 / Windows 7 SP1 64-bit matrix polish.
+- **1.3.0** — GUI power-ups: `RichEdit20W` Markdown styling, CRT Dark theme toggle, `Ctrl+F` find-in-transcript, drag-and-drop files.
+- **1.4.0** — Background tasks & subagents + `SQLITE_THREADSAFE=1`.
+- **1.5.0** — Local modern TLS 1.3 loopback proxy bridge.
+- **1.6.0** — Stage-2 LLM approval judge + built-in legacy playbooks.
+- **1.7.0** — Optional A2A server (`--serve`) + XP SP3 / Windows 7 SP1 matrix polish.
 
 ## Third-Party Licenses
 

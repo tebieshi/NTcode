@@ -100,6 +100,7 @@ static int flush_sse_event(NtHttpParser *p) {
         rc = p->on_sse(d, len, p->sse_ctx);
     }
     nt_sb_clear(&p->sse_event);
+    p->sse_event_type[0] = '\0';
     if (rc != 0) {
         p->aborted = 1;
         return -1;
@@ -114,6 +115,18 @@ static int feed_sse_line(NtHttpParser *p, const char *line, size_t len) {
     if (line[0] == ':') {
         return 0; /* SSE keep-alive comment */
     }
+    if (len >= 6 && memcmp(line, "event:", 6) == 0) {
+        const char *val = line + 6;
+        size_t vlen = len - 6;
+        if (vlen > 0 && *val == ' ') {
+            ++val;
+            --vlen;
+        }
+        if (vlen >= sizeof(p->sse_event_type)) vlen = sizeof(p->sse_event_type) - 1;
+        memcpy(p->sse_event_type, val, vlen);
+        p->sse_event_type[vlen] = '\0';
+        return 0;
+    }
     if (len >= 5 && memcmp(line, "data:", 5) == 0) {
         const char *val = line + 5;
         size_t vlen = len - 5;
@@ -126,7 +139,7 @@ static int feed_sse_line(NtHttpParser *p, const char *line, size_t len) {
         }
         nt_sb_append(&p->sse_event, val, vlen);
     }
-    /* Ignore event:, id:, retry: lines for OpenAI SSE streams. */
+    /* Ignore id:, retry: lines. */
     return 0;
 }
 
@@ -376,7 +389,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.1.0\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.2.0\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }

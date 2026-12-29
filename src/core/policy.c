@@ -298,6 +298,20 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         return NT_DECISION_ASK;
     }
 
+    if (strncmp(tool_name, "mcp_", 4) == 0) {
+        if (doc) yyjson_doc_free(doc);
+        if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
+            set_reason(reason_out, reason_len, "remote MCP tool blocked in audit mode");
+            return NT_DECISION_DENY;
+        }
+        if (cfg->approval_mode == NT_APPROVAL_YOLO) {
+            set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
+            return NT_DECISION_ALLOW;
+        }
+        set_reason(reason_out, reason_len, "remote MCP tool call requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
     if (doc) yyjson_doc_free(doc);
     set_reason(reason_out, reason_len, "tool call requires confirmation");
     return NT_DECISION_ASK;
