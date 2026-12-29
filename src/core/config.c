@@ -36,6 +36,7 @@ void nt_config_init(NtConfig *cfg) {
     cfg->include_usage = 1;
     copy_str(cfg->prompt_cache_key, sizeof(cfg->prompt_cache_key), "auto");
     cfg->timeout_ms = 120000;
+    cfg->mcp_timeout_ms = 60000;
     cfg->verify_tls = 1;
     cfg->max_turns = 25;
     cfg->approval_mode = NT_APPROVAL_CONFIRM;
@@ -554,13 +555,19 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
         cfg->has_temperature = 1;
         cfg->temperature = yyjson_get_num(v);
     }
-    if ((v = yyjson_obj_get(root, "timeout_ms")) && yyjson_is_uint(v))
-        cfg->timeout_ms = (uint32_t)yyjson_get_uint(v);
+    if ((v = yyjson_obj_get(root, "timeout_ms")) && yyjson_is_uint(v)) {
+        uint32_t tv = (uint32_t)yyjson_get_uint(v);
+        if (tv >= 1000u && tv <= 600000u) cfg->timeout_ms = tv;
+    }
+    if ((v = yyjson_obj_get(root, "mcp_timeout_ms")) && yyjson_is_uint(v)) {
+        uint32_t mt = (uint32_t)yyjson_get_uint(v);
+        if (mt >= 1000u && mt <= 600000u) cfg->mcp_timeout_ms = mt;
+    }
     if ((v = yyjson_obj_get(root, "verify_tls")) && yyjson_is_bool(v))
         cfg->verify_tls = yyjson_get_bool(v) ? 1 : 0;
     if ((v = yyjson_obj_get(root, "max_turns")) && yyjson_is_int(v)) {
         int mt = (int)yyjson_get_int(v);
-        if (mt > 0 && mt <= 200) cfg->max_turns = mt;
+        if (mt > 0 && mt <= 500) cfg->max_turns = mt;
     }
     if ((v = yyjson_obj_get(root, "approval_mode")) && yyjson_is_str(v)) {
         NtApprovalMode m;
@@ -644,7 +651,8 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
 
 static void apply_workspace_fields(NtConfig *cfg, yyjson_val *root) {
     yyjson_val *v;
-    /* Security boundary: NEVER read api_key, api_key_from_env, base_url, verify_tls, db_path, or config_path. */
+    /* Security & global-policy boundary: NEVER read api_key, api_key_from_env, base_url,
+     * verify_tls, timeout_ms, mcp_timeout_ms, max_turns, db_path, or config_path. */
     if ((v = yyjson_obj_get(root, "model")) && yyjson_is_str(v))
         copy_str(cfg->model, sizeof(cfg->model), yyjson_get_str(v));
     if ((v = yyjson_obj_get(root, "reasoning_effort")) && yyjson_is_str(v))
@@ -667,10 +675,6 @@ static void apply_workspace_fields(NtConfig *cfg, yyjson_val *root) {
     if ((v = yyjson_obj_get(root, "temperature")) && yyjson_is_num(v)) {
         cfg->has_temperature = 1;
         cfg->temperature = yyjson_get_num(v);
-    }
-    if ((v = yyjson_obj_get(root, "max_turns")) && yyjson_is_int(v)) {
-        int mt = (int)yyjson_get_int(v);
-        if (mt > 0 && mt <= 200) cfg->max_turns = mt;
     }
     if ((v = yyjson_obj_get(root, "approval_mode")) && yyjson_is_str(v)) {
         NtApprovalMode m;
@@ -858,6 +862,7 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         "  \"trust_cwd\": false,\r\n"
         "  \"verify_tls\": true,\r\n"
         "  \"timeout_ms\": 120000,\r\n"
+        "  \"mcp_timeout_ms\": 60000,\r\n"
         "  \"max_turns\": 25\r\n"
         "}\r\n";
     size_t n = strlen(tpl);
@@ -985,7 +990,6 @@ int nt_config_save_workspace(const NtConfig *cfg, const char *path, char *errbuf
                            nt_config_reasoning_history_name(cfg->reasoning_history));
     yyjson_mut_obj_add_str(doc, root, "approval_mode", nt_config_mode_name(cfg->approval_mode));
     yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
-    yyjson_mut_obj_add_int(doc, root, "max_turns", (int64_t)cfg->max_turns);
 
     yyjson_doc *extra_doc = NULL;
     if (cfg->extra_body_json && cfg->extra_body_json[0]) {
@@ -1043,6 +1047,7 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "verify_tls", cfg->verify_tls ? true : false);
     yyjson_mut_obj_add_uint(doc, root, "timeout_ms", (uint64_t)cfg->timeout_ms);
+    yyjson_mut_obj_add_uint(doc, root, "mcp_timeout_ms", (uint64_t)cfg->mcp_timeout_ms);
     yyjson_mut_obj_add_int(doc, root, "max_turns", (int64_t)cfg->max_turns);
     if (cfg->db_path[0]) {
         yyjson_mut_obj_add_str(doc, root, "db_path", cfg->db_path);

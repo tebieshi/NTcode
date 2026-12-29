@@ -458,7 +458,7 @@ int nt_http_get_probe(const char *host, uint16_t port, const char *path,
     int req_len = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
-                           "User-Agent: NTcode/1.2.4\r\n"
+                           "User-Agent: NTcode/1.2.5\r\n"
                            "Connection: close\r\n\r\n",
                            path ? path : "/", host);
     if (req_len <= 0 || req_len >= (int)sizeof(req)) {
@@ -620,7 +620,10 @@ int nt_conn_read(NtConn *conn, void *buf, size_t len) {
     if (!conn) return -1;
     if (conn->is_tls) return nt_tls_read(conn->tls, buf, len);
     int n = recv(conn->sock, (char *)buf, (int)len, 0);
-    if (n < 0) return -1;
+    if (n < 0) {
+        if (WSAGetLastError() == WSAETIMEDOUT) return MBEDTLS_ERR_SSL_TIMEOUT;
+        return -1;
+    }
     return n;
 }
 

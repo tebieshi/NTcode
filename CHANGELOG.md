@@ -2,6 +2,18 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.2.5] - 2026-12-28
+
+### Added
+- **Global `mcp_timeout_ms` & global-only `max_turns`:** Added `mcp_timeout_ms` (default `60000` ms / `60 s`, range `1000..600000`) to global `config.json`, expanded `max_turns` range to `1..500`, and enforced global-only scope so `.ntcode\workspace.json` never overrides `timeout_ms`, `mcp_timeout_ms`, or `max_turns`.
+- **Native tabbed Settings dialog (`SysTabControl32`):** Rebuilt **Settings** as a classic Windows 2000 tabbed property dialog with **Connection** and **Agent** tabs (`Ctrl+Tab` cycling, `BS_GROUPBOX` sections, NTcode titlebar icon), exposing **Max tool steps / turn**, **MCP timeout (sec)**, **LLM timeout (sec)**, and **Verify TLS certificates**.
+
+### Fixed
+- **MCP timeout & readable timeout errors:** Raised Streamable HTTP and legacy SSE MCP timeouts from `25 s` (and `12–20 s` SSE sub-timeouts) to the configurable `mcp_timeout_ms` (`60 s` default), mapped plain HTTP `WSAETIMEDOUT` to `MBEDTLS_ERR_SSL_TIMEOUT`, and replaced raw `-26624` messages with `"request timed out after N s"`. Also included the configured step count in the `max_turns` error message.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.2.5`.
+
 ## [1.2.4] - 2026-12-28
 
 ### Fixed

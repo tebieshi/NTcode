@@ -39,6 +39,7 @@
 #define NTCODE_MAIN_CLASS      L"NTcodeMainWnd"
 #define NTCODE_APPROVAL_CLASS  L"NTcodeApprovalDlg"
 #define NTCODE_SETTINGS_CLASS  L"NTcodeSettingsDlg"
+#define NTCODE_TABPAGE_CLASS   L"NTcodeTabPage"
 #define NTCODE_SESSIONS_CLASS  L"NTcodeSessionsDlg"
 #define NTCODE_INSPECTOR_CLASS L"NTcodeInspectorDlg"
 #define NTCODE_PROVIDER_CLASS  L"NTcodeProviderDlg"
@@ -131,12 +132,17 @@ enum {
     ID_APPR_NO,
 
     /* Settings dialog controls */
+    ID_SET_TAB = 3100,
     ID_SET_BASE_URL = 3101,
     ID_SET_API_KEY,
     ID_SET_SHOW_KEY,
     ID_SET_MODEL,
     ID_SET_EFFORT,
     ID_SET_TRUST_CWD,
+    ID_SET_MAX_TURNS,
+    ID_SET_MCP_TIMEOUT,
+    ID_SET_LLM_TIMEOUT,
+    ID_SET_VERIFY_TLS,
     ID_SET_SAVE,
     ID_SET_OK,
     ID_SET_CANCEL,
@@ -206,12 +212,19 @@ typedef struct ApprovalState {
 
 typedef struct SettingsState {
     NtConfig *cfg;
+    HWND h_tab;
+    HWND h_page[2];
+    int active_tab;
     HWND h_base_url;
     HWND h_api_key;
     HWND h_show_key;
     HWND h_model;
     HWND h_effort;
     HWND h_trust;
+    HWND h_max_turns;
+    HWND h_mcp_timeout;
+    HWND h_llm_timeout;
+    HWND h_verify_tls;
     int ok_pressed;
     int done;
 } SettingsState;
@@ -1055,13 +1068,32 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
     return as.reply;
 }
 
-/* --- Modal settings dialog --- */
+/* --- Modal tabbed settings dialog --- */
+
+static LRESULT CALLBACK settings_tabpage_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND) {
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void settings_select_tab(SettingsState *ss, int tab) {
+    if (!ss) return;
+    if (tab < 0) tab = 0;
+    if (tab > 1) tab = 1;
+    ss->active_tab = tab;
+    if (ss->h_page[0]) ShowWindow(ss->h_page[0], tab == 0 ? SW_SHOW : SW_HIDE);
+    if (ss->h_page[1]) ShowWindow(ss->h_page[1], tab == 1 ? SW_SHOW : SW_HIDE);
+}
 
 static void settings_apply_to_cfg(SettingsState *ss) {
     char *bu = get_window_utf8(ss->h_base_url);
     char *ak = get_window_utf8(ss->h_api_key);
     char *md = get_window_utf8(ss->h_model);
     char *ef = get_window_utf8(ss->h_effort);
+    char *mt = get_window_utf8(ss->h_max_turns);
+    char *mcpt = get_window_utf8(ss->h_mcp_timeout);
+    char *llmt = get_window_utf8(ss->h_llm_timeout);
 
     if (bu) { snprintf(ss->cfg->base_url, sizeof(ss->cfg->base_url), "%s", bu); free(bu); }
     if (ak) {
@@ -1081,6 +1113,35 @@ static void settings_apply_to_cfg(SettingsState *ss) {
         free(ef);
     }
     ss->cfg->trust_cwd = (SendMessageW(ss->h_trust, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+
+    if (mt) {
+        if (mt[0]) {
+            int val = atoi(mt);
+            if (val < 1) val = 1;
+            if (val > 500) val = 500;
+            ss->cfg->max_turns = val;
+        }
+        free(mt);
+    }
+    if (mcpt) {
+        if (mcpt[0]) {
+            int secs = atoi(mcpt);
+            if (secs < 5) secs = 5;
+            if (secs > 600) secs = 600;
+            ss->cfg->mcp_timeout_ms = (uint32_t)secs * 1000u;
+        }
+        free(mcpt);
+    }
+    if (llmt) {
+        if (llmt[0]) {
+            int secs = atoi(llmt);
+            if (secs < 10) secs = 10;
+            if (secs > 600) secs = 600;
+            ss->cfg->timeout_ms = (uint32_t)secs * 1000u;
+        }
+        free(llmt);
+    }
+    ss->cfg->verify_tls = (SendMessageW(ss->h_verify_tls, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 }
 
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1090,6 +1151,16 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
             SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
             return 0;
+        }
+        case WM_NOTIFY: {
+            if (!ss || !lp) break;
+            NMHDR *hdr = (NMHDR *)lp;
+            if (hdr->idFrom == ID_SET_TAB && hdr->code == TCN_SELCHANGE) {
+                int sel = (int)SendMessageW(ss->h_tab, TCM_GETCURSEL, 0, 0);
+                settings_select_tab(ss, sel);
+                return 0;
+            }
+            break;
         }
         case WM_COMMAND: {
             if (!ss) break;
@@ -1153,7 +1224,7 @@ static void show_settings_dialog(GuiState *g) {
 
     DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD dlg_ex = WS_EX_DLGMODALFRAME;
-    RECT wr = { 0, 0, 464, 222 };
+    RECT wr = { 0, 0, 464, 298 };
     AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
     int win_w = wr.right - wr.left;
     int win_h = wr.bottom - wr.top;
@@ -1161,55 +1232,89 @@ static void show_settings_dialog(GuiState *g) {
     HWND dlg = CreateWindowExW(
         dlg_ex,
         NTCODE_SETTINGS_CLASS,
-        L"NTcode - Settings / Connection",
+        L"NTcode - Settings",
         dlg_style,
         0, 0, win_w, win_h,
         g->hwnd, NULL, g->hinst, &ss);
     if (!dlg) return;
 
-    int y = 16;
+    ss.h_tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
+                               10, 10, 444, 242, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
+    SendMessageW(ss.h_tab, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    TCITEMW tci;
+    memset(&tci, 0, sizeof(tci));
+    tci.mask = TCIF_TEXT;
+    tci.pszText = L"Connection";
+    SendMessageW(ss.h_tab, TCM_INSERTITEMW, 0, (LPARAM)&tci);
+    tci.pszText = L"Agent";
+    SendMessageW(ss.h_tab, TCM_INSERTITEMW, 1, (LPARAM)&tci);
+
+    RECT trc = { 10, 10, 454, 252 };
+    SendMessageW(ss.h_tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
+    int pw = trc.right - trc.left;
+    int ph = trc.bottom - trc.top;
+
+    for (int i = 0; i < 2; ++i) {
+        ss.h_page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, NTCODE_TABPAGE_CLASS, L"",
+                                       WS_CHILD | WS_CLIPSIBLINGS,
+                                       trc.left, trc.top, pw, ph, dlg, NULL, g->hinst, NULL);
+    }
+    SetWindowPos(ss.h_tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    /* --- Tab 0: Connection --- */
+    HWND p0 = ss.h_page[0];
+    HWND hg0 = CreateWindowExW(0, L"BUTTON", L"OpenAI-Compatible Endpoint",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 4, pw - 12, 152, p0, NULL, g->hinst, NULL);
+    SendMessageW(hg0, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    int fx = 112;
+    int fw = pw - 12 - fx - 8;
+    int y = 24;
     HWND hl;
 
     hl = CreateWindowExW(0, L"STATIC", L"Base URL:", WS_CHILD | WS_VISIBLE,
-                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+                         16, y + 3, 92, 18, p0, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_base_url = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                    114, y, 336, 22, dlg, (HMENU)(intptr_t)ID_SET_BASE_URL, g->hinst, NULL);
+                                    fx, y, fw, 22, p0, (HMENU)(intptr_t)ID_SET_BASE_URL, g->hinst, NULL);
     SendMessageW(ss.h_base_url, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_base_url, g->cfg->base_url);
     y += 30;
 
     hl = CreateWindowExW(0, L"STATIC", L"API Key:", WS_CHILD | WS_VISIBLE,
-                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+                         16, y + 3, 92, 18, p0, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_api_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
-                                   114, y, 274, 22, dlg, (HMENU)(intptr_t)ID_SET_API_KEY, g->hinst, NULL);
+                                   fx, y, fw - 60, 22, p0, (HMENU)(intptr_t)ID_SET_API_KEY, g->hinst, NULL);
     SendMessageW(ss.h_api_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_api_key, g->cfg->api_key);
     ss.h_show_key = CreateWindowExW(0, L"BUTTON", L"Show",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                    396, y + 2, 54, 18, dlg, (HMENU)(intptr_t)ID_SET_SHOW_KEY, g->hinst, NULL);
+                                    fx + fw - 52, y + 2, 52, 18, p0, (HMENU)(intptr_t)ID_SET_SHOW_KEY, g->hinst, NULL);
     SendMessageW(ss.h_show_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     y += 30;
 
     hl = CreateWindowExW(0, L"STATIC", L"Model:", WS_CHILD | WS_VISIBLE,
-                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+                         16, y + 3, 92, 18, p0, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_model = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                 114, y, 336, 22, dlg, (HMENU)(intptr_t)ID_SET_MODEL, g->hinst, NULL);
+                                 fx, y, fw, 22, p0, (HMENU)(intptr_t)ID_SET_MODEL, g->hinst, NULL);
     SendMessageW(ss.h_model, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_model, g->cfg->model);
     y += 30;
 
     hl = CreateWindowExW(0, L"STATIC", L"Reasoning Effort:", WS_CHILD | WS_VISIBLE,
-                         14, y + 3, 95, 18, dlg, NULL, g->hinst, NULL);
+                         16, y + 3, 92, 18, p0, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_effort = CreateWindowExW(0, L"COMBOBOX", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                  114, y, 140, 140, dlg, (HMENU)(intptr_t)ID_SET_EFFORT, g->hinst, NULL);
+                                  fx, y, 140, 140, p0, (HMENU)(intptr_t)ID_SET_EFFORT, g->hinst, NULL);
     SendMessageW(ss.h_effort, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     const wchar_t *efforts[5] = { L"(none)", L"low", L"medium", L"high", L"xhigh" };
     int esel = 0;
@@ -1221,30 +1326,90 @@ static void show_settings_dialog(GuiState *g) {
     else if (nt_stricmp(g->cfg->reasoning_effort, "high") == 0) esel = 3;
     else if (nt_stricmp(g->cfg->reasoning_effort, "xhigh") == 0) esel = 4;
     SendMessageW(ss.h_effort, CB_SETCURSEL, (WPARAM)esel, 0);
-    y += 32;
 
     ss.h_trust = CreateWindowExW(0, L"BUTTON", L"Trust current directory (auto-allow edits inside CWD)",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                 114, y, 336, 20, dlg, (HMENU)(intptr_t)ID_SET_TRUST_CWD, g->hinst, NULL);
+                                 12, 166, pw - 24, 20, p0, (HMENU)(intptr_t)ID_SET_TRUST_CWD, g->hinst, NULL);
     SendMessageW(ss.h_trust, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_trust, BM_SETCHECK, g->cfg->trust_cwd ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += 42;
 
-    HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Config",
+    /* --- Tab 1: Agent --- */
+    HWND p1 = ss.h_page[1];
+    HWND hg1 = CreateWindowExW(0, L"BUTTON", L"Turn Limits (Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 4, pw - 12, 68, p1, NULL, g->hinst, NULL);
+    SendMessageW(hg1, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    char numbuf[32];
+    hl = CreateWindowExW(0, L"STATIC", L"Max tool steps / turn:", WS_CHILD | WS_VISIBLE,
+                         16, 31, 118, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_max_turns = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+                                     140, 28, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MAX_TURNS, g->hinst, NULL);
+    SendMessageW(ss.h_max_turns, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    snprintf(numbuf, sizeof(numbuf), "%d", g->cfg->max_turns > 0 ? g->cfg->max_turns : 25);
+    set_window_utf8(ss.h_max_turns, numbuf);
+    hl = CreateWindowExW(0, L"STATIC", L"(1 - 500; stops runaway tool loops)", WS_CHILD | WS_VISIBLE,
+                         212, 31, pw - 228, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    HWND hg2 = CreateWindowExW(0, L"BUTTON", L"Network Timeouts && TLS (Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 80, pw - 12, 114, p1, NULL, g->hinst, NULL);
+    SendMessageW(hg2, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    hl = CreateWindowExW(0, L"STATIC", L"MCP timeout (sec):", WS_CHILD | WS_VISIBLE,
+                         16, 107, 118, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_mcp_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+                                       140, 104, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MCP_TIMEOUT, g->hinst, NULL);
+    SendMessageW(ss.h_mcp_timeout, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    uint32_t mcp_s = (g->cfg->mcp_timeout_ms >= 1000u) ? ((g->cfg->mcp_timeout_ms + 500u) / 1000u) : 60u;
+    snprintf(numbuf, sizeof(numbuf), "%u", (unsigned)mcp_s);
+    set_window_utf8(ss.h_mcp_timeout, numbuf);
+    hl = CreateWindowExW(0, L"STATIC", L"(5 - 600; remote MCP servers)", WS_CHILD | WS_VISIBLE,
+                         212, 107, pw - 228, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    hl = CreateWindowExW(0, L"STATIC", L"LLM timeout (sec):", WS_CHILD | WS_VISIBLE,
+                         16, 137, 118, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_llm_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+                                       140, 134, 64, 22, p1, (HMENU)(intptr_t)ID_SET_LLM_TIMEOUT, g->hinst, NULL);
+    SendMessageW(ss.h_llm_timeout, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    uint32_t llm_s = (g->cfg->timeout_ms >= 1000u) ? ((g->cfg->timeout_ms + 500u) / 1000u) : 120u;
+    snprintf(numbuf, sizeof(numbuf), "%u", (unsigned)llm_s);
+    set_window_utf8(ss.h_llm_timeout, numbuf);
+    hl = CreateWindowExW(0, L"STATIC", L"(10 - 600; chat completions API)", WS_CHILD | WS_VISIBLE,
+                         212, 137, pw - 228, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    ss.h_verify_tls = CreateWindowExW(0, L"BUTTON", L"Verify TLS certificates using embedded root CAs",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      16, 164, pw - 32, 20, p1, (HMENU)(intptr_t)ID_SET_VERIFY_TLS, g->hinst, NULL);
+    SendMessageW(ss.h_verify_tls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_verify_tls, BM_SETCHECK, g->cfg->verify_tls ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    /* --- Bottom buttons --- */
+    HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Global Config",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                   14, y, 148, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
+                                   10, 262, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
     SendMessageW(hb_save, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&OK",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                 278, y, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
+                                 286, 262, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
     SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_cancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     368, y, 82, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
+                                     374, 262, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
     SendMessageW(hb_cancel, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
+    settings_select_tab(&ss, 0);
     center_on_owner(dlg, g->hwnd, win_w, win_h);
     EnableWindow(g->hwnd, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1264,6 +1429,12 @@ static void show_settings_dialog(GuiState *g) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             ss.done = 1;
             break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            int next_tab = (ss.active_tab == 0) ? 1 : 0;
+            SendMessageW(ss.h_tab, TCM_SETCURSEL, (WPARAM)next_tab, 0);
+            settings_select_tab(&ss, next_tab);
+            continue;
         }
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
@@ -3958,7 +4129,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
 
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES;
+    icc.dwICC = ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TAB_CLASSES;
     InitCommonControlsEx(&icc);
 
     GuiState g;
@@ -4064,10 +4235,19 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     wcs.lpfnWndProc = settings_wnd_proc;
     wcs.hInstance = g.hinst;
     wcs.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wcs.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wcs.hIcon = g.icon_sm;
     wcs.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
     wcs.lpszClassName = NTCODE_SETTINGS_CLASS;
     RegisterClassW(&wcs);
+
+    WNDCLASSW wctp;
+    memset(&wctp, 0, sizeof(wctp));
+    wctp.lpfnWndProc = settings_tabpage_proc;
+    wctp.hInstance = g.hinst;
+    wctp.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wctp.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wctp.lpszClassName = NTCODE_TABPAGE_CLASS;
+    RegisterClassW(&wctp);
 
     WNDCLASSW wcse;
     memset(&wcse, 0, sizeof(wcse));

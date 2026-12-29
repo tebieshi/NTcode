@@ -617,6 +617,12 @@ static size_t build_mcp_headers(const NtMcpServerConfig *srv, const char *sessio
     return n;
 }
 
+static uint32_t mcp_effective_timeout(const NtConfig *cfg) {
+    uint32_t t = (cfg && cfg->mcp_timeout_ms >= 1000u) ? cfg->mcp_timeout_ms : 60000u;
+    if (t > 600000u) t = 600000u;
+    return t;
+}
+
 static int streamable_rpc(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
                           NtMcpServerState *st, const NtConfig *cfg,
                           const char *method, const char *params_json,
@@ -635,7 +641,7 @@ static int streamable_rpc(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
     size_t nh = build_mcp_headers(srv, st->session_id, hdrs, 6, auth_buf, sizeof(auth_buf));
 
     NtHttpResponse resp;
-    uint32_t timeout = (cfg->timeout_ms > 0 && cfg->timeout_ms < 25000u) ? cfg->timeout_ms : 25000u;
+    uint32_t timeout = mcp_effective_timeout(cfg);
     int rc = nt_http_request("POST", srv->url, hdrs, nh, body, strlen(body),
                              timeout, cfg->verify_tls, &resp, errbuf, errlen);
     free(body);
@@ -687,7 +693,7 @@ static int refresh_streamable(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
     st->session_id[0] = '\0';
     const char *init_params =
         "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.2.4\"}}";
+        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.2.5\"}}";
 
     char *init_res = NULL;
     if (streamable_rpc(reg, srv, st, cfg, "initialize", init_params,
@@ -766,7 +772,8 @@ static NtConn *open_legacy_sse(const NtMcpServerConfig *srv, const NtConfig *cfg
         if (errbuf && errlen) snprintf(errbuf, errlen, "invalid MCP SSE URL");
         return NULL;
     }
-    NtConn *conn = nt_conn_open(&u, 15000u, cfg->verify_tls, errbuf, errlen);
+    uint32_t timeout = mcp_effective_timeout(cfg);
+    NtConn *conn = nt_conn_open(&u, timeout, cfg->verify_tls, errbuf, errlen);
     if (!conn) return NULL;
 
     NtStrBuf req;
@@ -774,7 +781,7 @@ static NtConn *open_legacy_sse(const NtMcpServerConfig *srv, const NtConfig *cfg
     int is_def = (!u.is_tls && u.port == 80) || (u.is_tls && u.port == 443);
     if (is_def) nt_sb_appendf(&req, "GET %s HTTP/1.1\r\nHost: %s\r\n", u.path, u.host);
     else nt_sb_appendf(&req, "GET %s HTTP/1.1\r\nHost: %s:%u\r\n", u.path, u.host, (unsigned)u.port);
-    nt_sb_append_str(&req, "Accept: text/event-stream\r\nUser-Agent: NTcode/1.2.4\r\nCache-Control: no-cache\r\n");
+    nt_sb_append_str(&req, "Accept: text/event-stream\r\nUser-Agent: NTcode/1.2.5\r\nCache-Control: no-cache\r\n");
     if (srv->auth_header[0] && srv->api_key[0]) {
         nt_sb_appendf(&req, "%s: %s%s\r\n", srv->auth_header, srv->auth_prefix, srv->api_key);
     }
@@ -793,7 +800,7 @@ static NtConn *open_legacy_sse(const NtMcpServerConfig *srv, const NtConfig *cfg
     lc->errlen = errlen;
     nt_http_parser_init(parser, 1, legacy_sse_cb, lc);
 
-    DWORD deadline = GetTickCount() + 12000u;
+    DWORD deadline = GetTickCount() + timeout;
     char buf[2048];
     while (!lc->got_endpoint && (int32_t)(deadline - GetTickCount()) > 0) {
         int n = nt_conn_read(conn, buf, sizeof(buf));
@@ -839,8 +846,9 @@ static int legacy_sse_rpc(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
     size_t nh = build_mcp_headers(srv, NULL, hdrs, 5, auth_buf, sizeof(auth_buf));
     NtHttpResponse resp;
     char perr[160] = {0};
+    uint32_t timeout = mcp_effective_timeout(cfg);
     int prc = nt_http_request("POST", endpoint_url, hdrs, nh, body, strlen(body),
-                              15000u, cfg->verify_tls, &resp, perr, sizeof(perr));
+                              timeout, cfg->verify_tls, &resp, perr, sizeof(perr));
     free(body);
     if (prc != 0 || resp.status_code < 200 || resp.status_code >= 300) {
         if (errbuf && errlen) {
@@ -863,7 +871,7 @@ static int legacy_sse_rpc(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
     }
     nt_http_response_free(&resp);
 
-    DWORD deadline = GetTickCount() + 20000u;
+    DWORD deadline = GetTickCount() + timeout;
     char buf[2048];
     while (!lc->got_result && (int32_t)(deadline - GetTickCount()) > 0) {
         int n = nt_conn_read(conn, buf, sizeof(buf));
@@ -874,7 +882,10 @@ static int legacy_sse_rpc(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
         }
     }
     if (!lc->got_result) {
-        if (errbuf && errlen && !errbuf[0]) snprintf(errbuf, errlen, "timeout waiting for SSE MCP response");
+        if (errbuf && errlen && !errbuf[0]) {
+            unsigned secs = (timeout >= 500u) ? (unsigned)((timeout + 500u) / 1000u) : 1u;
+            snprintf(errbuf, errlen, "MCP request timed out after %u s", secs);
+        }
         return -1;
     }
     if (lc->had_err) {
@@ -899,7 +910,7 @@ static int refresh_legacy_sse(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
 
     const char *init_params =
         "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.2.4\"}}";
+        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.2.5\"}}";
     char *res = NULL;
     int rc = legacy_sse_rpc(reg, srv, cfg, ep, conn, &parser, &lc,
                             "initialize", init_params, &res, errbuf, errlen);

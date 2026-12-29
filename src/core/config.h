@@ -55,6 +55,7 @@ typedef struct NtConfig {
     double temperature;
 
     uint32_t timeout_ms;
+    uint32_t mcp_timeout_ms;
     int verify_tls;
     int max_turns;
 

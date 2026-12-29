@@ -21,7 +21,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.2.4 (i686-nt5.0)"
+#define AGENT_VERSION "1.2.5 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -1273,7 +1273,9 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     emit_status(s, "Ready");
     if (stopped) return 0;
 
-    emit_println(s, NT_COL_RED, "[ERROR] reached max_turns limit without final response");
+    char lmsg[128];
+    snprintf(lmsg, sizeof(lmsg), "[ERROR] reached max_turns limit (%d tool steps) without final response", s->cfg->max_turns);
+    emit_println(s, NT_COL_RED, lmsg);
     return -1;
 }
 

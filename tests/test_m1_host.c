@@ -1108,6 +1108,78 @@ static int test_store_reuse_blank_session(void) {
     return 0;
 }
 
+static int test_global_timeouts_and_limits(void) {
+    const char *gpath = "/tmp/ntcode_test_global_limits.json";
+    const char *wpath = "/tmp/ntcode_test_ws_limits.json";
+    const char *winj = "/tmp/ntcode_test_ws_limits_inj.json";
+    const char *gbad = "/tmp/ntcode_test_global_limits_bad.json";
+    char err[128] = {0};
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    CHECK(cfg.mcp_timeout_ms == 60000u, "default mcp_timeout_ms == 60000");
+    CHECK(cfg.timeout_ms == 120000u, "default timeout_ms == 120000");
+    CHECK(cfg.max_turns == 25, "default max_turns == 25");
+    CHECK(cfg.verify_tls == 1, "default verify_tls == 1");
+
+    cfg.mcp_timeout_ms = 90000u;
+    cfg.timeout_ms = 180000u;
+    cfg.max_turns = 75;
+    cfg.verify_tls = 0;
+    CHECK(nt_config_save_file(&cfg, gpath, err, sizeof(err)) == 0, "save global limits");
+    CHECK(nt_config_save_workspace(&cfg, wpath, err, sizeof(err)) == 0, "save workspace limits");
+
+    FILE *f = fopen(wpath, "rb");
+    CHECK(f != NULL, "workspace file open");
+    char raw[2048];
+    size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+    fclose(f);
+    raw[n] = '\0';
+    CHECK(strstr(raw, "\"mcp_timeout_ms\"") == NULL, "workspace must NOT save mcp_timeout_ms");
+    CHECK(strstr(raw, "\"timeout_ms\"") == NULL, "workspace must NOT save timeout_ms");
+    CHECK(strstr(raw, "\"max_turns\"") == NULL, "workspace must NOT save max_turns");
+
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, gpath, err, sizeof(err)) == 0, "load global limits");
+    CHECK(loaded.mcp_timeout_ms == 90000u, "roundtrip mcp_timeout_ms");
+    CHECK(loaded.timeout_ms == 180000u, "roundtrip timeout_ms");
+    CHECK(loaded.max_turns == 75, "roundtrip max_turns");
+    CHECK(loaded.verify_tls == 0, "roundtrip verify_tls");
+
+    f = fopen(winj, "wb");
+    CHECK(f != NULL, "open winj");
+    const char *inj = "{\"mcp_timeout_ms\":5000,\"timeout_ms\":5000,\"max_turns\":3}\n";
+    fwrite(inj, 1, strlen(inj), f);
+    fclose(f);
+    CHECK(nt_config_load_workspace(&loaded, winj, err, sizeof(err)) == 0, "load winj");
+    CHECK(loaded.mcp_timeout_ms == 90000u, "workspace cannot override mcp_timeout_ms");
+    CHECK(loaded.timeout_ms == 180000u, "workspace cannot override timeout_ms");
+    CHECK(loaded.max_turns == 75, "workspace cannot override max_turns");
+
+    f = fopen(gbad, "wb");
+    CHECK(f != NULL, "open gbad");
+    const char *bad = "{\"mcp_timeout_ms\":50,\"timeout_ms\":10,\"max_turns\":9999}\n";
+    fwrite(bad, 1, strlen(bad), f);
+    fclose(f);
+    NtConfig bounded;
+    nt_config_init(&bounded);
+    CHECK(nt_config_load_file(&bounded, gbad, err, sizeof(err)) == 0, "load gbad");
+    CHECK(bounded.mcp_timeout_ms == 60000u, "out-of-range mcp_timeout_ms ignored");
+    CHECK(bounded.timeout_ms == 120000u, "out-of-range timeout_ms ignored");
+    CHECK(bounded.max_turns == 25, "out-of-range max_turns ignored");
+
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    nt_config_free(&bounded);
+    remove(gpath);
+    remove(wpath);
+    remove(winj);
+    remove(gbad);
+    printf("[PASS] global_timeouts_and_limits\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1134,8 +1206,9 @@ int main(void) {
     fails += test_mcp_tools_merge_and_call();
     fails += test_policy_mcp();
     fails += test_store_reuse_blank_session();
+    fails += test_global_timeouts_and_limits();
     if (fails == 0) {
-        printf("All 24 v1.2.4 host tests PASSED.\n");
+        printf("All 25 v1.2.5 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

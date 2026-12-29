@@ -389,7 +389,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.2.4\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.2.5\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }
@@ -432,7 +432,14 @@ static int run_http_exchange(const char *method, const char *url_str,
             /* Graceful peer close on TLS can return MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY (-0x7880). */
             if (n == -0x7880) break;
             if (parser_out->status_code > 0 && parser_out->sse_done) break;
-            if (errbuf && errlen) snprintf(errbuf, errlen, "transport read error: %d", n);
+            if (errbuf && errlen) {
+                if (n == -0x6800) {
+                    unsigned secs = (timeout_ms >= 500u) ? (unsigned)((timeout_ms + 500u) / 1000u) : 1u;
+                    snprintf(errbuf, errlen, "request timed out after %u s", secs);
+                } else {
+                    snprintf(errbuf, errlen, "transport read error: %d", n);
+                }
+            }
             nt_conn_close(conn);
             return -1;
         }
