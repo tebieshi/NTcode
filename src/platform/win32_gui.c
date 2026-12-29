@@ -16,6 +16,7 @@
 
 #include "core/agent_loop.h"
 #include "core/diff.h"
+#include "core/md_lite.h"
 #include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
@@ -31,6 +32,24 @@
 #ifndef EM_SETBKGNDCOLOR
 #define EM_SETBKGNDCOLOR (WM_USER + 67)
 #endif
+#ifndef EM_SETBKGNDCOLOR
+#define EM_SETBKGNDCOLOR (WM_USER + 67)
+#endif
+#ifndef EM_FINDTEXTEXW
+#define EM_FINDTEXTEXW (WM_USER + 124)
+#endif
+#ifndef CFM_BACKCOLOR
+#define CFM_BACKCOLOR 0x04000000
+#endif
+#ifndef CFE_AUTOBACKCOLOR
+#define CFE_AUTOBACKCOLOR 0x04000000
+#endif
+#ifndef FR_DOWN
+#define FR_DOWN 0x00000001
+#endif
+#ifndef FR_MATCHCASE
+#define FR_MATCHCASE 0x00000004
+#endif
 #ifndef NOTIFYICONDATAW_V1_SIZE
 #define NOTIFYICONDATAW_V1_SIZE FIELD_OFFSET(NOTIFYICONDATAW, szTip[64])
 #endif
@@ -45,6 +64,7 @@
 #define NTCODE_PROVIDER_CLASS  L"NTcodeProviderDlg"
 #define NTCODE_MCP_CLASS       L"NTcodeMcpDlg"
 #define NTCODE_PROMPT_CLASS    L"NTcodePromptDlg"
+#define NTCODE_FIND_CLASS      L"NTcodeFindDlg"
 #define NTCODE_WIZARD_CLASS    L"NTcodeSetupWizard"
 
 /* Custom messages */
@@ -108,6 +128,12 @@ enum {
     IDM_MODE_YOLO,
     IDM_MODE_TRUST_CWD,
 
+    IDM_VIEW_FIND,
+    IDM_VIEW_FIND_NEXT,
+    IDM_VIEW_THEME_PAPER,
+    IDM_VIEW_THEME_GREEN,
+    IDM_VIEW_THEME_AMBER,
+
     IDM_TOOLS_UNDO,
     IDM_TOOLS_INSPECTOR,
     IDM_TOOLS_COMPACT,
@@ -143,6 +169,11 @@ enum {
     ID_SET_MCP_TIMEOUT,
     ID_SET_LLM_TIMEOUT,
     ID_SET_VERIFY_TLS,
+    ID_SET_REASON_HIST,
+    ID_SET_CACHE_KEY,
+    ID_SET_THEME,
+    ID_SET_GLOBAL_PATH,
+    ID_SET_WS_PATH,
     ID_SET_SAVE,
     ID_SET_OK,
     ID_SET_CANCEL,
@@ -191,7 +222,12 @@ enum {
 
     ID_PMT_EDIT = 3701,
     ID_PMT_OK,
-    ID_PMT_CANCEL
+    ID_PMT_CANCEL,
+
+    ID_FIND_EDIT = 3801,
+    ID_FIND_CASE,
+    ID_FIND_NEXT,
+    ID_FIND_CLOSE
 };
 
 typedef struct ApprovalReq {
@@ -213,7 +249,7 @@ typedef struct ApprovalState {
 typedef struct SettingsState {
     NtConfig *cfg;
     HWND h_tab;
-    HWND h_page[2];
+    HWND h_page[3];
     int active_tab;
     HWND h_base_url;
     HWND h_api_key;
@@ -222,12 +258,23 @@ typedef struct SettingsState {
     HWND h_effort;
     HWND h_trust;
     HWND h_max_turns;
+    HWND h_reason_hist;
+    HWND h_cache_key;
     HWND h_mcp_timeout;
     HWND h_llm_timeout;
     HWND h_verify_tls;
+    HWND h_theme;
+    HWND h_global_path;
+    HWND h_ws_path;
     int ok_pressed;
     int done;
 } SettingsState;
+
+typedef struct NtTranscriptChunk {
+    NtColor col;
+    char *text;
+    size_t len;
+} NtTranscriptChunk;
 
 typedef struct WorkerTask {
     struct GuiState *g;
@@ -290,6 +337,18 @@ typedef struct GuiState {
     const NtOsCaps *caps;
     NtAgentSession *session;
     NtStrBuf transcript_log;
+    NtTranscriptChunk *chunks;
+    size_t chunk_count;
+    size_t chunk_cap;
+    NtMdState md_state;
+    NtStrBuf md_line_buf;
+    int md_line_active;
+    long md_line_start;
+    HWND h_find_dlg;
+    HWND h_find_edit;
+    HWND h_find_case;
+    char find_query[128];
+    int find_match_case;
     NtUsage last_total_usage;
 
     HANDLE h_worker;
@@ -366,18 +425,300 @@ static void center_on_owner(HWND hwnd, HWND owner, int w, int h) {
     SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void color_to_style(NtColor col, COLORREF *fg, int *bold) {
+typedef struct GuiThemePalette {
+    COLORREF bg;
+    COLORREF def_fg;
+    COLORREF bright_fg;
+    COLORREF dim_fg;
+    COLORREF cyan_fg;
+    COLORREF yellow_fg;
+    COLORREF green_fg;
+    COLORREF red_fg;
+    COLORREF magenta_fg;
+    COLORREF code_fg;
+    COLORREF code_bg;
+    COLORREF block_fg;
+    COLORREF block_bg;
+    COLORREF heading_fg;
+    COLORREF link_fg;
+} GuiThemePalette;
+
+static const GuiThemePalette *get_theme_palette(const GuiState *g) {
+    static const GuiThemePalette P_PAPER = {
+        RGB(255, 255, 255), RGB(20, 20, 20), RGB(12, 12, 12), RGB(110, 110, 110),
+        RGB(0, 88, 138), RGB(148, 92, 0), RGB(0, 118, 0), RGB(185, 0, 0), RGB(128, 0, 128),
+        RGB(132, 32, 64), RGB(240, 240, 244), RGB(24, 24, 32), RGB(244, 244, 248),
+        RGB(0, 56, 112), RGB(0, 72, 168)
+    };
+    static const GuiThemePalette P_CRT_GREEN = {
+        RGB(14, 20, 16), RGB(170, 235, 180), RGB(196, 255, 198), RGB(96, 148, 108),
+        RGB(112, 230, 224), RGB(236, 212, 92), RGB(92, 245, 122), RGB(255, 106, 102), RGB(220, 132, 255),
+        RGB(150, 255, 165), RGB(24, 38, 28), RGB(164, 255, 178), RGB(20, 32, 24),
+        RGB(118, 255, 162), RGB(108, 218, 255)
+    };
+    static const GuiThemePalette P_CRT_AMBER = {
+        RGB(22, 16, 10), RGB(242, 198, 120), RGB(255, 214, 128), RGB(158, 118, 64),
+        RGB(255, 226, 148), RGB(255, 186, 66), RGB(178, 232, 118), RGB(255, 104, 88), RGB(242, 148, 198),
+        RGB(255, 206, 108), RGB(40, 28, 16), RGB(255, 212, 120), RGB(34, 24, 14),
+        RGB(255, 198, 72), RGB(255, 232, 156)
+    };
+    NtUiTheme t = (g && g->cfg) ? g->cfg->ui_theme : NT_THEME_PAPER;
+    if (t == NT_THEME_CRT_GREEN) return &P_CRT_GREEN;
+    if (t == NT_THEME_CRT_AMBER) return &P_CRT_AMBER;
+    return &P_PAPER;
+}
+
+static void color_to_style_themed(const GuiState *g, NtColor col, COLORREF *fg, int *bold) {
+    const GuiThemePalette *p = get_theme_palette(g);
     *bold = 0;
     switch (col) {
-        case NT_COL_BRIGHT:  *fg = RGB(0, 0, 0);     *bold = 1; break;
-        case NT_COL_DIM:     *fg = RGB(110, 110, 110); break;
-        case NT_COL_CYAN:    *fg = RGB(0, 88, 138);  *bold = 1; break;
-        case NT_COL_YELLOW:  *fg = RGB(148, 92, 0);  *bold = 1; break;
-        case NT_COL_GREEN:   *fg = RGB(0, 118, 0);   break;
-        case NT_COL_RED:     *fg = RGB(185, 0, 0);   *bold = 1; break;
-        case NT_COL_MAGENTA: *fg = RGB(128, 0, 128); *bold = 1; break;
-        default:             *fg = RGB(20, 20, 20);  break;
+        case NT_COL_BRIGHT:  *fg = p->bright_fg;  *bold = 1; break;
+        case NT_COL_DIM:     *fg = p->dim_fg;     break;
+        case NT_COL_CYAN:    *fg = p->cyan_fg;    *bold = 1; break;
+        case NT_COL_YELLOW:  *fg = p->yellow_fg;  *bold = 1; break;
+        case NT_COL_GREEN:   *fg = p->green_fg;   break;
+        case NT_COL_RED:     *fg = p->red_fg;     *bold = 1; break;
+        case NT_COL_MAGENTA: *fg = p->magenta_fg; *bold = 1; break;
+        default:             *fg = p->def_fg;     break;
     }
+}
+
+static void riched_append_fmt(GuiState *g, const char *utf8, size_t len,
+                              COLORREF fg, int has_bg, COLORREF bg,
+                              int bold, int italic, int underline,
+                              int mono, int y_height) {
+    if (!g || !g->h_transcript || !utf8 || len == 0) return;
+    char *tmp = (char *)malloc(len + 1);
+    if (!tmp) return;
+    memcpy(tmp, utf8, len);
+    tmp[len] = '\0';
+    wchar_t *w = nt_utf8_to_utf16(tmp);
+    free(tmp);
+    if (!w) return;
+
+    CHARRANGE cr = { -1, -1 };
+    SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+
+    CHARFORMAT2W cf;
+    memset(&cf, 0, sizeof(cf));
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR | CFM_BACKCOLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_FACE | CFM_SIZE;
+    cf.crTextColor = fg;
+    cf.crBackColor = has_bg ? bg : fg;
+    cf.dwEffects = (bold ? CFE_BOLD : 0) |
+                   (italic ? CFE_ITALIC : 0) |
+                   (underline ? CFE_UNDERLINE : 0) |
+                   (has_bg ? 0 : CFE_AUTOBACKCOLOR);
+    cf.yHeight = y_height;
+    wcscpy(cf.szFaceName, mono ? L"Courier New" : L"Tahoma");
+    SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
+    SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
+    free(w);
+}
+
+static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int add_newline) {
+    const GuiThemePalette *p = get_theme_palette(g);
+    NtMdParsedLine pl;
+    nt_md_line_init(&pl);
+    nt_md_parse_line(&g->md_state, line ? line : "", len, &pl);
+
+    for (size_t i = 0; i < pl.count; ++i) {
+        const NtMdSpan *sp = &pl.spans[i];
+        const char *txt = pl.arena.data + sp->offset;
+        switch (sp->kind) {
+            case NT_MD_HEADING: {
+                int yh = (pl.heading_level == 1) ? 220 : (pl.heading_level == 2 ? 205 : 190);
+                riched_append_fmt(g, txt, sp->len, p->heading_fg, 0, 0, 1, 0, 0, 0, yh);
+                break;
+            }
+            case NT_MD_BOLD:
+                riched_append_fmt(g, txt, sp->len, p->bright_fg, 0, 0, 1, 0, 0, 0, 185);
+                break;
+            case NT_MD_ITALIC:
+                riched_append_fmt(g, txt, sp->len, p->def_fg, 0, 0, 0, 1, 0, 0, 185);
+                break;
+            case NT_MD_CODE_INLINE:
+                riched_append_fmt(g, txt, sp->len, p->code_fg, 1, p->code_bg, 0, 0, 0, 1, 175);
+                break;
+            case NT_MD_CODE_BLOCK:
+                riched_append_fmt(g, txt, sp->len, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
+                break;
+            case NT_MD_FENCE:
+                riched_append_fmt(g, txt, sp->len, p->dim_fg, 0, 0, 0, 0, 0, 1, 165);
+                break;
+            case NT_MD_LINK_TEXT:
+                riched_append_fmt(g, txt, sp->len, p->link_fg, 0, 0, 0, 0, 1, 0, 185);
+                break;
+            case NT_MD_LINK_URL:
+                riched_append_fmt(g, txt, sp->len, p->dim_fg, 0, 0, 0, 0, 0, 0, 170);
+                break;
+            default:
+                riched_append_fmt(g, txt, sp->len, p->def_fg, 0, 0, 0, 0, 0, 0, 185);
+                break;
+        }
+    }
+    if (add_newline) {
+        if (pl.is_code_block) {
+            riched_append_fmt(g, "\r\n", 2, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
+        } else {
+            riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 185);
+        }
+    }
+    nt_md_line_free(&pl);
+}
+
+static void flush_md_pending_line(GuiState *g, int reset_fence) {
+    if (!g || !g->use_riched) return;
+    if (g->md_line_active) {
+        CHARRANGE cr = { g->md_line_start, -1 };
+        SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+        SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)L"");
+        if (g->md_line_buf.len > 0) {
+            riched_emit_md_line(g, g->md_line_buf.data, g->md_line_buf.len, 0);
+        }
+        nt_sb_clear(&g->md_line_buf);
+        g->md_line_active = 0;
+        g->md_line_start = 0;
+    }
+    if (reset_fence) {
+        nt_md_state_init(&g->md_state);
+    }
+}
+
+static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, size_t len) {
+    if (!g || !g->h_transcript || !data || len == 0) return;
+
+    if (!g->use_riched) {
+        wchar_t *w = nt_utf8_to_utf16(data);
+        if (!w) return;
+        int text_len = GetWindowTextLengthW(g->h_transcript);
+        SendMessageW(g->h_transcript, EM_SETSEL, (WPARAM)text_len, (LPARAM)text_len);
+        SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
+        free(w);
+        return;
+    }
+
+    if (col == NT_COL_BRIGHT) {
+        size_t pos = 0;
+        while (pos < len) {
+            const char *nl = (const char *)memchr(data + pos, '\n', len - pos);
+            if (nl) {
+                size_t seg = (size_t)(nl - (data + pos));
+                while (seg > 0 && data[pos + seg - 1] == '\r') --seg;
+                if (g->md_line_active) {
+                    if (seg > 0) nt_sb_append(&g->md_line_buf, data + pos, seg);
+                    CHARRANGE cr = { g->md_line_start, -1 };
+                    SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+                    SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)L"");
+                    riched_emit_md_line(g, g->md_line_buf.data, g->md_line_buf.len, 1);
+                    nt_sb_clear(&g->md_line_buf);
+                    g->md_line_active = 0;
+                } else {
+                    riched_emit_md_line(g, data + pos, seg, 1);
+                }
+                pos = (size_t)(nl - data) + 1;
+            } else {
+                size_t seg = len - pos;
+                if (!g->md_line_active) {
+                    CHARRANGE end_cr = { -1, -1 };
+                    SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&end_cr);
+                    SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&end_cr);
+                    g->md_line_start = end_cr.cpMax;
+                    g->md_line_active = 1;
+                }
+                nt_sb_append(&g->md_line_buf, data + pos, seg);
+                const GuiThemePalette *p = get_theme_palette(g);
+                if (g->md_state.in_code_fence) {
+                    riched_append_fmt(g, data + pos, seg, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
+                } else {
+                    riched_append_fmt(g, data + pos, seg, p->def_fg, 0, 0, 0, 0, 0, 0, 185);
+                }
+                break;
+            }
+        }
+        return;
+    }
+
+    flush_md_pending_line(g, 1);
+    COLORREF fg = RGB(20, 20, 20);
+    int bold = 0;
+    color_to_style_themed(g, col, &fg, &bold);
+    riched_append_fmt(g, data, len, fg, 0, 0, bold, 0, 0, 1, 180);
+}
+
+static void free_transcript_chunks(GuiState *g) {
+    if (!g) return;
+    for (size_t i = 0; i < g->chunk_count; ++i) {
+        free(g->chunks[i].text);
+    }
+    free(g->chunks);
+    g->chunks = NULL;
+    g->chunk_count = 0;
+    g->chunk_cap = 0;
+}
+
+static void clear_transcript_ui(GuiState *g) {
+    if (!g) return;
+    nt_sb_clear(&g->transcript_log);
+    free_transcript_chunks(g);
+    nt_sb_clear(&g->md_line_buf);
+    g->md_line_active = 0;
+    g->md_line_start = 0;
+    nt_md_state_init(&g->md_state);
+    if (g->h_transcript) SetWindowTextW(g->h_transcript, L"");
+}
+
+static void record_transcript_chunk(GuiState *g, NtColor col, const char *data, size_t len) {
+    if (!g || !data || len == 0) return;
+    if (g->chunk_count > 0 && g->chunks[g->chunk_count - 1].col == col) {
+        NtTranscriptChunk *last = &g->chunks[g->chunk_count - 1];
+        if (last->len + len <= 65536u) {
+            char *nt = (char *)realloc(last->text, last->len + len + 1);
+            if (nt) {
+                memcpy(nt + last->len, data, len);
+                nt[last->len + len] = '\0';
+                last->text = nt;
+                last->len += len;
+                return;
+            }
+        }
+    }
+    if (g->chunk_count >= g->chunk_cap) {
+        size_t nc = g->chunk_cap ? g->chunk_cap * 2 : 32;
+        NtTranscriptChunk *na = (NtTranscriptChunk *)realloc(g->chunks, nc * sizeof(NtTranscriptChunk));
+        if (!na) return;
+        g->chunks = na;
+        g->chunk_cap = nc;
+    }
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return;
+    memcpy(copy, data, len);
+    copy[len] = '\0';
+    g->chunks[g->chunk_count].col = col;
+    g->chunks[g->chunk_count].text = copy;
+    g->chunks[g->chunk_count].len = len;
+    g->chunk_count++;
+}
+
+static void apply_transcript_theme(GuiState *g) {
+    if (!g || !g->h_transcript) return;
+    const GuiThemePalette *p = get_theme_palette(g);
+    SendMessageW(g->h_transcript, WM_SETREDRAW, FALSE, 0);
+    if (g->use_riched) {
+        SendMessageW(g->h_transcript, EM_SETBKGNDCOLOR, 0, (LPARAM)p->bg);
+    }
+    SetWindowTextW(g->h_transcript, L"");
+    nt_sb_clear(&g->md_line_buf);
+    g->md_line_active = 0;
+    g->md_line_start = 0;
+    nt_md_state_init(&g->md_state);
+    for (size_t i = 0; i < g->chunk_count; ++i) {
+        render_transcript_chunk(g, g->chunks[i].col, g->chunks[i].text, g->chunks[i].len);
+    }
+    flush_md_pending_line(g, 1);
+    SendMessageW(g->h_transcript, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g->h_transcript, NULL, TRUE);
+    SendMessageW(g->h_transcript, WM_VSCROLL, (WPARAM)SB_BOTTOM, 0);
 }
 
 static void append_transcript(GuiState *g, NtColor col, const char *utf8) {
@@ -392,38 +733,9 @@ static void append_transcript(GuiState *g, NtColor col, const char *utf8) {
     }
 
     nt_sb_append(&g->transcript_log, crlf.data, crlf.len);
-
-    wchar_t *w = nt_utf8_to_utf16(crlf.data);
+    record_transcript_chunk(g, col, crlf.data, crlf.len);
+    render_transcript_chunk(g, col, crlf.data, crlf.len);
     nt_sb_free(&crlf);
-    if (!w) return;
-
-    /* Move selection to end without disturbing read-only protection */
-    if (g->use_riched) {
-        CHARRANGE cr = { -1, -1 };
-        SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
-    } else {
-        int text_len = GetWindowTextLengthW(g->h_transcript);
-        SendMessageW(g->h_transcript, EM_SETSEL, (WPARAM)text_len, (LPARAM)text_len);
-    }
-
-    if (g->use_riched) {
-        COLORREF fg = RGB(20, 20, 20);
-        int bold = 0;
-        color_to_style(col, &fg, &bold);
-
-        CHARFORMATW cf;
-        memset(&cf, 0, sizeof(cf));
-        cf.cbSize = sizeof(CHARFORMATW);
-        cf.dwMask = CFM_COLOR | CFM_BOLD | CFM_FACE | CFM_SIZE;
-        cf.crTextColor = fg;
-        cf.dwEffects = bold ? CFE_BOLD : 0;
-        cf.yHeight = 180; /* 9pt in twips */
-        wcscpy(cf.szFaceName, L"Courier New");
-        SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
-    }
-
-    SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
-    free(w);
     SendMessageW(g->h_transcript, WM_VSCROLL, (WPARAM)SB_BOTTOM, 0);
 }
 
@@ -556,6 +868,10 @@ static void sync_mode_ui(GuiState *g) {
                       MF_BYCOMMAND | (th ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(g->hmenu, IDM_TOOLS_TOKENS,
                       MF_BYCOMMAND | (g->show_token_lines ? MF_CHECKED : MF_UNCHECKED));
+        UINT tid = IDM_VIEW_THEME_PAPER;
+        if (g->cfg->ui_theme == NT_THEME_CRT_GREEN) tid = IDM_VIEW_THEME_GREEN;
+        else if (g->cfg->ui_theme == NT_THEME_CRT_AMBER) tid = IDM_VIEW_THEME_AMBER;
+        CheckMenuRadioItem(g->hmenu, IDM_VIEW_THEME_PAPER, IDM_VIEW_THEME_AMBER, tid, MF_BYCOMMAND);
     }
     update_title(g);
     update_status_bar(g);
@@ -760,6 +1076,355 @@ static void on_tree_dblclk(GuiState *g) {
         free(wi);
         SetFocus(g->h_input);
     }
+}
+
+static void insert_path_in_prompt(GuiState *g, const char *path) {
+    if (!g || !g->h_input || !path || !path[0]) return;
+    int need_q = (strchr(path, ' ') != NULL);
+    char ins[MAX_PATH * 2 + 8];
+    if (need_q) snprintf(ins, sizeof(ins), "\"%s\" ", path);
+    else snprintf(ins, sizeof(ins), "%s ", path);
+    wchar_t *wi = nt_utf8_to_utf16(ins);
+    if (wi) {
+        SendMessageW(g->h_input, EM_REPLACESEL, TRUE, (LPARAM)wi);
+        free(wi);
+        SetFocus(g->h_input);
+    }
+}
+
+static void launch_cmd_in_dir(const char *full_dir) {
+    if (!full_dir || !full_dir[0]) return;
+    wchar_t *wdir = nt_utf8_to_utf16(full_dir);
+    if (!wdir) return;
+    wchar_t cmdline[64];
+    wcscpy(cmdline, L"cmd.exe /K");
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, wdir, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    free(wdir);
+}
+
+static void launch_powershell_in_dir(const GuiState *g, const char *full_dir) {
+    if (!full_dir || !full_dir[0]) return;
+    wchar_t *wdir = nt_utf8_to_utf16(full_dir);
+    if (!wdir) return;
+    const char *ps = (g && g->caps && g->caps->powershell_path[0])
+        ? g->caps->powershell_path
+        : "powershell.exe";
+    char cmd_u[MAX_PATH * 2 + 32];
+    snprintf(cmd_u, sizeof(cmd_u), "\"%s\" -NoExit", ps);
+    wchar_t *wcmd = nt_utf8_to_utf16(cmd_u);
+    if (wcmd) {
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, wdir, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        free(wcmd);
+    }
+    free(wdir);
+}
+
+static void launch_notepad_on_file(const char *full_path) {
+    if (!full_path || !full_path[0]) return;
+    char cmd_u[MAX_PATH * 2 + 32];
+    snprintf(cmd_u, sizeof(cmd_u), "notepad.exe \"%s\"", full_path);
+    wchar_t *wcmd = nt_utf8_to_utf16(cmd_u);
+    if (wcmd) {
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        free(wcmd);
+    }
+}
+
+static void on_ws_tree_rclick(GuiState *g) {
+    if (!g || !g->h_tree) return;
+    DWORD mp = GetMessagePos();
+    POINT pt = { (int)(short)LOWORD(mp), (int)(short)HIWORD(mp) };
+    POINT cpt = pt;
+    ScreenToClient(g->h_tree, &cpt);
+
+    TVHITTESTINFO ht;
+    memset(&ht, 0, sizeof(ht));
+    ht.pt = cpt;
+    HTREEITEM h_hit = (HTREEITEM)SendMessageW(g->h_tree, TVM_HITTEST, 0, (LPARAM)&ht);
+    if (!h_hit) return;
+    SendMessageW(g->h_tree, TVM_SELECTITEM, TVGN_CARET, (LPARAM)h_hit);
+
+    TVITEMW ti;
+    memset(&ti, 0, sizeof(ti));
+    ti.mask = TVIF_PARAM;
+    ti.hItem = h_hit;
+    if (!SendMessageW(g->h_tree, TVM_GETITEMW, 0, (LPARAM)&ti)) return;
+    const char *rel = (const char *)(intptr_t)ti.lParam;
+    if (!rel) return;
+
+    const char *cwd = g->session ? nt_session_cwd(g->session) : ".";
+    char full[MAX_PATH * 2];
+    if (rel[0]) snprintf(full, sizeof(full), "%s\\%s", cwd, rel);
+    else snprintf(full, sizeof(full), "%s", cwd);
+
+    int is_dir = (rel[0] == '\0');
+    if (rel[0]) {
+        wchar_t *wf = nt_utf8_to_utf16(full);
+        if (wf) {
+            DWORD attr = GetFileAttributesW(wf);
+            free(wf);
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                is_dir = 1;
+            }
+        }
+    }
+
+    HMENU pm = CreatePopupMenu();
+    AppendMenuW(pm, MF_STRING, 1, L"&Reveal in Explorer");
+
+    HMENU sub = CreatePopupMenu();
+    if (!is_dir) {
+        AppendMenuW(sub, MF_STRING, 2, L"&Notepad");
+    } else {
+        AppendMenuW(sub, MF_STRING, 3, L"&Command Prompt (cmd)");
+        if (g->caps && g->caps->has_powershell) {
+            AppendMenuW(sub, MF_STRING, 4, L"&PowerShell");
+        }
+    }
+    AppendMenuW(pm, MF_POPUP, (UINT_PTR)sub, L"&Open in");
+
+    if (rel[0]) {
+        AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(pm, MF_STRING, 5, L"&Insert Path in Prompt");
+    }
+
+    UINT cmd = (UINT)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g->hwnd, NULL);
+    PostMessageW(g->hwnd, WM_NULL, 0, 0);
+    DestroyMenu(pm); /* destroys attached submenu too */
+
+    if (cmd == 1) {
+        char arg_u[MAX_PATH * 2 + 16];
+        if (rel[0]) snprintf(arg_u, sizeof(arg_u), "/select,\"%s\"", full);
+        else snprintf(arg_u, sizeof(arg_u), "\"%s\"", full);
+        wchar_t *warg = nt_utf8_to_utf16(arg_u);
+        if (warg) {
+            ShellExecuteW(g->hwnd, L"open", L"explorer.exe", warg, NULL, SW_SHOWNORMAL);
+            free(warg);
+        }
+    } else if (cmd == 2) {
+        launch_notepad_on_file(full);
+    } else if (cmd == 3) {
+        launch_cmd_in_dir(full);
+    } else if (cmd == 4) {
+        launch_powershell_in_dir(g, full);
+    } else if (cmd == 5) {
+        insert_path_in_prompt(g, rel);
+    }
+}
+
+static void handle_drop_files(GuiState *g, HDROP hdrop) {
+    if (!g || !hdrop) return;
+    UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
+    const char *cwd = g->session ? nt_session_cwd(g->session) : "";
+    size_t cwd_len = strlen(cwd);
+    while (cwd_len > 0 && (cwd[cwd_len - 1] == '\\' || cwd[cwd_len - 1] == '/')) --cwd_len;
+
+    for (UINT i = 0; i < count; ++i) {
+        UINT wlen = DragQueryFileW(hdrop, i, NULL, 0);
+        if (wlen == 0) continue;
+        wchar_t *wbuf = (wchar_t *)calloc((size_t)wlen + 1, sizeof(wchar_t));
+        if (!wbuf) continue;
+        DragQueryFileW(hdrop, i, wbuf, wlen + 1);
+        char *u = nt_utf16_to_utf8(wbuf);
+        free(wbuf);
+        if (!u) continue;
+
+        const char *ins = u;
+        if (cwd_len > 0 && nt_strnicmp(u, cwd, cwd_len) == 0 &&
+            (u[cwd_len] == '\\' || u[cwd_len] == '/') && u[cwd_len + 1] != '\0') {
+            ins = u + cwd_len + 1;
+        }
+        insert_path_in_prompt(g, ins);
+        free(u);
+    }
+    DragFinish(hdrop);
+}
+
+/* --- Modeless Find in Transcript dialog (Ctrl+F / F3) --- */
+
+static void find_next_in_transcript(GuiState *g) {
+    if (!g || !g->h_transcript) return;
+    if (g->h_find_edit && IsWindow(g->h_find_edit)) {
+        char *q = get_window_utf8(g->h_find_edit);
+        if (q) {
+            snprintf(g->find_query, sizeof(g->find_query), "%s", q);
+            free(q);
+        }
+    }
+    if (g->h_find_case && IsWindow(g->h_find_case)) {
+        g->find_match_case = (SendMessageW(g->h_find_case, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
+    if (!g->find_query[0]) return;
+
+    wchar_t *wq = nt_utf8_to_utf16(g->find_query);
+    if (!wq) return;
+
+    if (g->use_riched) {
+        CHARRANGE cur = { 0, 0 };
+        SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cur);
+        FINDTEXTEXW ft;
+        memset(&ft, 0, sizeof(ft));
+        ft.chrg.cpMin = cur.cpMax;
+        ft.chrg.cpMax = -1;
+        ft.lpstrText = wq;
+        WPARAM flags = FR_DOWN | (g->find_match_case ? FR_MATCHCASE : 0);
+        LRESULT pos = SendMessageW(g->h_transcript, EM_FINDTEXTEXW, flags, (LPARAM)&ft);
+        if (pos == -1 && cur.cpMax > 0) {
+            ft.chrg.cpMin = 0;
+            ft.chrg.cpMax = -1;
+            pos = SendMessageW(g->h_transcript, EM_FINDTEXTEXW, flags, (LPARAM)&ft);
+        }
+        if (pos != -1) {
+            SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&ft.chrgText);
+            SendMessageW(g->h_transcript, EM_SCROLLCARET, 0, 0);
+            set_status_text(g, "Match found");
+        } else {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Not found: %.100s", g->find_query);
+            set_status_text(g, msg);
+        }
+    } else {
+        DWORD start = 0, end = 0;
+        SendMessageW(g->h_transcript, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+        int tlen = GetWindowTextLengthW(g->h_transcript);
+        if (tlen > 0) {
+            wchar_t *buf = (wchar_t *)calloc((size_t)tlen + 1, sizeof(wchar_t));
+            if (buf) {
+                GetWindowTextW(g->h_transcript, buf, tlen + 1);
+                size_t qlen = wcslen(wq);
+                size_t from = (end <= (DWORD)tlen) ? (size_t)end : 0;
+                const wchar_t *hit = NULL;
+                for (int pass = 0; pass < 2 && !hit; ++pass) {
+                    size_t s0 = (pass == 0) ? from : 0;
+                    for (size_t i = s0; i + qlen <= (size_t)tlen; ++i) {
+                        int ok = g->find_match_case
+                            ? (wcsncmp(buf + i, wq, qlen) == 0)
+                            : (_wcsnicmp(buf + i, wq, qlen) == 0);
+                        if (ok) { hit = buf + i; break; }
+                    }
+                }
+                if (hit) {
+                    size_t idx = (size_t)(hit - buf);
+                    SendMessageW(g->h_transcript, EM_SETSEL, (WPARAM)idx, (LPARAM)(idx + qlen));
+                    SendMessageW(g->h_transcript, EM_SCROLLCARET, 0, 0);
+                    set_status_text(g, "Match found");
+                } else {
+                    set_status_text(g, "Not found");
+                }
+                free(buf);
+            }
+        }
+    }
+    free(wq);
+}
+
+static LRESULT CALLBACK find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GuiState *g = g_state;
+    switch (msg) {
+        case WM_COMMAND: {
+            if (!g) break;
+            int id = LOWORD(wp);
+            if (id == ID_FIND_NEXT) {
+                find_next_in_transcript(g);
+                return 0;
+            }
+            if (id == ID_FIND_CLOSE || id == IDCANCEL) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (g && g->h_find_dlg == hwnd) {
+                g->h_find_dlg = NULL;
+                g->h_find_edit = NULL;
+                g->h_find_case = NULL;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_find_dialog(GuiState *g) {
+    if (!g || !g->hwnd) return;
+    if (g->h_find_dlg && IsWindow(g->h_find_dlg)) {
+        SetActiveWindow(g->h_find_dlg);
+        if (g->h_find_edit) {
+            SendMessageW(g->h_find_edit, EM_SETSEL, 0, -1);
+            SetFocus(g->h_find_edit);
+        }
+        return;
+    }
+
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 356, 86 };
+    AdjustWindowRectEx(&wr, style, FALSE, ex);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+
+    HWND dlg = CreateWindowExW(ex, NTCODE_FIND_CLASS, L"Find in Transcript",
+                               style, 0, 0, win_w, win_h, g->hwnd, NULL, g->hinst, NULL);
+    if (!dlg) return;
+
+    HWND hl = CreateWindowExW(0, L"STATIC", L"Find what:", WS_CHILD | WS_VISIBLE,
+                              10, 15, 62, 18, dlg, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_find_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                     74, 12, 190, 22, dlg, (HMENU)(intptr_t)ID_FIND_EDIT, g->hinst, NULL);
+    SendMessageW(g->h_find_edit, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(g->h_find_edit, g->find_query);
+
+    g->h_find_case = CreateWindowExW(0, L"BUTTON", L"Match &case",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                     74, 44, 120, 20, dlg, (HMENU)(intptr_t)ID_FIND_CASE, g->hinst, NULL);
+    SendMessageW(g->h_find_case, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_find_case, BM_SETCHECK, g->find_match_case ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    HWND hb_next = CreateWindowExW(0, L"BUTTON", L"&Find Next",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                   272, 11, 74, 24, dlg, (HMENU)(intptr_t)ID_FIND_NEXT, g->hinst, NULL);
+    HWND hb_cls = CreateWindowExW(0, L"BUTTON", L"Close",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  272, 41, 74, 24, dlg, (HMENU)(intptr_t)ID_FIND_CLOSE, g->hinst, NULL);
+    SendMessageW(hb_next, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_cls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_find_dlg = dlg;
+    center_on_owner(dlg, g->hwnd, win_w, win_h);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SendMessageW(g->h_find_edit, EM_SETSEL, 0, -1);
+    SetFocus(g->h_find_edit);
 }
 
 /* --- Agent callbacks (invoked on worker thread) --- */
@@ -1080,10 +1745,11 @@ static LRESULT CALLBACK settings_tabpage_proc(HWND hwnd, UINT msg, WPARAM wp, LP
 static void settings_select_tab(SettingsState *ss, int tab) {
     if (!ss) return;
     if (tab < 0) tab = 0;
-    if (tab > 1) tab = 1;
+    if (tab > 2) tab = 2;
     ss->active_tab = tab;
-    if (ss->h_page[0]) ShowWindow(ss->h_page[0], tab == 0 ? SW_SHOW : SW_HIDE);
-    if (ss->h_page[1]) ShowWindow(ss->h_page[1], tab == 1 ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < 3; ++i) {
+        if (ss->h_page[i]) ShowWindow(ss->h_page[i], tab == i ? SW_SHOW : SW_HIDE);
+    }
 }
 
 static void settings_apply_to_cfg(SettingsState *ss) {
@@ -1092,6 +1758,8 @@ static void settings_apply_to_cfg(SettingsState *ss) {
     char *md = get_window_utf8(ss->h_model);
     char *ef = get_window_utf8(ss->h_effort);
     char *mt = get_window_utf8(ss->h_max_turns);
+    char *rh = get_window_utf8(ss->h_reason_hist);
+    char *ck = get_window_utf8(ss->h_cache_key);
     char *mcpt = get_window_utf8(ss->h_mcp_timeout);
     char *llmt = get_window_utf8(ss->h_llm_timeout);
 
@@ -1123,6 +1791,17 @@ static void settings_apply_to_cfg(SettingsState *ss) {
         }
         free(mt);
     }
+    if (rh) {
+        NtReasoningHistory parsed;
+        if (nt_config_parse_reasoning_history(rh, &parsed) == 0) {
+            ss->cfg->reasoning_history = parsed;
+        }
+        free(rh);
+    }
+    if (ck) {
+        snprintf(ss->cfg->prompt_cache_key, sizeof(ss->cfg->prompt_cache_key), "%s", ck);
+        free(ck);
+    }
     if (mcpt) {
         if (mcpt[0]) {
             int secs = atoi(mcpt);
@@ -1142,6 +1821,12 @@ static void settings_apply_to_cfg(SettingsState *ss) {
         free(llmt);
     }
     ss->cfg->verify_tls = (SendMessageW(ss->h_verify_tls, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_theme) {
+        int ts = (int)SendMessageW(ss->h_theme, CB_GETCURSEL, 0, 0);
+        if (ts == 1) ss->cfg->ui_theme = NT_THEME_CRT_GREEN;
+        else if (ts == 2) ss->cfg->ui_theme = NT_THEME_CRT_AMBER;
+        else ss->cfg->ui_theme = NT_THEME_PAPER;
+    }
 }
 
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1218,13 +1903,15 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 static void show_settings_dialog(GuiState *g) {
     if (!g || g->is_busy) return;
 
+    NtUiTheme prev_theme = g->cfg->ui_theme;
+
     SettingsState ss;
     memset(&ss, 0, sizeof(ss));
     ss.cfg = g->cfg;
 
     DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD dlg_ex = WS_EX_DLGMODALFRAME;
-    RECT wr = { 0, 0, 464, 298 };
+    RECT wr = { 0, 0, 472, 324 };
     AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
     int win_w = wr.right - wr.left;
     int win_h = wr.bottom - wr.top;
@@ -1240,7 +1927,7 @@ static void show_settings_dialog(GuiState *g) {
 
     ss.h_tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
-                               10, 10, 444, 242, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
+                               10, 10, 452, 266, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
     SendMessageW(ss.h_tab, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     TCITEMW tci;
@@ -1250,13 +1937,15 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 0, (LPARAM)&tci);
     tci.pszText = L"Agent";
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 1, (LPARAM)&tci);
+    tci.pszText = L"Appearance";
+    SendMessageW(ss.h_tab, TCM_INSERTITEMW, 2, (LPARAM)&tci);
 
-    RECT trc = { 10, 10, 454, 252 };
+    RECT trc = { 10, 10, 462, 276 };
     SendMessageW(ss.h_tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
     int pw = trc.right - trc.left;
     int ph = trc.bottom - trc.top;
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         ss.h_page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, NTCODE_TABPAGE_CLASS, L"",
                                        WS_CHILD | WS_CLIPSIBLINGS,
                                        trc.left, trc.top, pw, ph, dlg, NULL, g->hinst, NULL);
@@ -1335,78 +2024,148 @@ static void show_settings_dialog(GuiState *g) {
 
     /* --- Tab 1: Agent --- */
     HWND p1 = ss.h_page[1];
-    HWND hg1 = CreateWindowExW(0, L"BUTTON", L"Turn Limits (Global)",
+    HWND hg1 = CreateWindowExW(0, L"BUTTON", L"Turn && Context Limits (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 4, pw - 12, 68, p1, NULL, g->hinst, NULL);
+                               6, 4, pw - 12, 112, p1, NULL, g->hinst, NULL);
     SendMessageW(hg1, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     char numbuf[32];
     hl = CreateWindowExW(0, L"STATIC", L"Max tool steps / turn:", WS_CHILD | WS_VISIBLE,
-                         16, 31, 118, 18, p1, NULL, g->hinst, NULL);
+                         16, 26, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_max_turns = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                                     140, 28, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MAX_TURNS, g->hinst, NULL);
+                                     140, 23, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MAX_TURNS, g->hinst, NULL);
     SendMessageW(ss.h_max_turns, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     snprintf(numbuf, sizeof(numbuf), "%d", g->cfg->max_turns > 0 ? g->cfg->max_turns : 25);
     set_window_utf8(ss.h_max_turns, numbuf);
-    hl = CreateWindowExW(0, L"STATIC", L"(1 - 500; stops runaway tool loops)", WS_CHILD | WS_VISIBLE,
-                         212, 31, pw - 228, 18, p1, NULL, g->hinst, NULL);
+    hl = CreateWindowExW(0, L"STATIC", L"(1 - 500; stops runaway loops)", WS_CHILD | WS_VISIBLE,
+                         212, 26, pw - 228, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Reasoning history:", WS_CHILD | WS_VISIBLE,
+                         16, 56, 118, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_reason_hist = CreateWindowExW(0, L"COMBOBOX", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                       140, 53, 140, 90, p1, (HMENU)(intptr_t)ID_SET_REASON_HIST, g->hinst, NULL);
+    SendMessageW(ss.h_reason_hist, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_reason_hist, CB_ADDSTRING, 0, (LPARAM)L"interleaved");
+    SendMessageW(ss.h_reason_hist, CB_ADDSTRING, 0, (LPARAM)L"always");
+    SendMessageW(ss.h_reason_hist, CB_ADDSTRING, 0, (LPARAM)L"drop");
+    int rhsel = 0;
+    if (g->cfg->reasoning_history == NT_REASON_ALWAYS) rhsel = 1;
+    else if (g->cfg->reasoning_history == NT_REASON_DROP) rhsel = 2;
+    SendMessageW(ss.h_reason_hist, CB_SETCURSEL, (WPARAM)rhsel, 0);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Prompt cache key:", WS_CHILD | WS_VISIBLE,
+                         16, 86, 118, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_cache_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                     140, 83, pw - 160, 22, p1, (HMENU)(intptr_t)ID_SET_CACHE_KEY, g->hinst, NULL);
+    SendMessageW(ss.h_cache_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_cache_key, g->cfg->prompt_cache_key);
 
     HWND hg2 = CreateWindowExW(0, L"BUTTON", L"Network Timeouts && TLS (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 80, pw - 12, 114, p1, NULL, g->hinst, NULL);
+                               6, 122, pw - 12, 108, p1, NULL, g->hinst, NULL);
     SendMessageW(hg2, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     hl = CreateWindowExW(0, L"STATIC", L"MCP timeout (sec):", WS_CHILD | WS_VISIBLE,
-                         16, 107, 118, 18, p1, NULL, g->hinst, NULL);
+                         16, 146, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_mcp_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                                       140, 104, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MCP_TIMEOUT, g->hinst, NULL);
+                                       140, 143, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MCP_TIMEOUT, g->hinst, NULL);
     SendMessageW(ss.h_mcp_timeout, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     uint32_t mcp_s = (g->cfg->mcp_timeout_ms >= 1000u) ? ((g->cfg->mcp_timeout_ms + 500u) / 1000u) : 60u;
     snprintf(numbuf, sizeof(numbuf), "%u", (unsigned)mcp_s);
     set_window_utf8(ss.h_mcp_timeout, numbuf);
     hl = CreateWindowExW(0, L"STATIC", L"(5 - 600; remote MCP servers)", WS_CHILD | WS_VISIBLE,
-                         212, 107, pw - 228, 18, p1, NULL, g->hinst, NULL);
+                         212, 146, pw - 228, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     hl = CreateWindowExW(0, L"STATIC", L"LLM timeout (sec):", WS_CHILD | WS_VISIBLE,
-                         16, 137, 118, 18, p1, NULL, g->hinst, NULL);
+                         16, 174, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_llm_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                                       140, 134, 64, 22, p1, (HMENU)(intptr_t)ID_SET_LLM_TIMEOUT, g->hinst, NULL);
+                                       140, 171, 64, 22, p1, (HMENU)(intptr_t)ID_SET_LLM_TIMEOUT, g->hinst, NULL);
     SendMessageW(ss.h_llm_timeout, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     uint32_t llm_s = (g->cfg->timeout_ms >= 1000u) ? ((g->cfg->timeout_ms + 500u) / 1000u) : 120u;
     snprintf(numbuf, sizeof(numbuf), "%u", (unsigned)llm_s);
     set_window_utf8(ss.h_llm_timeout, numbuf);
     hl = CreateWindowExW(0, L"STATIC", L"(10 - 600; chat completions API)", WS_CHILD | WS_VISIBLE,
-                         212, 137, pw - 228, 18, p1, NULL, g->hinst, NULL);
+                         212, 174, pw - 228, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     ss.h_verify_tls = CreateWindowExW(0, L"BUTTON", L"Verify TLS certificates using embedded root CAs",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                      16, 164, pw - 32, 20, p1, (HMENU)(intptr_t)ID_SET_VERIFY_TLS, g->hinst, NULL);
+                                      16, 200, pw - 32, 20, p1, (HMENU)(intptr_t)ID_SET_VERIFY_TLS, g->hinst, NULL);
     SendMessageW(ss.h_verify_tls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_verify_tls, BM_SETCHECK, g->cfg->verify_tls ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    /* --- Tab 2: Appearance & Paths --- */
+    HWND p2 = ss.h_page[2];
+    HWND hg3 = CreateWindowExW(0, L"BUTTON", L"Transcript Theme (Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 4, pw - 12, 68, p2, NULL, g->hinst, NULL);
+    SendMessageW(hg3, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    hl = CreateWindowExW(0, L"STATIC", L"Color theme:", WS_CHILD | WS_VISIBLE,
+                         16, 31, 96, 18, p2, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_theme = CreateWindowExW(0, L"COMBOBOX", L"",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                 118, 28, 190, 90, p2, (HMENU)(intptr_t)ID_SET_THEME, g->hinst, NULL);
+    SendMessageW(ss.h_theme, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_theme, CB_ADDSTRING, 0, (LPARAM)L"Classic Paper (White)");
+    SendMessageW(ss.h_theme, CB_ADDSTRING, 0, (LPARAM)L"CRT Terminal (Phosphor Green)");
+    SendMessageW(ss.h_theme, CB_ADDSTRING, 0, (LPARAM)L"CRT Terminal (Amber)");
+    int thsel = (g->cfg->ui_theme == NT_THEME_CRT_GREEN) ? 1 : (g->cfg->ui_theme == NT_THEME_CRT_AMBER ? 2 : 0);
+    SendMessageW(ss.h_theme, CB_SETCURSEL, (WPARAM)thsel, 0);
+
+    HWND hg4 = CreateWindowExW(0, L"BUTTON", L"Configuration Files (Read-Only)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 82, pw - 12, 118, p2, NULL, g->hinst, NULL);
+    SendMessageW(hg4, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    char gpath_buf[MAX_PATH * 3] = {0};
+    const char *gpath_show = g->cfg->config_path;
+    if (!gpath_show[0] && nt_install_get_global_config_path(gpath_buf, sizeof(gpath_buf)) == 0) {
+        gpath_show = gpath_buf;
+    }
+    hl = CreateWindowExW(0, L"STATIC", L"Global config:", WS_CHILD | WS_VISIBLE,
+                         16, 106, 120, 16, p2, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_global_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
+                                       16, 124, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_GLOBAL_PATH, g->hinst, NULL);
+    SendMessageW(ss.h_global_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_global_path, gpath_show[0] ? gpath_show : "(not saved yet)");
+
+    hl = CreateWindowExW(0, L"STATIC", L"Workspace config:", WS_CHILD | WS_VISIBLE,
+                         16, 152, 140, 16, p2, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_ws_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                   WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
+                                   16, 170, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_WS_PATH, g->hinst, NULL);
+    SendMessageW(ss.h_ws_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_ws_path, g->cfg->workspace_config_path[0] ? g->cfg->workspace_config_path : "(none)");
 
     /* --- Bottom buttons --- */
     HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Global Config",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                   10, 262, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
+                                   10, 286, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
     SendMessageW(hb_save, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&OK",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                 286, 262, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
+                                 294, 286, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
     SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_cancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     374, 262, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
+                                     382, 286, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
     SendMessageW(hb_cancel, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     settings_select_tab(&ss, 0);
@@ -1431,7 +2190,8 @@ static void show_settings_dialog(GuiState *g) {
             break;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            int next_tab = (ss.active_tab == 0) ? 1 : 0;
+            int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+            int next_tab = (ss.active_tab + dir + 3) % 3;
             SendMessageW(ss.h_tab, TCM_SETCURSEL, (WPARAM)next_tab, 0);
             settings_select_tab(&ss, next_tab);
             continue;
@@ -1448,6 +2208,9 @@ static void show_settings_dialog(GuiState *g) {
 
     if (ss.ok_pressed) {
         if (g->session) nt_session_sync_base_cfg(g->session);
+        if (g->cfg->ui_theme != prev_theme) {
+            apply_transcript_theme(g);
+        }
         sync_mode_ui(g);
     }
 }
@@ -1660,8 +2423,7 @@ static void show_sessions_dialog(GuiState *g) {
     free(ss.items);
 
     if (ss.action == 1 && ss.chosen_id[0]) {
-        nt_sb_clear(&g->transcript_log);
-        SetWindowTextW(g->h_transcript, L"");
+        clear_transcript_ui(g);
         char err[256] = {0};
         if (nt_session_resume(g->session, ss.chosen_id, err, sizeof(err)) != 0) {
             append_transcript_line(g, NT_COL_RED, err[0] ? err : "[ERROR] failed to resume session");
@@ -1669,8 +2431,7 @@ static void show_sessions_dialog(GuiState *g) {
         sync_mode_ui(g);
     } else if (ss.action == 2) {
         nt_session_new(g->session);
-        nt_sb_clear(&g->transcript_log);
-        SetWindowTextW(g->h_transcript, L"");
+        clear_transcript_ui(g);
         print_welcome_banner(g);
         sync_mode_ui(g);
     }
@@ -3215,17 +3976,20 @@ static void pick_and_switch_workspace(GuiState *g) {
 static void do_clear_action(GuiState *g) {
     if (!g || g->is_busy || !g->session) return;
     nt_session_clear(g->session);
-    nt_sb_clear(&g->transcript_log);
-    SetWindowTextW(g->h_transcript, L"");
+    clear_transcript_ui(g);
     append_transcript_line(g, NT_COL_GREEN, "Conversation cleared.");
 }
 
-/* --- Subclassed input box (Ctrl+Enter sends) --- */
+/* --- Subclassed input box (Ctrl+Enter sends, drag-and-drop forwards to main window) --- */
 
 static LRESULT CALLBACK input_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     GuiState *g = g_state;
     if (!g) return DefWindowProcW(hwnd, msg, wp, lp);
 
+    if (msg == WM_DROPFILES) {
+        handle_drop_files(g, (HDROP)wp);
+        return 0;
+    }
     if (msg == WM_KEYDOWN && wp == VK_RETURN && (GetKeyState(VK_CONTROL) & 0x8000)) {
         send_prompt_from_input(g);
         return 0;
@@ -3262,6 +4026,15 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_mode, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_TRUST_CWD, L"&Trust Current Directory");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_mode, L"&Mode");
+
+    HMENU m_view = CreatePopupMenu();
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_FIND, L"&Find in Transcript...\tCtrl+F");
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_FIND_NEXT, L"Find &Next\tF3");
+    AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_PAPER, L"Theme: Classic &Paper");
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_GREEN, L"Theme: CRT &Green");
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_AMBER, L"Theme: CRT &Amber");
+    AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_view, L"&View");
 
     HMENU m_tools = CreatePopupMenu();
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_UNDO, L"&Undo Last Turn");
@@ -3579,10 +4352,10 @@ static void create_main_controls(GuiState *g) {
     const wchar_t *tcls = g->use_riched ? RICHEDIT_CLASSW : L"EDIT";
     g->h_transcript = CreateWindowExW(
         WS_EX_CLIENTEDGE, tcls, L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
         0, 0, 200, 200, g->hwnd, (HMENU)(intptr_t)ID_TRANSCRIPT, g->hinst, NULL);
     if (g->use_riched) {
-        SendMessageW(g->h_transcript, EM_SETBKGNDCOLOR, 0, (LPARAM)RGB(255, 255, 255));
+        SendMessageW(g->h_transcript, EM_SETBKGNDCOLOR, 0, (LPARAM)get_theme_palette(g)->bg);
         SendMessageW(g->h_transcript, EM_EXLIMITTEXT, 0, (LPARAM)(4 * 1024 * 1024));
     } else {
         SendMessageW(g->h_transcript, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
@@ -3603,6 +4376,7 @@ static void create_main_controls(GuiState *g) {
     SendMessageW(g->h_input, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     g->orig_input_proc = (WNDPROC)(intptr_t)SetWindowLongW(g->h_input, GWL_WNDPROC,
                                                            (LONG)(intptr_t)input_subclass_proc);
+    DragAcceptFiles(g->h_input, TRUE);
 
     g->h_btn_send = CreateWindowExW(0, L"BUTTON", L"&Send",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
@@ -3632,6 +4406,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CREATE:
             g->hwnd = hwnd;
             create_main_controls(g);
+            DragAcceptFiles(hwnd, TRUE);
+            return 0;
+
+        case WM_DROPFILES:
+            if (g) handle_drop_files(g, (HDROP)wp);
             return 0;
 
         case WM_SIZE:
@@ -3787,6 +4566,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 if (nh->code == NM_DBLCLK) {
                     on_tree_dblclk(g);
+                    return 0;
+                }
+                if (nh->code == NM_RCLICK) {
+                    on_ws_tree_rclick(g);
                     return 0;
                 }
             } else if (nh && nh->idFrom == ID_CAP_TREE) {
@@ -3991,6 +4774,34 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             g->cfg->trust_cwd ? "trust_cwd: enabled" : "trust_cwd: disabled");
                     }
                     return 0;
+                case IDM_VIEW_FIND:
+                    show_find_dialog(g);
+                    return 0;
+                case IDM_VIEW_FIND_NEXT:
+                    if (g->find_query[0]) find_next_in_transcript(g);
+                    else show_find_dialog(g);
+                    return 0;
+                case IDM_VIEW_THEME_PAPER:
+                    g->cfg->ui_theme = NT_THEME_PAPER;
+                    save_global_config_quiet(g);
+                    if (g->session) nt_session_sync_base_cfg(g->session);
+                    apply_transcript_theme(g);
+                    sync_mode_ui(g);
+                    return 0;
+                case IDM_VIEW_THEME_GREEN:
+                    g->cfg->ui_theme = NT_THEME_CRT_GREEN;
+                    save_global_config_quiet(g);
+                    if (g->session) nt_session_sync_base_cfg(g->session);
+                    apply_transcript_theme(g);
+                    sync_mode_ui(g);
+                    return 0;
+                case IDM_VIEW_THEME_AMBER:
+                    g->cfg->ui_theme = NT_THEME_CRT_AMBER;
+                    save_global_config_quiet(g);
+                    if (g->session) nt_session_sync_base_cfg(g->session);
+                    apply_transcript_theme(g);
+                    sync_mode_ui(g);
+                    return 0;
                 case IDM_TOOLS_THINKING:
                     if (!g->is_busy && g->session) {
                         int next = !nt_session_get_thinking(g->session);
@@ -4087,6 +4898,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 g->h_worker = NULL;
             }
             set_busy_ui(g, 0);
+            flush_md_pending_line(g, 1);
             refresh_workspace_tree(g);
             refresh_capabilities_tree(g);
             sync_mode_ui(g);
@@ -4145,6 +4957,8 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     g.cur_hsplit = LoadCursorW(NULL, (LPCWSTR)IDC_SIZENS);
     strcpy(g.status_text, "Ready");
     nt_sb_init(&g.transcript_log);
+    nt_sb_init(&g.md_line_buf);
+    nt_md_state_init(&g.md_state);
 
     /* Load 16x16 custom Win2K pixel-art icons for the Capabilities TreeView. */
     g.h_cap_iml = ImageList_Create(16, 16, ILC_COLOR8 | ILC_MASK, 8, 2);
@@ -4299,6 +5113,16 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     wcpm.lpszClassName = NTCODE_PROMPT_CLASS;
     RegisterClassW(&wcpm);
 
+    WNDCLASSW wcf;
+    memset(&wcf, 0, sizeof(wcf));
+    wcf.lpfnWndProc = find_wnd_proc;
+    wcf.hInstance = g.hinst;
+    wcf.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcf.hIcon = g.icon_sm;
+    wcf.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wcf.lpszClassName = NTCODE_FIND_CLASS;
+    RegisterClassW(&wcf);
+
     g.hmenu = build_menu_bar();
     if (g.hmenu) menu_owned = 1;
 
@@ -4360,6 +5184,18 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            show_find_dialog(&g);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_F3) {
+            if (g.find_query[0]) find_next_in_transcript(&g);
+            else show_find_dialog(&g);
+            continue;
+        }
+        if (g.h_find_dlg && IsDialogMessageW(g.h_find_dlg, &msg)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -4411,6 +5247,12 @@ cleanup:
         DestroyMenu(g.hmenu);
         g.hmenu = NULL;
     }
+    if (g.h_find_dlg && IsWindow(g.h_find_dlg)) {
+        DestroyWindow(g.h_find_dlg);
+        g.h_find_dlg = NULL;
+    }
+    free_transcript_chunks(&g);
+    nt_sb_free(&g.md_line_buf);
     nt_sb_free(&g.transcript_log);
     if (g.font_ui) DeleteObject(g.font_ui);
     if (g.font_bold) DeleteObject(g.font_bold);
@@ -4418,6 +5260,7 @@ cleanup:
     if (g.icon_sm_owned && g.icon_sm) DestroyIcon(g.icon_sm);
     if (g.icon_big_owned && g.icon_big) DestroyIcon(g.icon_big);
     if (g.h_cap_iml) ImageList_Destroy(g.h_cap_iml);
+    UnregisterClassW(NTCODE_FIND_CLASS, g.hinst);
     UnregisterClassW(NTCODE_PROMPT_CLASS, g.hinst);
     UnregisterClassW(NTCODE_MCP_CLASS, g.hinst);
     UnregisterClassW(NTCODE_PROVIDER_CLASS, g.hinst);

@@ -40,6 +40,7 @@ void nt_config_init(NtConfig *cfg) {
     cfg->verify_tls = 1;
     cfg->max_turns = 25;
     cfg->approval_mode = NT_APPROVAL_CONFIRM;
+    cfg->ui_theme = NT_THEME_PAPER;
     cfg->trust_cwd = 0;
     cfg->plain_ui = 0;
 #ifdef _WIN32
@@ -449,6 +450,22 @@ const char *nt_config_reasoning_history_name(NtReasoningHistory rh) {
     }
 }
 
+int nt_config_parse_theme(const char *s, NtUiTheme *out) {
+    if (!s || !out) return -1;
+    if (nt_stricmp(s, "paper") == 0)     { *out = NT_THEME_PAPER;     return 0; }
+    if (nt_stricmp(s, "crt_green") == 0) { *out = NT_THEME_CRT_GREEN; return 0; }
+    if (nt_stricmp(s, "crt_amber") == 0) { *out = NT_THEME_CRT_AMBER; return 0; }
+    return -1;
+}
+
+const char *nt_config_theme_name(NtUiTheme t) {
+    switch (t) {
+        case NT_THEME_CRT_GREEN: return "crt_green";
+        case NT_THEME_CRT_AMBER: return "crt_amber";
+        default:                 return "paper";
+    }
+}
+
 static char *read_text_file_small(const char *path, size_t *out_len) {
     if (!path || !path[0]) return NULL;
 #ifdef _WIN32
@@ -572,6 +589,10 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
     if ((v = yyjson_obj_get(root, "approval_mode")) && yyjson_is_str(v)) {
         NtApprovalMode m;
         if (nt_config_parse_mode(yyjson_get_str(v), &m) == 0) cfg->approval_mode = m;
+    }
+    if ((v = yyjson_obj_get(root, "ui_theme")) && yyjson_is_str(v)) {
+        NtUiTheme t;
+        if (nt_config_parse_theme(yyjson_get_str(v), &t) == 0) cfg->ui_theme = t;
     }
     if ((v = yyjson_obj_get(root, "trust_cwd")) && yyjson_is_bool(v))
         cfg->trust_cwd = yyjson_get_bool(v) ? 1 : 0;
@@ -1044,6 +1065,7 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_obj_add_bool(doc, root, "include_usage", cfg->include_usage ? true : false);
     yyjson_mut_obj_add_str(doc, root, "prompt_cache_key", cfg->prompt_cache_key);
     yyjson_mut_obj_add_str(doc, root, "approval_mode", nt_config_mode_name(cfg->approval_mode));
+    yyjson_mut_obj_add_str(doc, root, "ui_theme", nt_config_theme_name(cfg->ui_theme));
     yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "verify_tls", cfg->verify_tls ? true : false);
     yyjson_mut_obj_add_uint(doc, root, "timeout_ms", (uint64_t)cfg->timeout_ms);

@@ -20,6 +20,12 @@ typedef enum NtApprovalMode {
     NT_APPROVAL_YOLO = 2
 } NtApprovalMode;
 
+typedef enum NtUiTheme {
+    NT_THEME_PAPER = 0,
+    NT_THEME_CRT_GREEN = 1,
+    NT_THEME_CRT_AMBER = 2
+} NtUiTheme;
+
 typedef struct NtProviderConfig {
     char name[64];
     char base_url[256];
@@ -60,6 +66,7 @@ typedef struct NtConfig {
     int max_turns;
 
     NtApprovalMode approval_mode;
+    NtUiTheme ui_theme;
     int trust_cwd;
     int plain_ui;
 
@@ -128,8 +135,10 @@ int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
 /* Parse helpers. */
 int nt_config_parse_mode(const char *s, NtApprovalMode *out);
 int nt_config_parse_reasoning_history(const char *s, NtReasoningHistory *out);
+int nt_config_parse_theme(const char *s, NtUiTheme *out);
 const char *nt_config_mode_name(NtApprovalMode mode);
 const char *nt_config_reasoning_history_name(NtReasoningHistory rh);
+const char *nt_config_theme_name(NtUiTheme t);
 
 /* Write a clean starter ntcode.json file. */
 int nt_config_write_starter(const char *path, char *errbuf, size_t errlen);

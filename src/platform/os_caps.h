@@ -25,6 +25,7 @@ typedef struct NtOsCaps {
     int has_msaa;
     int has_uia;
     int has_powershell;
+    char powershell_path[260];
     int has_advfirewall;
     int has_ipsec;
 

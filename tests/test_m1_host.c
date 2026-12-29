@@ -4,6 +4,7 @@
 
 #include "core/config.h"
 #include "core/diff.h"
+#include "core/md_lite.h"
 #include "core/policy.h"
 #include "core/skills.h"
 #include "core/store.h"
@@ -1180,6 +1181,104 @@ static int test_global_timeouts_and_limits(void) {
     return 0;
 }
 
+static int test_md_lite_parser(void) {
+    NtMdState st;
+    NtMdParsedLine pl;
+    nt_md_state_init(&st);
+    nt_md_line_init(&pl);
+
+    /* Heading with CRLF */
+    CHECK(nt_md_parse_line(&st, "## Win2K Notes\r", 15, &pl) == 0, "parse heading");
+    CHECK(pl.heading_level == 2 && pl.count == 1 && pl.spans[0].kind == NT_MD_HEADING, "heading span");
+    CHECK(pl.spans[0].len == 11 && memcmp(pl.arena.data + pl.spans[0].offset, "Win2K Notes", 11) == 0, "heading text");
+
+    /* Inline bold, italic, code, link */
+    const char *inl = "Use **bold**, *em*, `cmd.exe`, and [Docs](https://learn.microsoft.com)!";
+    CHECK(nt_md_parse_line(&st, inl, strlen(inl), &pl) == 0, "parse inline");
+    int saw_bold = 0, saw_it = 0, saw_code = 0, saw_lt = 0, saw_lu = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        if (pl.spans[i].kind == NT_MD_BOLD) saw_bold = 1;
+        if (pl.spans[i].kind == NT_MD_ITALIC) saw_it = 1;
+        if (pl.spans[i].kind == NT_MD_CODE_INLINE) saw_code = 1;
+        if (pl.spans[i].kind == NT_MD_LINK_TEXT) saw_lt = 1;
+        if (pl.spans[i].kind == NT_MD_LINK_URL) saw_lu = 1;
+    }
+    CHECK(saw_bold && saw_it && saw_code && saw_lt && saw_lu, "all inline spans detected");
+
+    /* Bullet list */
+    const char *bul = "- Item **one**";
+    CHECK(nt_md_parse_line(&st, bul, strlen(bul), &pl) == 0, "parse bullet");
+    CHECK(pl.count == 2 && pl.spans[0].kind == NT_MD_TEXT && strstr(pl.arena.data, "\xE2\x80\xA2") != NULL, "bullet glyph");
+    CHECK(pl.spans[1].kind == NT_MD_BOLD, "bullet inline bold");
+
+    /* Horizontal rule */
+    CHECK(nt_md_parse_line(&st, "---", 3, &pl) == 0 && pl.count == 1 && pl.spans[0].kind == NT_MD_FENCE, "hr fence");
+
+    /* Code fence open -> body -> close */
+    CHECK(nt_md_parse_line(&st, "```bat", 6, &pl) == 0 && st.in_code_fence == 1 && pl.spans[0].kind == NT_MD_FENCE, "fence open");
+    CHECK(strstr(pl.arena.data, "bat") != NULL, "fence lang");
+    CHECK(nt_md_parse_line(&st, "dir **not bold**", 16, &pl) == 0 && pl.is_code_block == 1 &&
+          pl.count == 1 && pl.spans[0].kind == NT_MD_CODE_BLOCK, "code block body raw");
+    CHECK(nt_md_parse_line(&st, "```", 3, &pl) == 0 && st.in_code_fence == 0 && pl.spans[0].kind == NT_MD_FENCE, "fence close");
+
+    /* Unclosed marker stays literal text */
+    const char *unc = "a *unclosed `tick";
+    CHECK(nt_md_parse_line(&st, unc, strlen(unc), &pl) == 0 && pl.count == 1 && pl.spans[0].kind == NT_MD_TEXT, "unclosed literal");
+
+    nt_md_line_free(&pl);
+    printf("[PASS] md_lite_parser\n");
+    return 0;
+}
+
+static int test_ui_theme_config(void) {
+    NtUiTheme t;
+    CHECK(nt_config_parse_theme("paper", &t) == 0 && t == NT_THEME_PAPER, "parse paper");
+    CHECK(nt_config_parse_theme("CRT_GREEN", &t) == 0 && t == NT_THEME_CRT_GREEN, "parse crt_green");
+    CHECK(nt_config_parse_theme("crt_amber", &t) == 0 && t == NT_THEME_CRT_AMBER, "parse crt_amber");
+    CHECK(nt_config_parse_theme("neon_pink", &t) != 0, "reject invalid theme");
+    CHECK(strcmp(nt_config_theme_name(NT_THEME_CRT_GREEN), "crt_green") == 0, "name crt_green");
+
+    const char *gpath = "/tmp/ntcode_test_theme_g.json";
+    const char *wpath = "/tmp/ntcode_test_theme_w.json";
+    const char *winj = "/tmp/ntcode_test_theme_inj.json";
+    char err[128] = {0};
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    CHECK(cfg.ui_theme == NT_THEME_PAPER, "default theme == paper");
+    cfg.ui_theme = NT_THEME_CRT_AMBER;
+    CHECK(nt_config_save_file(&cfg, gpath, err, sizeof(err)) == 0, "save global theme");
+    CHECK(nt_config_save_workspace(&cfg, wpath, err, sizeof(err)) == 0, "save ws without theme");
+
+    FILE *f = fopen(wpath, "rb");
+    CHECK(f != NULL, "open ws theme");
+    char raw[2048];
+    size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+    fclose(f);
+    raw[n] = '\0';
+    CHECK(strstr(raw, "\"ui_theme\"") == NULL, "workspace must NOT save ui_theme");
+
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, gpath, err, sizeof(err)) == 0 && loaded.ui_theme == NT_THEME_CRT_AMBER, "roundtrip ui_theme");
+
+    f = fopen(winj, "wb");
+    CHECK(f != NULL, "open winj");
+    const char *inj = "{\"ui_theme\":\"crt_green\"}\n";
+    fwrite(inj, 1, strlen(inj), f);
+    fclose(f);
+    CHECK(nt_config_load_workspace(&loaded, winj, err, sizeof(err)) == 0 && loaded.ui_theme == NT_THEME_CRT_AMBER,
+          "workspace cannot override ui_theme");
+
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    remove(gpath);
+    remove(wpath);
+    remove(winj);
+    printf("[PASS] ui_theme_config\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1207,8 +1306,10 @@ int main(void) {
     fails += test_policy_mcp();
     fails += test_store_reuse_blank_session();
     fails += test_global_timeouts_and_limits();
+    fails += test_md_lite_parser();
+    fails += test_ui_theme_config();
     if (fails == 0) {
-        printf("All 25 v1.2.5 host tests PASSED.\n");
+        printf("All 27 v1.3.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

@@ -2,6 +2,19 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.3.0] - 2026-12-28
+
+### Added
+- **`RichEdit20W` Markdown-lite rendering (`src/core/md_lite.c`):** Assistant replies now render real **bold**, *italic*, tinted monospace inline `` `code` ``, fenced code blocks, headings, bullets (`•`), horizontal rules, and styled links both live during streaming and across theme switches.
+- **Transcript themes (`View` menu & global `ui_theme`):** Added **Classic Paper**, **CRT Green**, and **CRT Amber** themes persisted in global `config.json` with instant in-place re-rendering.
+- **`Ctrl+F` / `F3` Find in Transcript:** Added a modeless native Win2K Find dialog backed by `EM_FINDTEXTEXW` (with **Match case**, wrap-around, and `ES_NOHIDESEL`).
+- **Drag-and-drop files (`WM_DROPFILES`):** Drop files or folders from Explorer onto NTcode or its prompt box to insert relative (or full), space-quoted paths directly.
+- **Workspace tree context menu:** Right-clicking items in **Workspace** offers **Reveal in Explorer**, **Open in → Notepad** (files), **Open in → Command Prompt (cmd)** (folders), **Open in → PowerShell** (folders, when detected at startup via `PATH` or `WindowsPowerShell\v1.0\powershell.exe`), and **Insert Path in Prompt**.
+- **3-tab Settings dialog:** Added **Appearance** tab (theme + read-only global/workspace config paths) and added `reasoning_history` & `prompt_cache_key` to the **Agent** tab, with `Ctrl+Tab` / `Ctrl+Shift+Tab` tab cycling.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.3.0`.
+
 ## [1.2.5] - 2026-12-28
 
 ### Added

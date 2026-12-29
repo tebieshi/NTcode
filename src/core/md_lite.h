@@ -1,0 +1,51 @@
+#ifndef NTCODE_MD_LITE_H
+#define NTCODE_MD_LITE_H
+
+#include <stddef.h>
+#include "core/strbuf.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum NtMdSpanKind {
+    NT_MD_TEXT = 0,
+    NT_MD_BOLD,
+    NT_MD_ITALIC,
+    NT_MD_CODE_INLINE,
+    NT_MD_CODE_BLOCK,
+    NT_MD_HEADING,
+    NT_MD_FENCE,
+    NT_MD_LINK_TEXT,
+    NT_MD_LINK_URL
+} NtMdSpanKind;
+
+typedef struct NtMdSpan {
+    NtMdSpanKind kind;
+    size_t offset;
+    size_t len;
+} NtMdSpan;
+
+typedef struct NtMdParsedLine {
+    NtStrBuf arena;
+    NtMdSpan *spans;
+    size_t count;
+    size_t cap;
+    int heading_level;
+    int is_code_block;
+} NtMdParsedLine;
+
+typedef struct NtMdState {
+    int in_code_fence;
+} NtMdState;
+
+void nt_md_state_init(NtMdState *st);
+void nt_md_line_init(NtMdParsedLine *pl);
+void nt_md_line_free(NtMdParsedLine *pl);
+int  nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NTCODE_MD_LITE_H */

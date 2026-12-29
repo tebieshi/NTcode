@@ -156,6 +156,29 @@ static int probe_exe_in_path(const wchar_t *exe_name) {
     return (n > 0 && n < MAX_PATH) ? 1 : 0;
 }
 
+static int probe_powershell(char *path_out, size_t path_len) {
+    if (path_out && path_len) path_out[0] = '\0';
+    wchar_t found[MAX_PATH];
+    DWORD n = SearchPathW(NULL, L"powershell.exe", NULL, MAX_PATH, found, NULL);
+    if (n == 0 || n >= MAX_PATH) {
+        wchar_t sysdir[MAX_PATH];
+        UINT sn = GetSystemDirectoryW(sysdir, MAX_PATH);
+        if (sn == 0 || sn >= MAX_PATH - 40) return 0;
+        wcscpy(found, sysdir);
+        wcscat(found, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+        DWORD attr = GetFileAttributesW(found);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return 0;
+        }
+    }
+    if (path_out && path_len) {
+        if (WideCharToMultiByte(CP_UTF8, 0, found, -1, path_out, (int)path_len, NULL, NULL) <= 0) {
+            path_out[0] = '\0';
+        }
+    }
+    return 1;
+}
+
 void nt_os_caps_probe(NtOsCaps *caps) {
     if (!caps) return;
     memset(caps, 0, sizeof(*caps));
@@ -220,7 +243,7 @@ void nt_os_caps_probe(NtOsCaps *caps) {
 
     caps->has_msaa = probe_dll_present(L"oleacc.dll");
     caps->has_uia = probe_dll_present(L"uiautomationcore.dll");
-    caps->has_powershell = probe_exe_in_path(L"powershell.exe");
+    caps->has_powershell = probe_powershell(caps->powershell_path, sizeof(caps->powershell_path));
     caps->has_advfirewall = (caps->major >= 6) ? 1 : 0;
     caps->has_ipsec = (caps->major >= 5) ? probe_exe_in_path(L"ipseccmd.exe") || (caps->major == 5 && caps->minor == 0) : 0;
 }
