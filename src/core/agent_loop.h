@@ -4,9 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/bg_tasks.h"
 #include "core/config.h"
 #include "core/skills.h"
 #include "core/store.h"
+#include "core/subagent.h"
 #include "net/llm_client.h"
 #include "net/mcp_client.h"
 #include "platform/console_ui.h"
@@ -26,6 +28,10 @@ typedef struct NtAgentCallbacks {
     void (*on_mode_changed)(NtApprovalMode mode, void *ctx);
     void (*on_cwd_changed)(const char *new_cwd, void *ctx);
     void (*on_status)(const char *status_text, void *ctx);
+    void (*on_bg_event)(int is_subagent, int item_id, const char *label,
+                        const char *role, const char *state_name,
+                        unsigned long exit_code, int want_wakeup,
+                        const char *summary, void *ctx);
     int  (*should_cancel)(void *ctx);
     void *ctx;
 } NtAgentCallbacks;
@@ -33,6 +39,10 @@ typedef struct NtAgentCallbacks {
 typedef struct NtAgentSession NtAgentSession;
 
 NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtAgentCallbacks *cbs);
+NtAgentSession *nt_session_create_subagent(NtAgentSession *parent,
+                                           NtConfig *child_cfg,
+                                           const char *role,
+                                           const NtAgentCallbacks *cbs);
 void nt_session_destroy(NtAgentSession *s);
 
 /* Run one user turn (may loop over tool calls up to max_turns). Returns 0=ok, -1=error. */
@@ -66,6 +76,10 @@ int  nt_session_get_thinking(const NtAgentSession *s);
 const char *nt_session_cwd(const NtAgentSession *s);
 const char *nt_session_id(const NtAgentSession *s);
 NtStore *nt_session_store(NtAgentSession *s);
+NtBgTaskMgr *nt_session_bg_mgr(NtAgentSession *s);
+NtSubagentMgr *nt_session_sub_mgr(NtAgentSession *s);
+void nt_session_bg_running_counts(NtAgentSession *s, int *tasks_out, int *subs_out);
+const char *nt_session_last_assistant_text(const NtAgentSession *s);
 const NtUsage *nt_session_total_usage(const NtAgentSession *s);
 const char *nt_session_version(void);
 

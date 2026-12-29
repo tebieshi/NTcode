@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.3.2 LANGUAGES C CXX)
+project(ntcode VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -39,7 +39,7 @@ add_library(sqlite3_static STATIC
 )
 target_include_directories(sqlite3_static PUBLIC "${TP_DIR}/sqlite3")
 target_compile_definitions(sqlite3_static PRIVATE
-    SQLITE_THREADSAFE=0
+    SQLITE_THREADSAFE=1
     SQLITE_OMIT_LOAD_EXTENSION=1
     SQLITE_OMIT_SHARED_CACHE=1
     SQLITE_WIN32_MALLOC=0
@@ -94,6 +94,8 @@ add_executable(ntcode
     src/core/skills.c
     src/core/store.c
     src/core/policy.c
+    src/core/bg_tasks.c
+    src/core/subagent.c
     src/core/tools_dispatch.c
     src/core/agent_loop.c
     src/tools/fs_tools.c

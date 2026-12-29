@@ -2,6 +2,17 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.4.0] - 2026-12-29
+
+### Added
+- **Background Tasks (`src/core/bg_tasks.h/.c`):** Extended `proc_exec` with `background`, `label`, `is_daemon` (no timeout, no completion wakeup), and `notify_on_exit` (auto-wakes the agent on finish even when idle), plus `task_list`, `task_output`, and `task_stop` tools. Each task runs under a Win2K-safe Job Object, drains stdout/stderr into a 64 KB circular ring buffer and `.ntcode\tasks\task_<id>.log`, and cleans up all child processes on stop or exit.
+- **Built-in Subagents (`src/core/subagent.h/.c`):** Added `subagent_spawn`, `subagent_list`, `subagent_output`, `subagent_wait`, and `subagent_stop` tools (24 built-in tools total). Supports `research` (read-only, locked in `audit` mode) and `worker` (inherits approval policy with serialized GUI approval guard) roles, activates global `subagent_provider` / `subagent_model` overrides, blocks nested subagent spawning, and enforces global `max_subagents` (`1..4`, default `2`, exposed on **Settings → Agent**).
+- **GUI Collapsible Activity Panel & Live Log Viewer:** Added a hidden-by-default right-side split panel (**View → Activity Panel**, **Tools → Tasks & Subagents Panel**, `Ctrl+Shift+T`, or double-clicking the status bar) with **Subagents** on top, **Background Tasks** on bottom, draggable vertical/horizontal splitters, status bar `BG:` counter, modeless 500ms-refreshing **Live Log / Transcript Viewer** (with **Stop** and **Open in Notepad**), and queued async auto-wakeup delivery.
+- **Slash Commands & SQLite Concurrency:** Added `/tasks` and `/subagents` slash commands, serialized shared MCP calls via `CRITICAL_SECTION`, and flipped `SQLITE_THREADSAFE=1` (Serialized mode using stock Win2K `CriticalSection` APIs, zero new DLLs).
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.4.0`.
+
 ## [1.3.2] - 2026-12-28
 
 ### Fixed

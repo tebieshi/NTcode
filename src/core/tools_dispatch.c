@@ -1,6 +1,7 @@
 #include "core/tools_dispatch.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "yyjson.h"
@@ -101,14 +102,18 @@ static const char *const TOOLS_SCHEMA_JSON =
 "  {"
 "    \"type\": \"function\","
 "    \"function\": {"
-"      \"name\": \"proc_exec\","
-"      \"description\": \"Run a command through cmd.exe /C with timeout and Job Object cleanup. Built-in rg, curl (TLS 1.3), and jq shims are automatically on PATH.\","
+"      \"name\": \"proc_exec\",\n"
+"      \"description\": \"Run a command through cmd.exe /C with timeout and Job Object cleanup. Built-in rg, curl (TLS 1.3), and jq shims are automatically on PATH. Set background=true for long jobs or is_daemon=true for servers.\","
 "      \"parameters\": {"
 "        \"type\": \"object\","
 "        \"properties\": {"
 "          \"command\": {\"type\": \"string\", \"description\": \"Command line to execute via cmd.exe /C.\"},"
 "          \"cwd\": {\"type\": \"string\", \"description\": \"Optional working directory.\"},"
-"          \"timeout_ms\": {\"type\": \"integer\", \"description\": \"Optional timeout in milliseconds (default 30000).\"}"
+"          \"timeout_ms\": {\"type\": \"integer\", \"description\": \"Optional timeout in milliseconds (default 30000 foreground, 300000 background; ignored for is_daemon=true).\"},"
+"          \"background\": {\"type\": \"boolean\", \"description\": \"Run asynchronously in the background and return a task_id immediately.\"},"
+"          \"label\": {\"type\": \"string\", \"description\": \"Optional short human-readable label for background tasks.\"},"
+"          \"is_daemon\": {\"type\": \"boolean\", \"description\": \"Long-lived server/watcher (runs indefinitely with no timeout or completion wakeup; implies background=true).\"},"
+"          \"notify_on_exit\": {\"type\": \"boolean\", \"description\": \"If true on a background non-daemon task, notify and wake the agent when it exits even if idle.\"}"
 "        },"
 "        \"required\": [\"command\"]"
 "      }"
@@ -287,6 +292,112 @@ static const char *const TOOLS_SCHEMA_JSON =
 "        \"required\": [\"action\"]"
 "      }"
 "    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"task_list\","
+"      \"description\": \"List background tasks started via proc_exec(background=true) with state, PID, elapsed seconds, bytes, and log path.\","
+"      \"parameters\": {\"type\": \"object\", \"properties\": {}}"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"task_output\","
+"      \"description\": \"Read recent output tail from a background task's 64 KB ring buffer.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"task_id\": {\"type\": \"integer\", \"description\": \"Background task ID returned by proc_exec.\"},"
+"          \"tail_bytes\": {\"type\": \"integer\", \"description\": \"Optional max bytes from end of output (default 16384, max 65536).\"}"
+"        },"
+"        \"required\": [\"task_id\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"task_stop\","
+"      \"description\": \"Terminate a running background task and its child process tree.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"task_id\": {\"type\": \"integer\", \"description\": \"Background task ID to stop.\"}"
+"        },"
+"        \"required\": [\"task_id\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"subagent_spawn\","
+"      \"description\": \"Spawn an autonomous subagent in its own isolated context. role='research' (default) is locked to read-only audit mode; role='worker' inherits approval policy and can edit files/run commands.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"prompt\": {\"type\": \"string\", \"description\": \"Clear, self-contained task description for the subagent.\"},"
+"          \"label\": {\"type\": \"string\", \"description\": \"Optional short label shown in the Activity panel.\"},"
+"          \"role\": {\"type\": \"string\", \"enum\": [\"research\", \"worker\"], \"description\": \"Subagent role (default: research).\"},"
+"          \"notify_on_done\": {\"type\": \"boolean\", \"description\": \"If true, wake the parent agent with the result when finished even if idle.\"}"
+"        },"
+"        \"required\": [\"prompt\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"subagent_list\","
+"      \"description\": \"List active and finished subagents with role, model, state, elapsed time, and token usage.\","
+"      \"parameters\": {\"type\": \"object\", \"properties\": {}}"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"subagent_output\","
+"      \"description\": \"Get a subagent's final reply (or full recent transcript when include_transcript=true).\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"subagent_id\": {\"type\": \"integer\", \"description\": \"Subagent ID returned by subagent_spawn.\"},"
+"          \"include_transcript\": {\"type\": \"boolean\", \"description\": \"Return full transcript tail instead of only the final reply.\"}"
+"        },"
+"        \"required\": [\"subagent_id\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"subagent_wait\","
+"      \"description\": \"Wait for a running subagent to finish (up to timeout_ms, default 120000).\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"subagent_id\": {\"type\": \"integer\", \"description\": \"Subagent ID to wait for.\"},"
+"          \"timeout_ms\": {\"type\": \"integer\", \"description\": \"Optional timeout in milliseconds (max 300000).\"}"
+"        },"
+"        \"required\": [\"subagent_id\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"subagent_stop\","
+"      \"description\": \"Request graceful cancellation of a running subagent.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"subagent_id\": {\"type\": \"integer\", \"description\": \"Subagent ID to stop.\"}"
+"        },"
+"        \"required\": [\"subagent_id\"]"
+"      }"
+"    }"
 "  }"
 "]";
 
@@ -296,7 +407,9 @@ static const char *const BUILTIN_TOOL_NAMES[] = {
     "reg_query", "reg_write", "svc_manage", "sys_inspect",
     "com_inspect", "com_eval",
     "win32_ui", "a11y_tree",
-    "screen_capture", "input_send"
+    "screen_capture", "input_send",
+    "task_list", "task_output", "task_stop",
+    "subagent_spawn", "subagent_list", "subagent_output", "subagent_wait", "subagent_stop"
 };
 
 const char *nt_tools_schema_json(void) {
@@ -312,6 +425,382 @@ char *nt_tools_build_merged_schema_json(const NtConfig *cfg, const NtMcpRegistry
     return nt_mcp_merge_tools_schema_json(TOOLS_SCHEMA_JSON, cfg, mcp);
 }
 
+char *nt_tools_build_merged_schema_json_ex(const NtConfig *cfg, const NtMcpRegistry *mcp, int is_subagent) {
+    char *merged = nt_mcp_merge_tools_schema_json(TOOLS_SCHEMA_JSON, cfg, mcp);
+    if (!merged || !is_subagent) return merged;
+
+    yyjson_doc *doc = yyjson_read(merged, strlen(merged), 0);
+    if (!doc || !yyjson_is_arr(yyjson_doc_get_root(doc))) {
+        if (doc) yyjson_doc_free(doc);
+        return merged;
+    }
+
+    yyjson_mut_doc *odoc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *oarr = yyjson_mut_arr(odoc);
+    yyjson_mut_doc_set_root(odoc, oarr);
+
+    size_t idx, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(yyjson_doc_get_root(doc), idx, max, item) {
+        yyjson_val *fn = yyjson_obj_get(item, "function");
+        yyjson_val *nv = fn ? yyjson_obj_get(fn, "name") : NULL;
+        const char *nm = (nv && yyjson_is_str(nv)) ? yyjson_get_str(nv) : NULL;
+        if (nm && strncmp(nm, "subagent_", 9) == 0) continue;
+        yyjson_mut_val *cp = yyjson_val_mut_copy(odoc, item);
+        if (cp) yyjson_mut_arr_add_val(oarr, cp);
+    }
+
+    char *out = yyjson_mut_write(odoc, 0, NULL);
+    yyjson_mut_doc_free(odoc);
+    yyjson_doc_free(doc);
+    free(merged);
+    return out;
+}
+
+static char *make_simple_error(const char *msg) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", false);
+    yyjson_mut_obj_add_str(doc, root, "error", msg ? msg : "error");
+    char *s = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return s;
+}
+
+static char *handle_proc_exec_or_bg(NtToolExecCtx *ctx, const char *args_json, const NtOsCaps *caps) {
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return nt_tool_proc_exec(args_json, caps);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *bv = yyjson_is_obj(root) ? yyjson_obj_get(root, "background") : NULL;
+    yyjson_val *dv = yyjson_is_obj(root) ? yyjson_obj_get(root, "is_daemon") : NULL;
+    int is_daemon = (dv && yyjson_is_bool(dv) && yyjson_get_bool(dv)) ? 1 : 0;
+    int is_bg = is_daemon || (bv && yyjson_is_bool(bv) && yyjson_get_bool(bv));
+    if (!is_bg) {
+        yyjson_doc_free(doc);
+        return nt_tool_proc_exec(args_json, caps);
+    }
+
+    if (!ctx || !ctx->bg_mgr) {
+        yyjson_doc_free(doc);
+        return make_simple_error("background task manager unavailable");
+    }
+
+    yyjson_val *cv = yyjson_obj_get(root, "command");
+    if (!cv || !yyjson_is_str(cv)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: command");
+    }
+    yyjson_val *lv = yyjson_obj_get(root, "label");
+    yyjson_val *cwdv = yyjson_obj_get(root, "cwd");
+    yyjson_val *tv = yyjson_obj_get(root, "timeout_ms");
+    yyjson_val *nv = yyjson_obj_get(root, "notify_on_exit");
+
+    NtBgTaskStartOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.command = yyjson_get_str(cv);
+    opts.label = (lv && yyjson_is_str(lv)) ? yyjson_get_str(lv) : NULL;
+    opts.cwd = (cwdv && yyjson_is_str(cwdv)) ? yyjson_get_str(cwdv) : ctx->workspace_cwd;
+    opts.timeout_ms = (tv && yyjson_is_uint(tv)) ? (uint32_t)yyjson_get_uint(tv) : 0;
+    opts.is_daemon = is_daemon;
+    opts.notify_on_exit = (nv && yyjson_is_bool(nv) && yyjson_get_bool(nv) && !is_daemon) ? 1 : 0;
+
+    NtBgTaskInfo info;
+    char err[256] = {0};
+    int tid = nt_bg_task_start(ctx->bg_mgr, &opts, &info, err, sizeof(err));
+    yyjson_doc_free(doc);
+    if (tid <= 0) return make_simple_error(err[0] ? err : "failed to start background task");
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_bool(od, r, "background", true);
+    yyjson_mut_obj_add_int(od, r, "task_id", info.id);
+    yyjson_mut_obj_add_str(od, r, "label", info.label);
+    yyjson_mut_obj_add_str(od, r, "state", nt_bg_state_name(info.state));
+    yyjson_mut_obj_add_uint(od, r, "pid", info.pid);
+    yyjson_mut_obj_add_bool(od, r, "is_daemon", info.is_daemon != 0);
+    yyjson_mut_obj_add_bool(od, r, "notify_on_exit", info.notify_on_exit != 0);
+    yyjson_mut_obj_add_str(od, r, "log_path", info.log_path);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_task_list(NtToolExecCtx *ctx) {
+    NtBgTaskInfo *items = NULL;
+    size_t count = 0;
+    if (ctx && ctx->bg_mgr) {
+        nt_bg_task_list(ctx->bg_mgr, &items, &count);
+    }
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_uint(od, r, "count", (uint64_t)count);
+    yyjson_mut_val *arr = yyjson_mut_arr(od);
+    for (size_t i = 0; i < count; ++i) {
+        yyjson_mut_val *o = yyjson_mut_obj(od);
+        yyjson_mut_obj_add_int(od, o, "task_id", items[i].id);
+        yyjson_mut_obj_add_str(od, o, "label", items[i].label);
+        yyjson_mut_obj_add_str(od, o, "command", items[i].command);
+        yyjson_mut_obj_add_str(od, o, "state", nt_bg_state_name(items[i].state));
+        yyjson_mut_obj_add_uint(od, o, "exit_code", items[i].exit_code);
+        yyjson_mut_obj_add_uint(od, o, "pid", items[i].pid);
+        yyjson_mut_obj_add_uint(od, o, "elapsed_sec", items[i].elapsed_sec);
+        yyjson_mut_obj_add_uint(od, o, "total_bytes", items[i].total_bytes);
+        yyjson_mut_obj_add_bool(od, o, "is_daemon", items[i].is_daemon != 0);
+        yyjson_mut_obj_add_bool(od, o, "notify_on_exit", items[i].notify_on_exit != 0);
+        yyjson_mut_obj_add_str(od, o, "log_path", items[i].log_path);
+        yyjson_mut_arr_add_val(arr, o);
+    }
+    yyjson_mut_obj_add_val(od, r, "tasks", arr);
+    free(items);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_task_output(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->bg_mgr) return make_simple_error("background task manager unavailable");
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *idv = yyjson_obj_get(root, "task_id");
+    if (!idv || !yyjson_is_int(idv)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required integer parameter: task_id");
+    }
+    int tid = (int)yyjson_get_int(idv);
+    yyjson_val *tv = yyjson_obj_get(root, "tail_bytes");
+    size_t tail = (tv && yyjson_is_uint(tv)) ? (size_t)yyjson_get_uint(tv) : 16384u;
+    yyjson_doc_free(doc);
+
+    NtStrBuf out;
+    nt_sb_init(&out);
+    uint64_t total = 0;
+    int trunc = 0;
+    NtBgTaskState st = NT_BG_FAILED;
+    unsigned long ec = 0;
+    if (nt_bg_task_read_output(ctx->bg_mgr, tid, tail, &out, &total, &trunc, &st, &ec) != 0) {
+        nt_sb_free(&out);
+        return make_simple_error("task not found");
+    }
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_int(od, r, "task_id", tid);
+    yyjson_mut_obj_add_str(od, r, "state", nt_bg_state_name(st));
+    yyjson_mut_obj_add_uint(od, r, "exit_code", ec);
+    yyjson_mut_obj_add_uint(od, r, "total_bytes", total);
+    yyjson_mut_obj_add_bool(od, r, "truncated", trunc != 0);
+    yyjson_mut_obj_add_str(od, r, "output", out.data ? out.data : "");
+    nt_sb_free(&out);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_task_stop(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->bg_mgr) return make_simple_error("background task manager unavailable");
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *idv = yyjson_obj_get(yyjson_doc_get_root(doc), "task_id");
+    if (!idv || !yyjson_is_int(idv)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required integer parameter: task_id");
+    }
+    int tid = (int)yyjson_get_int(idv);
+    yyjson_doc_free(doc);
+    if (nt_bg_task_stop(ctx->bg_mgr, tid) != 0) return make_simple_error("task not found");
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_int(od, r, "task_id", tid);
+    yyjson_mut_obj_add_str(od, r, "state", "stopping");
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_subagent_spawn(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || ctx->is_subagent) return make_simple_error("nested subagents are disabled");
+    if (!ctx->sub_mgr || !ctx->cfg) return make_simple_error("subagent manager unavailable");
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *pv = yyjson_obj_get(root, "prompt");
+    if (!pv || !yyjson_is_str(pv) || !yyjson_get_str(pv)[0]) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: prompt");
+    }
+    yyjson_val *lv = yyjson_obj_get(root, "label");
+    yyjson_val *rv = yyjson_obj_get(root, "role");
+    yyjson_val *nv = yyjson_obj_get(root, "notify_on_done");
+
+    NtSubagentSpawnOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.prompt = yyjson_get_str(pv);
+    opts.label = (lv && yyjson_is_str(lv)) ? yyjson_get_str(lv) : NULL;
+    opts.role = (rv && yyjson_is_str(rv)) ? yyjson_get_str(rv) : "research";
+    opts.notify_on_done = (nv && yyjson_is_bool(nv) && yyjson_get_bool(nv)) ? 1 : 0;
+
+    NtSubagentInfo info;
+    char err[256] = {0};
+    int sid = nt_sub_spawn(ctx->sub_mgr, &opts, ctx->cfg, &info, err, sizeof(err));
+    yyjson_doc_free(doc);
+    if (sid <= 0) return make_simple_error(err[0] ? err : "failed to spawn subagent");
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_int(od, r, "subagent_id", info.id);
+    yyjson_mut_obj_add_str(od, r, "label", info.label);
+    yyjson_mut_obj_add_str(od, r, "role", info.role);
+    yyjson_mut_obj_add_str(od, r, "model", info.model);
+    yyjson_mut_obj_add_str(od, r, "state", nt_sub_state_name(info.state));
+    yyjson_mut_obj_add_bool(od, r, "notify_on_done", info.notify_on_done != 0);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_subagent_list(NtToolExecCtx *ctx) {
+    NtSubagentInfo *items = NULL;
+    size_t count = 0;
+    if (ctx && ctx->sub_mgr) {
+        nt_sub_list(ctx->sub_mgr, &items, &count);
+    }
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_uint(od, r, "count", (uint64_t)count);
+    yyjson_mut_val *arr = yyjson_mut_arr(od);
+    for (size_t i = 0; i < count; ++i) {
+        yyjson_mut_val *o = yyjson_mut_obj(od);
+        yyjson_mut_obj_add_int(od, o, "subagent_id", items[i].id);
+        yyjson_mut_obj_add_str(od, o, "label", items[i].label);
+        yyjson_mut_obj_add_str(od, o, "role", items[i].role);
+        yyjson_mut_obj_add_str(od, o, "model", items[i].model);
+        yyjson_mut_obj_add_str(od, o, "state", nt_sub_state_name(items[i].state));
+        yyjson_mut_obj_add_uint(od, o, "elapsed_sec", items[i].elapsed_sec);
+        yyjson_mut_obj_add_uint(od, o, "total_tokens", items[i].total_tokens);
+        yyjson_mut_obj_add_bool(od, o, "notify_on_done", items[i].notify_on_done != 0);
+        if (items[i].error[0]) yyjson_mut_obj_add_str(od, o, "error", items[i].error);
+        yyjson_mut_arr_add_val(arr, o);
+    }
+    yyjson_mut_obj_add_val(od, r, "subagents", arr);
+    free(items);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_subagent_output(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->sub_mgr) return make_simple_error("subagent manager unavailable");
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *idv = yyjson_obj_get(root, "subagent_id");
+    if (!idv || !yyjson_is_int(idv)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required integer parameter: subagent_id");
+    }
+    int sid = (int)yyjson_get_int(idv);
+    yyjson_val *tv = yyjson_obj_get(root, "include_transcript");
+    int inc_tr = (tv && yyjson_is_bool(tv) && yyjson_get_bool(tv)) ? 1 : 0;
+    yyjson_doc_free(doc);
+
+    NtStrBuf out;
+    nt_sb_init(&out);
+    NtSubagentState st = NT_SUB_FAILED;
+    char err[256] = {0};
+    if (nt_sub_get_output(ctx->sub_mgr, sid, inc_tr, &out, &st, err, sizeof(err)) != 0) {
+        nt_sb_free(&out);
+        return make_simple_error("subagent not found");
+    }
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_int(od, r, "subagent_id", sid);
+    yyjson_mut_obj_add_str(od, r, "state", nt_sub_state_name(st));
+    if (err[0]) yyjson_mut_obj_add_str(od, r, "error", err);
+    yyjson_mut_obj_add_str(od, r, "output", out.data ? out.data : "");
+    nt_sb_free(&out);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_subagent_wait(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->sub_mgr) return make_simple_error("subagent manager unavailable");
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *idv = yyjson_obj_get(root, "subagent_id");
+    if (!idv || !yyjson_is_int(idv)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required integer parameter: subagent_id");
+    }
+    int sid = (int)yyjson_get_int(idv);
+    yyjson_val *tv = yyjson_obj_get(root, "timeout_ms");
+    uint32_t tmo = (tv && yyjson_is_uint(tv)) ? (uint32_t)yyjson_get_uint(tv) : 120000u;
+    yyjson_doc_free(doc);
+
+    NtSubagentInfo info;
+    int timed_out = 0;
+    if (nt_sub_wait(ctx->sub_mgr, sid, tmo, &info, &timed_out) != 0) {
+        return make_simple_error("subagent not found");
+    }
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_int(od, r, "subagent_id", info.id);
+    yyjson_mut_obj_add_str(od, r, "state", nt_sub_state_name(info.state));
+    yyjson_mut_obj_add_bool(od, r, "timed_out", timed_out != 0);
+    yyjson_mut_obj_add_uint(od, r, "elapsed_sec", info.elapsed_sec);
+    yyjson_mut_obj_add_uint(od, r, "total_tokens", info.total_tokens);
+    if (info.error[0]) yyjson_mut_obj_add_str(od, r, "error", info.error);
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
+static char *handle_subagent_stop(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->sub_mgr) return make_simple_error("subagent manager unavailable");
+    yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *idv = yyjson_obj_get(yyjson_doc_get_root(doc), "subagent_id");
+    if (!idv || !yyjson_is_int(idv)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required integer parameter: subagent_id");
+    }
+    int sid = (int)yyjson_get_int(idv);
+    yyjson_doc_free(doc);
+    if (nt_sub_stop(ctx->sub_mgr, sid) != 0) return make_simple_error("subagent not found");
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_int(od, r, "subagent_id", sid);
+    yyjson_mut_obj_add_str(od, r, "state", "stopping");
+    char *s = yyjson_mut_write(od, 0, NULL);
+    yyjson_mut_doc_free(od);
+    return s;
+}
+
 char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_json) {
     if (!name) return NULL;
     NtStore *store = ctx ? ctx->store : NULL;
@@ -325,7 +814,7 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
     if (strcmp(name, "fs_write") == 0)    return nt_tool_fs_write(args_json, store, sid, tid, seq);
     if (strcmp(name, "fs_glob") == 0)     return nt_tool_fs_glob(args_json);
     if (strcmp(name, "fs_grep") == 0)     return nt_tool_fs_grep(args_json);
-    if (strcmp(name, "proc_exec") == 0)   return nt_tool_proc_exec(args_json, caps);
+    if (strcmp(name, "proc_exec") == 0)   return handle_proc_exec_or_bg(ctx, args_json, caps);
     if (strcmp(name, "reg_query") == 0)   return nt_tool_reg_query(args_json, caps);
     if (strcmp(name, "reg_write") == 0)   return nt_tool_reg_write(args_json, caps, store, sid, tid, seq);
     if (strcmp(name, "svc_manage") == 0)  return nt_tool_svc_manage(args_json);
@@ -340,7 +829,15 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
                                       ctx ? ctx->attached_image_label : NULL,
                                       ctx ? sizeof(ctx->attached_image_label) : 0);
     }
-    if (strcmp(name, "input_send") == 0)  return nt_tool_input_send(args_json);
+    if (strcmp(name, "input_send") == 0)      return nt_tool_input_send(args_json);
+    if (strcmp(name, "task_list") == 0)       return handle_task_list(ctx);
+    if (strcmp(name, "task_output") == 0)     return handle_task_output(ctx, args_json);
+    if (strcmp(name, "task_stop") == 0)       return handle_task_stop(ctx, args_json);
+    if (strcmp(name, "subagent_spawn") == 0)  return handle_subagent_spawn(ctx, args_json);
+    if (strcmp(name, "subagent_list") == 0)   return handle_subagent_list(ctx);
+    if (strcmp(name, "subagent_output") == 0) return handle_subagent_output(ctx, args_json);
+    if (strcmp(name, "subagent_wait") == 0)   return handle_subagent_wait(ctx, args_json);
+    if (strcmp(name, "subagent_stop") == 0)   return handle_subagent_stop(ctx, args_json);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);

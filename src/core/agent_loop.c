@@ -21,7 +21,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.3.2 (i686-nt5.0)"
+#define AGENT_VERSION "1.4.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -45,15 +45,53 @@ struct NtAgentSession {
     const NtOsCaps *caps;
     NtAgentCallbacks cbs;
     NtStore *store;
+    int owns_store;
     NtChatHistory hist;
     NtMcpRegistry mcp;
+    NtMcpRegistry *mcp_ptr;
+    CRITICAL_SECTION mcp_cs;
+    CRITICAL_SECTION *mcp_cs_ptr;
     NtSkillList skills;
+    const NtSkillList *skills_ptr;
+    NtBgTaskMgr *bg_mgr;
+    NtSubagentMgr *sub_mgr;
+    int owns_managers;
+    int is_subagent;
+    char subagent_role[16];
+    NtStrBuf last_assistant_text;
     char session_id[48];
     char cwd[MAX_PATH * 2];
     int user_turn;
     int show_thinking;
     NtUsage total_usage;
 };
+
+static void session_bg_task_cb(void *user_ctx, int task_id, const char *label,
+                               NtBgTaskState state, unsigned long exit_code,
+                               int want_wakeup, const char *summary) {
+    NtAgentSession *s = (NtAgentSession *)user_ctx;
+    if (!s || !s->cbs.on_bg_event) return;
+    s->cbs.on_bg_event(0, task_id, label, "", nt_bg_state_name(state),
+                       exit_code, want_wakeup, summary, s->cbs.ctx);
+}
+
+static void session_subagent_cb(void *user_ctx, int sub_id, const char *label,
+                                const char *role, NtSubagentState state,
+                                int want_wakeup, const char *summary) {
+    NtAgentSession *s = (NtAgentSession *)user_ctx;
+    if (!s || !s->cbs.on_bg_event) return;
+    s->cbs.on_bg_event(1, sub_id, label, role, nt_sub_state_name(state),
+                       0, want_wakeup, summary, s->cbs.ctx);
+}
+
+static NtApprovalReply session_subagent_ask_cb(const char *tool_name,
+                                               const char *args_preview,
+                                               const char *reason,
+                                               void *ctx) {
+    NtAgentSession *s = (NtAgentSession *)ctx;
+    if (!s || !s->cbs.on_ask_approval) return NT_REPLY_NO;
+    return s->cbs.on_ask_approval(tool_name, args_preview, reason, s->cbs.ctx);
+}
 
 static void emit_write(NtAgentSession *s, NtColor color, const char *text, size_t len) {
     if (!s || !text || len == 0) return;
@@ -212,6 +250,8 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
         "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
+        "- For long-running commands, pass proc_exec(background=true, label=..., notify_on_exit=true) to get a task_id immediately; use is_daemon=true for servers/watchers that should stay running without timeout or completion wakeup. Inspect with task_list / task_output / task_stop.\n"
+        "- To delegate focused research or parallel subtasks, use subagent_spawn(prompt=..., role='research'|'worker', label=..., notify_on_done=true), subagent_list, subagent_output, subagent_wait, and subagent_stop. Research subagents run locked in read-only audit mode.\n"
         "- If remote MCP tools (mcp_*) are available, use them for up-to-date external docs, code search, or web search.\n"
         "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
         s->caps->os_name,
@@ -219,7 +259,14 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         nt_config_mode_name(s->cfg->approval_mode),
         caps_json ? caps_json : "{}");
     free(caps_json);
-    nt_skills_format_prompt_section(&s->skills, s->cfg, out);
+    if (s->is_subagent) {
+        nt_sb_appendf(out,
+            "\n[SUBAGENT MODE: role=%s]\n"
+            "You are running as a child subagent with an isolated context. Nested subagent calls are disabled.\n"
+            "Finish your task thoroughly and return a concise, factual summary as your final message.\n",
+            s->subagent_role[0] ? s->subagent_role : "research");
+    }
+    nt_skills_format_prompt_section(s->skills_ptr ? s->skills_ptr : &s->skills, s->cfg, out);
 }
 
 static void add_system_prompt(NtAgentSession *s) {
@@ -286,12 +333,53 @@ static void print_tool_result_summary(NtAgentSession *s, const char *name, const
                  (yyjson_is_bool(tr) && yyjson_get_bool(tr)) ? ", truncated" : "");
         emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "proc_exec") == 0) {
-        yyjson_val *ec = yyjson_obj_get(root, "exit_code");
+        yyjson_val *bgv = yyjson_obj_get(root, "background");
+        if (yyjson_is_bool(bgv) && yyjson_get_bool(bgv)) {
+            yyjson_val *tid = yyjson_obj_get(root, "task_id");
+            yyjson_val *dm = yyjson_obj_get(root, "is_daemon");
+            yyjson_val *ne = yyjson_obj_get(root, "notify_on_exit");
+            snprintf(line, sizeof(line), "  -> BG task #%lld started (%s%s)",
+                     yyjson_is_int(tid) ? (long long)yyjson_get_int(tid) : 0LL,
+                     (yyjson_is_bool(dm) && yyjson_get_bool(dm)) ? "daemon" : "job",
+                     (yyjson_is_bool(ne) && yyjson_get_bool(ne)) ? ", notify" : "");
+        } else {
+            yyjson_val *ec = yyjson_obj_get(root, "exit_code");
+            yyjson_val *ov = yyjson_obj_get(root, "output");
+            size_t olen = yyjson_is_str(ov) ? yyjson_get_len(ov) : 0;
+            snprintf(line, sizeof(line), "  -> OK (exit=%llu, %lu bytes)",
+                     yyjson_is_uint(ec) ? (unsigned long long)yyjson_get_uint(ec) : 0ULL,
+                     (unsigned long)olen);
+        }
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "task_list") == 0 || strcmp(name, "subagent_list") == 0) {
+        yyjson_val *ct = yyjson_obj_get(root, "count");
+        snprintf(line, sizeof(line), "  -> OK (%llu item(s))",
+                 yyjson_is_uint(ct) ? (unsigned long long)yyjson_get_uint(ct) : 0ULL);
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "task_output") == 0) {
+        yyjson_val *st = yyjson_obj_get(root, "state");
         yyjson_val *ov = yyjson_obj_get(root, "output");
-        size_t olen = yyjson_is_str(ov) ? yyjson_get_len(ov) : 0;
-        snprintf(line, sizeof(line), "  -> OK (exit=%llu, %lu bytes)",
-                 yyjson_is_uint(ec) ? (unsigned long long)yyjson_get_uint(ec) : 0ULL,
-                 (unsigned long)olen);
+        snprintf(line, sizeof(line), "  -> OK (%s, %lu bytes)",
+                 yyjson_is_str(st) ? yyjson_get_str(st) : "?",
+                 (unsigned long)(yyjson_is_str(ov) ? yyjson_get_len(ov) : 0));
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "subagent_spawn") == 0) {
+        yyjson_val *idv = yyjson_obj_get(root, "subagent_id");
+        yyjson_val *rl = yyjson_obj_get(root, "role");
+        snprintf(line, sizeof(line), "  -> Subagent #%lld spawned (%s)",
+                 yyjson_is_int(idv) ? (long long)yyjson_get_int(idv) : 0LL,
+                 yyjson_is_str(rl) ? yyjson_get_str(rl) : "research");
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "subagent_output") == 0) {
+        yyjson_val *st = yyjson_obj_get(root, "state");
+        yyjson_val *ov = yyjson_obj_get(root, "output");
+        snprintf(line, sizeof(line), "  -> OK (%s, %lu bytes)",
+                 yyjson_is_str(st) ? yyjson_get_str(st) : "?",
+                 (unsigned long)(yyjson_is_str(ov) ? yyjson_get_len(ov) : 0));
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "subagent_wait") == 0 || strcmp(name, "task_stop") == 0 || strcmp(name, "subagent_stop") == 0) {
+        yyjson_val *st = yyjson_obj_get(root, "state");
+        snprintf(line, sizeof(line), "  -> OK (%s)", yyjson_is_str(st) ? yyjson_get_str(st) : "done");
         emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "reg_query") == 0) {
         yyjson_val *sk = yyjson_obj_get(root, "subkeys");
@@ -407,7 +495,14 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     s->show_thinking = 1;
     nt_history_init(&s->hist);
     nt_mcp_registry_init(&s->mcp);
+    InitializeCriticalSection(&s->mcp_cs);
+    s->mcp_ptr = &s->mcp;
+    s->mcp_cs_ptr = &s->mcp_cs;
     nt_skill_list_init(&s->skills);
+    s->skills_ptr = &s->skills;
+    nt_sb_init(&s->last_assistant_text);
+    s->owns_store = 1;
+    s->owns_managers = 1;
     make_session_id(s->session_id);
     if (nt_fs_get_cwd(s->cwd, sizeof(s->cwd)) != 0) {
         strcpy(s->cwd, ".");
@@ -432,18 +527,77 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
         emit_println(s, NT_COL_YELLOW, warn);
     }
 
+    s->bg_mgr = nt_bg_mgr_create(caps, s->cwd, session_bg_task_cb, s);
+    s->sub_mgr = nt_sub_mgr_create(s, session_subagent_cb, s, session_subagent_ask_cb, s);
+
+    add_system_prompt(s);
+    return s;
+}
+
+NtAgentSession *nt_session_create_subagent(NtAgentSession *parent,
+                                           NtConfig *child_cfg,
+                                           const char *role,
+                                           const NtAgentCallbacks *cbs) {
+    if (!parent || !child_cfg) return NULL;
+    NtAgentSession *s = (NtAgentSession *)calloc(1, sizeof(NtAgentSession));
+    if (!s) return NULL;
+    s->cfg = child_cfg;
+    nt_config_copy(&s->base_cfg, child_cfg);
+    s->caps = parent->caps;
+    if (cbs) s->cbs = *cbs;
+    s->store = parent->store;
+    s->owns_store = 0;
+    s->mcp_ptr = parent->mcp_ptr ? parent->mcp_ptr : &parent->mcp;
+    s->mcp_cs_ptr = parent->mcp_cs_ptr ? parent->mcp_cs_ptr : &parent->mcp_cs;
+    s->skills_ptr = parent->skills_ptr ? parent->skills_ptr : &parent->skills;
+    s->bg_mgr = parent->bg_mgr;
+    s->sub_mgr = NULL;
+    s->owns_managers = 0;
+    s->is_subagent = 1;
+    snprintf(s->subagent_role, sizeof(s->subagent_role), "%s", (role && role[0]) ? role : "research");
+    snprintf(s->session_id, sizeof(s->session_id), "%s", parent->session_id);
+    snprintf(s->cwd, sizeof(s->cwd), "%s", parent->cwd);
+    s->show_thinking = 1;
+    nt_history_init(&s->hist);
+    nt_sb_init(&s->last_assistant_text);
     add_system_prompt(s);
     return s;
 }
 
 void nt_session_destroy(NtAgentSession *s) {
     if (!s) return;
-    if (s->store) nt_store_close(s->store);
-    nt_skill_list_free(&s->skills);
-    nt_mcp_registry_free(&s->mcp);
+    /* Tear down child subagents and background tasks BEFORE closing shared SQLite / MCP. */
+    if (s->owns_managers) {
+        if (s->sub_mgr) { nt_sub_mgr_destroy(s->sub_mgr); s->sub_mgr = NULL; }
+        if (s->bg_mgr) { nt_bg_mgr_destroy(s->bg_mgr); s->bg_mgr = NULL; }
+    }
+    if (s->owns_store && s->store) { nt_store_close(s->store); s->store = NULL; }
+    if (s->owns_managers) {
+        nt_skill_list_free(&s->skills);
+        nt_mcp_registry_free(&s->mcp);
+        DeleteCriticalSection(&s->mcp_cs);
+    }
+    nt_sb_free(&s->last_assistant_text);
     nt_history_free(&s->hist);
     nt_config_free(&s->base_cfg);
     free(s);
+}
+
+NtBgTaskMgr *nt_session_bg_mgr(NtAgentSession *s) {
+    return s ? s->bg_mgr : NULL;
+}
+
+NtSubagentMgr *nt_session_sub_mgr(NtAgentSession *s) {
+    return s ? s->sub_mgr : NULL;
+}
+
+void nt_session_bg_running_counts(NtAgentSession *s, int *tasks_out, int *subs_out) {
+    if (tasks_out) *tasks_out = (s && s->bg_mgr) ? nt_bg_task_running_count(s->bg_mgr) : 0;
+    if (subs_out) *subs_out = (s && s->sub_mgr) ? nt_sub_running_count(s->sub_mgr) : 0;
+}
+
+const char *nt_session_last_assistant_text(const NtAgentSession *s) {
+    return (s && s->last_assistant_text.data) ? s->last_assistant_text.data : "";
 }
 
 NtMcpRegistry *nt_session_mcp(NtAgentSession *s) {
@@ -465,13 +619,17 @@ int nt_session_refresh_mcp(NtAgentSession *s, const char *server_name) {
     if (server_name && server_name[0]) {
         char err[256] = {0};
         emit_status(s, "Connecting to MCP server...");
-        int rc = nt_mcp_registry_refresh_server(&s->mcp, s->cfg, server_name, err, sizeof(err));
+        if (s->mcp_cs_ptr) EnterCriticalSection(s->mcp_cs_ptr);
+        int rc = nt_mcp_registry_refresh_server(s->mcp_ptr ? s->mcp_ptr : &s->mcp, s->cfg, server_name, err, sizeof(err));
+        const NtMcpServerState *st = nt_mcp_registry_find(s->mcp_ptr ? s->mcp_ptr : &s->mcp, server_name);
+        unsigned long ntools = (unsigned long)(st ? st->tool_count : 0);
+        char tr[32];
+        snprintf(tr, sizeof(tr), "%s", (st && st->active_transport[0]) ? st->active_transport : "?");
+        if (s->mcp_cs_ptr) LeaveCriticalSection(s->mcp_cs_ptr);
         if (rc == 0) {
-            const NtMcpServerState *st = nt_mcp_registry_find(&s->mcp, server_name);
             char msg[256];
             snprintf(msg, sizeof(msg), "[mcp] Connected %s (%s, %lu tools)",
-                     server_name, st ? st->active_transport : "?",
-                     (unsigned long)(st ? st->tool_count : 0));
+                     server_name, tr, ntools);
             emit_println(s, NT_COL_GREEN, msg);
         } else {
             char msg[320];
@@ -484,7 +642,9 @@ int nt_session_refresh_mcp(NtAgentSession *s, const char *server_name) {
     emit_status(s, "Refreshing MCP servers...");
     NtStrBuf sum;
     nt_sb_init(&sum);
-    int rc = nt_mcp_registry_refresh_all(&s->mcp, s->cfg, &sum);
+    if (s->mcp_cs_ptr) EnterCriticalSection(s->mcp_cs_ptr);
+    int rc = nt_mcp_registry_refresh_all(s->mcp_ptr ? s->mcp_ptr : &s->mcp, s->cfg, &sum);
+    if (s->mcp_cs_ptr) LeaveCriticalSection(s->mcp_cs_ptr);
     emit_println(s, rc == 0 ? NT_COL_GREEN : NT_COL_YELLOW,
                  sum.data ? sum.data : "No remote MCP servers configured.");
     nt_sb_free(&sum);
@@ -616,6 +776,7 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
         emit_println(s, NT_COL_YELLOW, warn);
     }
 
+    if (s->bg_mgr) nt_bg_mgr_set_cwd(s->bg_mgr, s->cwd);
     nt_skills_discover(s->cwd, &s->skills);
     nt_history_clear(&s->hist);
     add_system_prompt(s);
@@ -1004,7 +1165,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     NtMessage *um = nt_history_push(&s->hist, "user", s->user_turn);
     if (!um) return -1;
     nt_sb_append_str(&um->content, prompt);
-    if (s->store) {
+    if (s->store && !s->is_subagent) {
         nt_store_log_message(s->store, s->session_id, s->user_turn, "user", prompt, NULL);
     }
 
@@ -1015,6 +1176,11 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     tctx.turn_id = s->user_turn;
     tctx.mutation_seq = 0;
     tctx.caps = s->caps;
+    tctx.cfg = s->cfg;
+    tctx.workspace_cwd = s->cwd;
+    tctx.bg_mgr = s->bg_mgr;
+    tctx.sub_mgr = s->sub_mgr;
+    tctx.is_subagent = s->is_subagent;
     nt_sb_init(&tctx.attached_image_url);
 
     int allow_turn = 0;
@@ -1049,7 +1215,9 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
         char finish_reason[32] = {0};
         char err[512] = {0};
 
-        char *tools_json = nt_tools_build_merged_schema_json(s->cfg, &s->mcp);
+        if (s->mcp_cs_ptr) EnterCriticalSection(s->mcp_cs_ptr);
+        char *tools_json = nt_tools_build_merged_schema_json_ex(s->cfg, s->mcp_ptr ? s->mcp_ptr : &s->mcp, s->is_subagent);
+        if (s->mcp_cs_ptr) LeaveCriticalSection(s->mcp_cs_ptr);
         int rc = nt_llm_chat_stream(s->cfg, s->session_id, &s->hist, s->user_turn,
                                     tools_json ? tools_json : nt_tools_schema_json(), &cbs,
                                     &reply, &usage, finish_reason, sizeof(finish_reason),
@@ -1101,12 +1269,17 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
         *slot = reply;
         slot->user_turn_idx = s->user_turn;
 
-        if (s->store) {
+        if (s->store && !s->is_subagent) {
             char *tc_json = serialize_tool_calls_json(slot);
             nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "assistant",
                                     slot->content.data, slot->reasoning_content.data,
                                     NULL, tc_json);
             free(tc_json);
+        }
+
+        if (slot->content.data && slot->content.len > 0) {
+            nt_sb_clear(&s->last_assistant_text);
+            nt_sb_append(&s->last_assistant_text, slot->content.data, slot->content.len);
         }
 
         if (slot->tool_call_count == 0) {
@@ -1155,7 +1328,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                     snprintf(tm->tool_call_id, sizeof(tm->tool_call_id), "%s", ids[i]);
                     nt_sb_append_str(&tm->content, stop_json);
                 }
-                if (s->store) {
+                if (s->store && !s->is_subagent) {
                     nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "tool",
                                             stop_json, NULL, ids[i], NULL);
                 }
@@ -1224,7 +1397,9 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                 result_json = yyjson_mut_write(d, 0, NULL);
                 yyjson_mut_doc_free(d);
             } else if (strncmp(names[i], "mcp_", 4) == 0) {
-                result_json = nt_mcp_registry_call_tool(&s->mcp, s->cfg, names[i], args[i]);
+                if (s->mcp_cs_ptr) EnterCriticalSection(s->mcp_cs_ptr);
+                result_json = nt_mcp_registry_call_tool(s->mcp_ptr ? s->mcp_ptr : &s->mcp, s->cfg, names[i], args[i]);
+                if (s->mcp_cs_ptr) LeaveCriticalSection(s->mcp_cs_ptr);
             } else {
                 result_json = nt_tools_execute(&tctx, names[i], args[i]);
             }
@@ -1236,7 +1411,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                 snprintf(tm->tool_call_id, sizeof(tm->tool_call_id), "%s", ids[i]);
                 nt_sb_append_str(&tm->content, result_json ? result_json : "{\"ok\":false}");
             }
-            if (s->store) {
+            if (s->store && !s->is_subagent) {
                 nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "tool",
                                         result_json, NULL, ids[i], NULL);
             }
@@ -1294,6 +1469,8 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "  /compact               Summarize older turns to shrink context\n"
             "  /mcp [refresh [name]]  List or connect remote hosted MCP servers\n"
             "  /skills [reload]       List or reload workspace/global agent skills\n"
+            "  /tasks                 List background tasks\n"
+            "  /subagents             List subagents\n"
             "  /caps                  Show detected OS capabilities\n"
             "  /mode <audit|confirm|yolo>\n"
             "  /model <name>          Switch active model\n"
@@ -1418,6 +1595,52 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
         char msg[96];
         snprintf(msg, sizeof(msg), "Reloaded %lu skill(s).", (unsigned long)s->skills.count);
         emit_println(s, NT_COL_GREEN, msg);
+        return 0;
+    }
+    if (strcmp(line, "/tasks") == 0) {
+        NtBgTaskInfo *items = NULL;
+        size_t count = 0;
+        if (!s->bg_mgr || nt_bg_task_list(s->bg_mgr, &items, &count) != 0 || count == 0) {
+            free(items);
+            emit_println(s, NT_COL_DIM, "No background tasks.");
+            return 0;
+        }
+        NtStrBuf out;
+        nt_sb_init(&out);
+        nt_sb_appendf(&out, "Background tasks (%lu):\n", (unsigned long)count);
+        for (size_t i = 0; i < count; ++i) {
+            nt_sb_appendf(&out, "  #%d [%s%s] %lus %lluB  %s\n",
+                          items[i].id, nt_bg_state_name(items[i].state),
+                          items[i].is_daemon ? ",daemon" : "",
+                          items[i].elapsed_sec,
+                          (unsigned long long)items[i].total_bytes,
+                          items[i].label);
+        }
+        emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
+        nt_sb_free(&out);
+        free(items);
+        return 0;
+    }
+    if (strcmp(line, "/subagents") == 0) {
+        NtSubagentInfo *items = NULL;
+        size_t count = 0;
+        if (!s->sub_mgr || nt_sub_list(s->sub_mgr, &items, &count) != 0 || count == 0) {
+            free(items);
+            emit_println(s, NT_COL_DIM, "No subagents.");
+            return 0;
+        }
+        NtStrBuf out;
+        nt_sb_init(&out);
+        nt_sb_appendf(&out, "Subagents (%lu):\n", (unsigned long)count);
+        for (size_t i = 0; i < count; ++i) {
+            nt_sb_appendf(&out, "  #%d [%s] (%s) %lus %utok  %s\n",
+                          items[i].id, nt_sub_state_name(items[i].state),
+                          items[i].role, items[i].elapsed_sec, items[i].total_tokens,
+                          items[i].label);
+        }
+        emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
+        nt_sb_free(&out);
+        free(items);
         return 0;
     }
     if (strcmp(line, "/caps") == 0) {

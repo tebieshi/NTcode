@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/bg_tasks.h"
 #include "core/config.h"
 #include "core/diff.h"
 #include "core/md_lite.h"
@@ -1386,6 +1387,100 @@ static int test_md_lite_tables_and_links(void) {
     return 0;
 }
 
+static int test_bg_ring_buffer(void) {
+    NtRingBuf rb;
+    CHECK(nt_ring_init(&rb, 16) == 0, "ring init 16");
+    nt_ring_write(&rb, "hello", 5);
+    char out[32];
+    size_t n = nt_ring_read_tail(&rb, out, sizeof(out), 0);
+    CHECK(n == 5 && strcmp(out, "hello") == 0 && rb.total_written == 5, "ring basic read");
+
+    /* Wrap-around write */
+    nt_ring_write(&rb, "0123456789ABCDEF", 16);
+    n = nt_ring_read_tail(&rb, out, sizeof(out), 0);
+    CHECK(n == 16 && strcmp(out, "0123456789ABCDEF") == 0 && rb.total_written == 21, "ring exact overwrite");
+
+    /* Partial wrap */
+    nt_ring_write(&rb, "xyz", 3);
+    n = nt_ring_read_tail(&rb, out, sizeof(out), 0);
+    CHECK(n == 16 && strcmp(out, "3456789ABCDEFxyz") == 0 && rb.total_written == 24, "ring partial wrap");
+
+    /* Tail read smaller than len */
+    n = nt_ring_read_tail(&rb, out, sizeof(out), 5);
+    CHECK(n == 5 && strcmp(out, "EFxyz") == 0, "ring tail 5");
+
+    /* Oversized single write > cap */
+    nt_ring_write(&rb, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 26);
+    n = nt_ring_read_tail(&rb, out, sizeof(out), 0);
+    CHECK(n == 16 && strcmp(out, "KLMNOPQRSTUVWXYZ") == 0 && rb.total_written == 50, "ring oversized write");
+
+    nt_ring_free(&rb);
+    printf("[PASS] bg_ring_buffer\n");
+    return 0;
+}
+
+static int test_policy_tasks_and_subagents(void) {
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    char reason[128];
+
+    cfg.approval_mode = NT_APPROVAL_AUDIT;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "task_list", "{}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "task_list allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "task_output", "{\"task_id\":1}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "task_output allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "task_stop", "{\"task_id\":1}", reason, sizeof(reason)) == NT_DECISION_DENY, "task_stop deny audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_list", "{}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_list allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_output", "{\"subagent_id\":1}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_output allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_wait", "{\"subagent_id\":1}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_wait allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_stop", "{\"subagent_id\":1}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_stop allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_spawn", "{\"prompt\":\"check\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_spawn default research allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_spawn", "{\"prompt\":\"check\",\"role\":\"research\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_spawn research allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_spawn", "{\"prompt\":\"edit\",\"role\":\"worker\"}", reason, sizeof(reason)) == NT_DECISION_DENY, "subagent_spawn worker deny audit");
+
+    cfg.approval_mode = NT_APPROVAL_CONFIRM;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "task_stop", "{\"task_id\":1}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "task_stop allow confirm");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_spawn", "{\"prompt\":\"edit\",\"role\":\"worker\"}", reason, sizeof(reason)) == NT_DECISION_ASK, "subagent_spawn worker ask confirm");
+
+    cfg.approval_mode = NT_APPROVAL_YOLO;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "subagent_spawn", "{\"prompt\":\"edit\",\"role\":\"worker\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "subagent_spawn worker allow yolo");
+
+    nt_config_free(&cfg);
+    printf("[PASS] policy_tasks_and_subagents\n");
+    return 0;
+}
+
+static int test_config_max_subagents(void) {
+    const char *gpath = "/tmp/ntcode_test_maxsub_global.json";
+    const char *wpath = "/tmp/ntcode_test_maxsub_ws.json";
+    char err[128] = {0};
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    CHECK(cfg.max_subagents == 2, "default max_subagents == 2");
+    cfg.max_subagents = 3;
+    CHECK(nt_config_save_file(&cfg, gpath, err, sizeof(err)) == 0, "save global max_subagents");
+    CHECK(nt_config_save_workspace(&cfg, wpath, err, sizeof(err)) == 0, "save workspace");
+
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, gpath, err, sizeof(err)) == 0, "load global max_subagents");
+    CHECK(loaded.max_subagents == 3, "roundtrip max_subagents == 3");
+
+    /* Workspace injection must NOT override global max_subagents. */
+    FILE *f = fopen(wpath, "wb");
+    CHECK(f != NULL, "write workspace injection");
+    fputs("{\"max_subagents\": 4}\n", f);
+    fclose(f);
+    CHECK(nt_config_load_workspace(&loaded, wpath, err, sizeof(err)) == 0, "load workspace inj");
+    CHECK(loaded.max_subagents == 3, "workspace cannot override max_subagents");
+
+    remove(gpath);
+    remove(wpath);
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    printf("[PASS] config_max_subagents\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1416,8 +1511,11 @@ int main(void) {
     fails += test_md_lite_parser();
     fails += test_ui_theme_config();
     fails += test_md_lite_tables_and_links();
+    fails += test_bg_ring_buffer();
+    fails += test_policy_tasks_and_subagents();
+    fails += test_config_max_subagents();
     if (fails == 0) {
-        printf("All 28 v1.3.2 host tests PASSED.\n");
+        printf("All 31 v1.4.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

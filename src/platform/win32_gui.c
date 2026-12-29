@@ -71,6 +71,7 @@
 #define NTCODE_MCP_CLASS       L"NTcodeMcpDlg"
 #define NTCODE_PROMPT_CLASS    L"NTcodePromptDlg"
 #define NTCODE_FIND_CLASS      L"NTcodeFindDlg"
+#define NTCODE_LOGVIEW_CLASS   L"NTcodeLogViewDlg"
 #define NTCODE_WIZARD_CLASS    L"NTcodeSetupWizard"
 
 /* Custom messages */
@@ -83,6 +84,10 @@
 #define WM_APP_TRAY       (WM_APP + 7)
 #define WM_APP_CWD        (WM_APP + 8)
 #define WM_APP_CAP_CHECK  (WM_APP + 9)
+#define WM_APP_BG_EVENT   (WM_APP + 10)
+
+#define IDT_ACTIVITY_TIMER 10
+#define IDT_LOGVIEW_TIMER  11
 
 #define NTCODE_TRAY_ID     1
 #define IDI_NTCODE         101
@@ -117,6 +122,14 @@ enum {
     ID_HSPLITTER,
     ID_LBL_CAPS,
     ID_CAP_TREE,
+    ID_RSPLITTER,
+    ID_LBL_SUBS,
+    ID_BTN_CLEAR_SUBS,
+    ID_LV_SUBS,
+    ID_RHSPLITTER,
+    ID_LBL_TASKS,
+    ID_BTN_CLEAR_TASKS,
+    ID_LV_TASKS,
 
     /* Menu commands */
     IDM_FILE_OPEN_WORKSPACE = 2000,
@@ -139,6 +152,7 @@ enum {
     IDM_VIEW_THEME_PAPER,
     IDM_VIEW_THEME_GREEN,
     IDM_VIEW_THEME_AMBER,
+    IDM_VIEW_ACTIVITY,
 
     IDM_TOOLS_UNDO,
     IDM_TOOLS_INSPECTOR,
@@ -148,6 +162,7 @@ enum {
     IDM_TOOLS_TOKENS,
     IDM_TOOLS_CAPS,
     IDM_TOOLS_REFRESH,
+    IDM_TOOLS_ACTIVITY,
 
     IDM_HELP_COMMANDS,
     IDM_HELP_ABOUT,
@@ -172,6 +187,7 @@ enum {
     ID_SET_EFFORT,
     ID_SET_TRUST_CWD,
     ID_SET_MAX_TURNS,
+    ID_SET_MAX_SUBAGENTS,
     ID_SET_MCP_TIMEOUT,
     ID_SET_LLM_TIMEOUT,
     ID_SET_VERIFY_TLS,
@@ -233,7 +249,21 @@ enum {
     ID_FIND_EDIT = 3801,
     ID_FIND_CASE,
     ID_FIND_NEXT,
-    ID_FIND_CLOSE
+    ID_FIND_CLOSE,
+
+    /* Live log / transcript viewer controls */
+    ID_LOGV_META = 3901,
+    ID_LOGV_EDIT,
+    ID_LOGV_STOP,
+    ID_LOGV_NOTEPAD,
+    ID_LOGV_REFRESH,
+    ID_LOGV_CLOSE,
+
+    /* Activity panel context menu */
+    IDM_ACT_VIEW = 4001,
+    IDM_ACT_STOP,
+    IDM_ACT_NOTEPAD,
+    IDM_ACT_CLEAR_DONE
 };
 
 typedef struct ApprovalReq {
@@ -246,6 +276,17 @@ typedef struct GuiUsageMsg {
     NtUsage last;
     NtUsage total;
 } GuiUsageMsg;
+
+typedef struct GuiBgEventMsg {
+    int is_subagent;
+    int item_id;
+    char label[96];
+    char role[16];
+    char state_name[24];
+    unsigned long exit_code;
+    int want_wakeup;
+    char summary[320];
+} GuiBgEventMsg;
 
 typedef struct ApprovalState {
     NtApprovalReply reply;
@@ -264,6 +305,7 @@ typedef struct SettingsState {
     HWND h_effort;
     HWND h_trust;
     HWND h_max_turns;
+    HWND h_max_subagents;
     HWND h_reason_hist;
     HWND h_cache_key;
     HWND h_mcp_timeout;
@@ -318,10 +360,15 @@ typedef struct GuiState {
 
     int side_w;
     int ws_pane_h;
+    int show_activity;
+    int right_w;
+    int right_sub_h;
     int last_cw;
     int last_ch;
     int dragging_split;
     int dragging_hsplit;
+    int dragging_rsplit;
+    int dragging_rhsplit;
     int show_token_lines;
 
     HWND h_lbl_ws;
@@ -343,6 +390,14 @@ typedef struct GuiState {
     HWND h_input;
     HWND h_btn_send;
     HWND h_btn_stop;
+    HWND h_rsplit;
+    HWND h_lbl_subs;
+    HWND h_btn_clear_subs;
+    HWND h_lv_subs;
+    HWND h_rhsplit;
+    HWND h_lbl_tasks;
+    HWND h_btn_clear_tasks;
+    HWND h_lv_tasks;
     HWND h_status;
 
     WNDPROC orig_input_proc;
@@ -376,7 +431,13 @@ typedef struct GuiState {
     HANDLE h_worker;
     HANDLE cancel_event;
     HANDLE appr_done_event;
+    CRITICAL_SECTION appr_cs;
+    int appr_cs_init;
     NtApprovalReply appr_reply;
+    char **pending_wakeups;
+    size_t pending_wakeup_count;
+    int last_bg_tasks;
+    int last_bg_subs;
     volatile LONG cancel_flag;
     int is_busy;
     volatile LONG closing;
@@ -386,6 +447,10 @@ typedef struct GuiState {
 static GuiState *g_state = NULL;
 static void print_welcome_banner(GuiState *g);
 static void set_status_text(GuiState *g, const char *text);
+static void refresh_activity_lists(GuiState *g);
+static void toggle_activity_panel(GuiState *g);
+static void clear_pending_wakeups(GuiState *g);
+static void layout_controls(GuiState *g, int cw, int ch);
 
 /* --- Utility helpers --- */
 
@@ -1294,13 +1359,25 @@ static void update_status_bar(GuiState *g) {
     snprintf(part1, sizeof(part1), "%s", g->cfg->model[0] ? g->cfg->model : "(no model)");
     snprintf(part2, sizeof(part2), "Mode: %s", nt_config_mode_name(g->cfg->approval_mode));
 
+    int nt = 0, ns = 0;
+    if (g->session) nt_session_bg_running_counts(g->session, &nt, &ns);
+    g->last_bg_tasks = nt;
+    g->last_bg_subs = ns;
+    char bgbuf[48] = {0};
+    if (nt > 0 && ns > 0) snprintf(bgbuf, sizeof(bgbuf), " | BG: %d task, %d sub", nt, ns);
+    else if (nt > 0) snprintf(bgbuf, sizeof(bgbuf), " | BG: %d task%s", nt, nt == 1 ? "" : "s");
+    else if (ns > 0) snprintf(bgbuf, sizeof(bgbuf), " | BG: %d sub%s", ns, ns == 1 ? "" : "s");
+
     if (g->last_total_usage.has_usage) {
-        snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)",
+        snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)%s",
                  g->status_text[0] ? g->status_text : "Ready",
                  (unsigned long)g->last_total_usage.total_tokens,
-                 (unsigned long)g->last_total_usage.cached_tokens);
+                 (unsigned long)g->last_total_usage.cached_tokens,
+                 bgbuf);
     } else {
-        snprintf(part3, sizeof(part3), "%s", g->status_text[0] ? g->status_text : "Ready");
+        snprintf(part3, sizeof(part3), "%s%s",
+                 g->status_text[0] ? g->status_text : "Ready",
+                 bgbuf);
     }
 
     const char *parts[4] = { part0, part1, part2, part3 };
@@ -1342,6 +1419,10 @@ static void sync_mode_ui(GuiState *g) {
         if (g->cfg->ui_theme == NT_THEME_CRT_GREEN) tid = IDM_VIEW_THEME_GREEN;
         else if (g->cfg->ui_theme == NT_THEME_CRT_AMBER) tid = IDM_VIEW_THEME_AMBER;
         CheckMenuRadioItem(g->hmenu, IDM_VIEW_THEME_PAPER, IDM_VIEW_THEME_AMBER, tid, MF_BYCOMMAND);
+        CheckMenuItem(g->hmenu, IDM_VIEW_ACTIVITY,
+                      MF_BYCOMMAND | (g->show_activity ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(g->hmenu, IDM_TOOLS_ACTIVITY,
+                      MF_BYCOMMAND | (g->show_activity ? MF_CHECKED : MF_UNCHECKED));
     }
     update_title(g);
     update_status_bar(g);
@@ -1938,9 +2019,11 @@ static NtApprovalReply gui_cb_ask_approval(const char *tool_name,
     req->args_preview = nt_strdup(args_preview ? args_preview : "");
     req->reason = nt_strdup(reason ? reason : "");
 
+    if (g->appr_cs_init) EnterCriticalSection(&g->appr_cs);
     ResetEvent(g->appr_done_event);
     g->appr_reply = NT_REPLY_NO;
     if (!PostMessageW(g->hwnd, WM_APP_APPROVAL, 0, (LPARAM)req)) {
+        if (g->appr_cs_init) LeaveCriticalSection(&g->appr_cs);
         free(req->tool_name);
         free(req->args_preview);
         free(req->reason);
@@ -1950,10 +2033,30 @@ static NtApprovalReply gui_cb_ask_approval(const char *tool_name,
 
     HANDLE wait_handles[2] = { g->appr_done_event, g->cancel_event };
     DWORD wr = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-    if (wr == WAIT_OBJECT_0) {
-        return g->appr_reply;
+    NtApprovalReply reply = (wr == WAIT_OBJECT_0) ? g->appr_reply : NT_REPLY_NO;
+    if (g->appr_cs_init) LeaveCriticalSection(&g->appr_cs);
+    return reply;
+}
+
+static void gui_cb_bg_event(int is_subagent, int item_id, const char *label,
+                            const char *role, const char *state_name,
+                            unsigned long exit_code, int want_wakeup,
+                            const char *summary, void *ctx) {
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd || InterlockedCompareExchange(&g->closing, 0, 0) != 0) return;
+    GuiBgEventMsg *ev = (GuiBgEventMsg *)calloc(1, sizeof(GuiBgEventMsg));
+    if (!ev) return;
+    ev->is_subagent = is_subagent;
+    ev->item_id = item_id;
+    snprintf(ev->label, sizeof(ev->label), "%s", label ? label : "");
+    snprintf(ev->role, sizeof(ev->role), "%s", role ? role : "");
+    snprintf(ev->state_name, sizeof(ev->state_name), "%s", state_name ? state_name : "done");
+    ev->exit_code = exit_code;
+    ev->want_wakeup = want_wakeup;
+    snprintf(ev->summary, sizeof(ev->summary), "%s", summary ? summary : "");
+    if (!PostMessageW(g->hwnd, WM_APP_BG_EVENT, 0, (LPARAM)ev)) {
+        free(ev);
     }
-    return NT_REPLY_NO;
 }
 
 static void gui_cb_mode_changed(NtApprovalMode mode, void *ctx) {
@@ -2228,6 +2331,7 @@ static void settings_apply_to_cfg(SettingsState *ss) {
     char *md = get_window_utf8(ss->h_model);
     char *ef = get_window_utf8(ss->h_effort);
     char *mt = get_window_utf8(ss->h_max_turns);
+    char *ms = get_window_utf8(ss->h_max_subagents);
     char *rh = get_window_utf8(ss->h_reason_hist);
     char *ck = get_window_utf8(ss->h_cache_key);
     char *mcpt = get_window_utf8(ss->h_mcp_timeout);
@@ -2260,6 +2364,15 @@ static void settings_apply_to_cfg(SettingsState *ss) {
             ss->cfg->max_turns = val;
         }
         free(mt);
+    }
+    if (ms) {
+        if (ms[0]) {
+            int val = atoi(ms);
+            if (val < 1) val = 1;
+            if (val > 4) val = 4;
+            ss->cfg->max_subagents = val;
+        }
+        free(ms);
     }
     if (rh) {
         NtReasoningHistory parsed;
@@ -2381,7 +2494,7 @@ static void show_settings_dialog(GuiState *g) {
 
     DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD dlg_ex = WS_EX_DLGMODALFRAME;
-    RECT wr = { 0, 0, 472, 324 };
+    RECT wr = { 0, 0, 472, 352 };
     AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
     int win_w = wr.right - wr.left;
     int win_h = wr.bottom - wr.top;
@@ -2397,7 +2510,7 @@ static void show_settings_dialog(GuiState *g) {
 
     ss.h_tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
-                               10, 10, 452, 266, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
+                               10, 10, 452, 294, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
     SendMessageW(ss.h_tab, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     TCITEMW tci;
@@ -2410,7 +2523,7 @@ static void show_settings_dialog(GuiState *g) {
     tci.pszText = L"Appearance";
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 2, (LPARAM)&tci);
 
-    RECT trc = { 10, 10, 462, 276 };
+    RECT trc = { 10, 10, 462, 304 };
     SendMessageW(ss.h_tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
     int pw = trc.right - trc.left;
     int ph = trc.bottom - trc.top;
@@ -2496,7 +2609,7 @@ static void show_settings_dialog(GuiState *g) {
     HWND p1 = ss.h_page[1];
     HWND hg1 = CreateWindowExW(0, L"BUTTON", L"Turn && Context Limits (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 4, pw - 12, 112, p1, NULL, g->hinst, NULL);
+                               6, 4, pw - 12, 140, p1, NULL, g->hinst, NULL);
     SendMessageW(hg1, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     char numbuf[32];
@@ -2513,12 +2626,25 @@ static void show_settings_dialog(GuiState *g) {
                          212, 26, pw - 228, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
-    hl = CreateWindowExW(0, L"STATIC", L"Reasoning history:", WS_CHILD | WS_VISIBLE,
+    hl = CreateWindowExW(0, L"STATIC", L"Max subagents:", WS_CHILD | WS_VISIBLE,
                          16, 56, 118, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_max_subagents = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+                                         140, 53, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MAX_SUBAGENTS, g->hinst, NULL);
+    SendMessageW(ss.h_max_subagents, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    snprintf(numbuf, sizeof(numbuf), "%d", (g->cfg->max_subagents >= 1 && g->cfg->max_subagents <= 4) ? g->cfg->max_subagents : 2);
+    set_window_utf8(ss.h_max_subagents, numbuf);
+    hl = CreateWindowExW(0, L"STATIC", L"(1 - 4; default 2 for low-RAM PCs)", WS_CHILD | WS_VISIBLE,
+                         212, 56, pw - 228, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Reasoning history:", WS_CHILD | WS_VISIBLE,
+                         16, 84, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_reason_hist = CreateWindowExW(0, L"COMBOBOX", L"",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                       140, 53, 140, 90, p1, (HMENU)(intptr_t)ID_SET_REASON_HIST, g->hinst, NULL);
+                                       140, 81, 140, 90, p1, (HMENU)(intptr_t)ID_SET_REASON_HIST, g->hinst, NULL);
     SendMessageW(ss.h_reason_hist, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_reason_hist, CB_ADDSTRING, 0, (LPARAM)L"interleaved");
     SendMessageW(ss.h_reason_hist, CB_ADDSTRING, 0, (LPARAM)L"always");
@@ -2529,50 +2655,50 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(ss.h_reason_hist, CB_SETCURSEL, (WPARAM)rhsel, 0);
 
     hl = CreateWindowExW(0, L"STATIC", L"Prompt cache key:", WS_CHILD | WS_VISIBLE,
-                         16, 86, 118, 18, p1, NULL, g->hinst, NULL);
+                         16, 114, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_cache_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                     140, 83, pw - 160, 22, p1, (HMENU)(intptr_t)ID_SET_CACHE_KEY, g->hinst, NULL);
+                                     140, 111, pw - 160, 22, p1, (HMENU)(intptr_t)ID_SET_CACHE_KEY, g->hinst, NULL);
     SendMessageW(ss.h_cache_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_cache_key, g->cfg->prompt_cache_key);
 
     HWND hg2 = CreateWindowExW(0, L"BUTTON", L"Network Timeouts && TLS (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 122, pw - 12, 108, p1, NULL, g->hinst, NULL);
+                               6, 150, pw - 12, 108, p1, NULL, g->hinst, NULL);
     SendMessageW(hg2, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     hl = CreateWindowExW(0, L"STATIC", L"MCP timeout (sec):", WS_CHILD | WS_VISIBLE,
-                         16, 146, 118, 18, p1, NULL, g->hinst, NULL);
+                         16, 174, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_mcp_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                                       140, 143, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MCP_TIMEOUT, g->hinst, NULL);
+                                       140, 171, 64, 22, p1, (HMENU)(intptr_t)ID_SET_MCP_TIMEOUT, g->hinst, NULL);
     SendMessageW(ss.h_mcp_timeout, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     uint32_t mcp_s = (g->cfg->mcp_timeout_ms >= 1000u) ? ((g->cfg->mcp_timeout_ms + 500u) / 1000u) : 60u;
     snprintf(numbuf, sizeof(numbuf), "%u", (unsigned)mcp_s);
     set_window_utf8(ss.h_mcp_timeout, numbuf);
     hl = CreateWindowExW(0, L"STATIC", L"(5 - 600; remote MCP servers)", WS_CHILD | WS_VISIBLE,
-                         212, 146, pw - 228, 18, p1, NULL, g->hinst, NULL);
+                         212, 174, pw - 228, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     hl = CreateWindowExW(0, L"STATIC", L"LLM timeout (sec):", WS_CHILD | WS_VISIBLE,
-                         16, 174, 118, 18, p1, NULL, g->hinst, NULL);
+                         16, 202, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_llm_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                                       140, 171, 64, 22, p1, (HMENU)(intptr_t)ID_SET_LLM_TIMEOUT, g->hinst, NULL);
+                                       140, 199, 64, 22, p1, (HMENU)(intptr_t)ID_SET_LLM_TIMEOUT, g->hinst, NULL);
     SendMessageW(ss.h_llm_timeout, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     uint32_t llm_s = (g->cfg->timeout_ms >= 1000u) ? ((g->cfg->timeout_ms + 500u) / 1000u) : 120u;
     snprintf(numbuf, sizeof(numbuf), "%u", (unsigned)llm_s);
     set_window_utf8(ss.h_llm_timeout, numbuf);
     hl = CreateWindowExW(0, L"STATIC", L"(10 - 600; chat completions API)", WS_CHILD | WS_VISIBLE,
-                         212, 174, pw - 228, 18, p1, NULL, g->hinst, NULL);
+                         212, 202, pw - 228, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     ss.h_verify_tls = CreateWindowExW(0, L"BUTTON", L"Verify TLS certificates using embedded root CAs",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                      16, 200, pw - 32, 20, p1, (HMENU)(intptr_t)ID_SET_VERIFY_TLS, g->hinst, NULL);
+                                      16, 228, pw - 32, 20, p1, (HMENU)(intptr_t)ID_SET_VERIFY_TLS, g->hinst, NULL);
     SendMessageW(ss.h_verify_tls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_verify_tls, BM_SETCHECK, g->cfg->verify_tls ? BST_CHECKED : BST_UNCHECKED, 0);
 
@@ -2625,17 +2751,17 @@ static void show_settings_dialog(GuiState *g) {
     /* --- Bottom buttons --- */
     HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Global Config",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                   10, 286, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
+                                   10, 314, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
     SendMessageW(hb_save, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&OK",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                 294, 286, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
+                                 294, 314, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
     SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_cancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     382, 286, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
+                                     382, 314, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
     SendMessageW(hb_cancel, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     settings_select_tab(&ss, 0);
@@ -4445,9 +4571,476 @@ static void pick_and_switch_workspace(GuiState *g) {
 
 static void do_clear_action(GuiState *g) {
     if (!g || g->is_busy || !g->session) return;
+    clear_pending_wakeups(g);
     nt_session_clear(g->session);
     clear_transcript_ui(g);
     append_transcript_line(g, NT_COL_GREEN, "Conversation cleared.");
+}
+
+/* --- Pending async wakeup queue --- */
+
+static void clear_pending_wakeups(GuiState *g) {
+    if (!g) return;
+    for (size_t i = 0; i < g->pending_wakeup_count; ++i) {
+        free(g->pending_wakeups[i]);
+    }
+    free(g->pending_wakeups);
+    g->pending_wakeups = NULL;
+    g->pending_wakeup_count = 0;
+}
+
+static void enqueue_wakeup(GuiState *g, const char *prompt) {
+    if (!g || !prompt || !prompt[0]) return;
+    if (g->pending_wakeup_count >= 16) return;
+    char *dup = nt_strdup(prompt);
+    if (!dup) return;
+    char **na = (char **)realloc(g->pending_wakeups, (g->pending_wakeup_count + 1) * sizeof(char *));
+    if (!na) { free(dup); return; }
+    g->pending_wakeups = na;
+    g->pending_wakeups[g->pending_wakeup_count++] = dup;
+}
+
+static char *pop_wakeup(GuiState *g) {
+    if (!g || g->pending_wakeup_count == 0) return NULL;
+    char *first = g->pending_wakeups[0];
+    for (size_t i = 1; i < g->pending_wakeup_count; ++i) {
+        g->pending_wakeups[i - 1] = g->pending_wakeups[i];
+    }
+    g->pending_wakeup_count--;
+    if (g->pending_wakeup_count == 0) {
+        free(g->pending_wakeups);
+        g->pending_wakeups = NULL;
+    }
+    return first;
+}
+
+/* --- Modeless Live Log / Subagent Transcript Viewer --- */
+
+typedef struct LogViewState {
+    GuiState *g;
+    int is_subagent;
+    int item_id;
+    char label[96];
+    char log_path[580];
+    uint64_t last_bytes;
+    int last_state;
+    HWND hwnd;
+    HWND h_meta;
+    HWND h_edit;
+    HWND h_btn_stop;
+    HWND h_btn_notepad;
+    HWND h_btn_refresh;
+    HWND h_btn_close;
+} LogViewState;
+
+static void logview_layout(LogViewState *lv, int cw, int ch) {
+    if (!lv) return;
+    int pad = 8;
+    int btn_h = 24;
+    int btn_y = ch - pad - btn_h;
+    int edit_y = pad + 22;
+    int edit_h = btn_y - pad - edit_y;
+    if (edit_h < 60) edit_h = 60;
+    if (lv->h_meta) MoveWindow(lv->h_meta, pad, pad, cw - pad * 2, 18, TRUE);
+    if (lv->h_edit) MoveWindow(lv->h_edit, pad, edit_y, cw - pad * 2, edit_h, TRUE);
+    if (lv->h_btn_stop) MoveWindow(lv->h_btn_stop, pad, btn_y, 74, btn_h, TRUE);
+    if (lv->h_btn_notepad) MoveWindow(lv->h_btn_notepad, pad + 80, btn_y, 118, btn_h, TRUE);
+    if (lv->h_btn_refresh) MoveWindow(lv->h_btn_refresh, cw - pad - 156, btn_y, 74, btn_h, TRUE);
+    if (lv->h_btn_close) MoveWindow(lv->h_btn_close, cw - pad - 76, btn_y, 76, btn_h, TRUE);
+}
+
+static void logview_refresh(LogViewState *lv, int force) {
+    if (!lv || !lv->g || !lv->g->session || !lv->h_edit) return;
+    char meta[320] = {0};
+    int is_running = 0;
+    uint64_t cur_bytes = 0;
+    int cur_state = -1;
+
+    NtStrBuf body;
+    nt_sb_init(&body);
+
+    if (lv->is_subagent) {
+        NtSubagentMgr *sm = nt_session_sub_mgr(lv->g->session);
+        NtSubagentInfo info;
+        if (!sm || nt_sub_get_info(sm, lv->item_id, &info) != 0) {
+            set_window_utf8(lv->h_meta, "Subagent no longer available.");
+            if (lv->h_btn_stop) EnableWindow(lv->h_btn_stop, FALSE);
+            nt_sb_free(&body);
+            return;
+        }
+        is_running = (info.state == NT_SUB_RUNNING);
+        cur_bytes = info.output_bytes;
+        cur_state = (int)info.state;
+        snprintf(meta, sizeof(meta),
+                 "#%d [%s] role=%s | model=%s | %lus | %u tok",
+                 info.id, nt_sub_state_name(info.state), info.role,
+                 info.model, info.elapsed_sec, info.total_tokens);
+        set_window_utf8(lv->h_meta, meta);
+        if (lv->h_btn_stop) EnableWindow(lv->h_btn_stop, is_running ? TRUE : FALSE);
+        if (!force && cur_bytes == lv->last_bytes && cur_state == lv->last_state) {
+            nt_sb_free(&body);
+            return;
+        }
+        NtSubagentState st_dummy;
+        nt_sub_get_output(sm, lv->item_id, 1, &body, &st_dummy, NULL, 0);
+    } else {
+        NtBgTaskMgr *bm = nt_session_bg_mgr(lv->g->session);
+        NtBgTaskInfo info;
+        if (!bm || nt_bg_task_get_info(bm, lv->item_id, &info) != 0) {
+            set_window_utf8(lv->h_meta, "Background task no longer available.");
+            if (lv->h_btn_stop) EnableWindow(lv->h_btn_stop, FALSE);
+            nt_sb_free(&body);
+            return;
+        }
+        is_running = (info.state == NT_BG_RUNNING);
+        cur_bytes = info.total_bytes;
+        cur_state = (int)info.state;
+        snprintf(lv->log_path, sizeof(lv->log_path), "%s", info.log_path);
+        snprintf(meta, sizeof(meta),
+                 "#%d [%s%s] PID %lu | exit=%lu | %lus | %llu B",
+                 info.id, nt_bg_state_name(info.state),
+                 info.is_daemon ? ",daemon" : "",
+                 info.pid, info.exit_code, info.elapsed_sec,
+                 (unsigned long long)info.total_bytes);
+        set_window_utf8(lv->h_meta, meta);
+        if (lv->h_btn_stop) EnableWindow(lv->h_btn_stop, is_running ? TRUE : FALSE);
+        if (lv->h_btn_notepad) EnableWindow(lv->h_btn_notepad, lv->log_path[0] ? TRUE : FALSE);
+        if (!force && cur_bytes == lv->last_bytes && cur_state == lv->last_state) {
+            nt_sb_free(&body);
+            return;
+        }
+        nt_bg_task_read_output(bm, lv->item_id, 65536u, &body, NULL, NULL, NULL, NULL);
+    }
+
+    lv->last_bytes = cur_bytes;
+    lv->last_state = cur_state;
+
+    NtStrBuf crlf;
+    nt_sb_init(&crlf);
+    nt_normalize_line_endings(body.data ? body.data : "", body.len, 1, &crlf);
+    nt_sb_free(&body);
+
+    set_window_utf8(lv->h_edit, crlf.data ? crlf.data : "");
+    nt_sb_free(&crlf);
+
+    int tlen = GetWindowTextLengthW(lv->h_edit);
+    SendMessageW(lv->h_edit, EM_SETSEL, (WPARAM)tlen, (LPARAM)tlen);
+    SendMessageW(lv->h_edit, EM_SCROLLCARET, 0, 0);
+}
+
+static LRESULT CALLBACK logview_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    LogViewState *lv = (LogViewState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            SetWindowLongW(hwnd, GWL_USERDATA, (LONG)(intptr_t)cs->lpCreateParams);
+            return 0;
+        }
+        case WM_SIZE:
+            if (lv && wp != SIZE_MINIMIZED) {
+                logview_layout(lv, LOWORD(lp), HIWORD(lp));
+            }
+            return 0;
+        case WM_TIMER:
+            if (lv && wp == IDT_LOGVIEW_TIMER) {
+                logview_refresh(lv, 0);
+            }
+            return 0;
+        case WM_COMMAND:
+            if (!lv) break;
+            switch (LOWORD(wp)) {
+                case ID_LOGV_STOP:
+                    if (lv->g && lv->g->session) {
+                        if (lv->is_subagent) nt_sub_stop(nt_session_sub_mgr(lv->g->session), lv->item_id);
+                        else nt_bg_task_stop(nt_session_bg_mgr(lv->g->session), lv->item_id);
+                        logview_refresh(lv, 1);
+                        refresh_activity_lists(lv->g);
+                    }
+                    return 0;
+                case ID_LOGV_NOTEPAD:
+                    if (!lv->is_subagent && lv->log_path[0]) {
+                        wchar_t *wp_path = nt_utf8_to_utf16(lv->log_path);
+                        if (wp_path) {
+                            ShellExecuteW(hwnd, L"open", L"notepad.exe", wp_path, NULL, SW_SHOWNORMAL);
+                            free(wp_path);
+                        }
+                    }
+                    return 0;
+                case ID_LOGV_REFRESH:
+                    logview_refresh(lv, 1);
+                    return 0;
+                case ID_LOGV_CLOSE:
+                case IDCANCEL:
+                    DestroyWindow(hwnd);
+                    return 0;
+            }
+            break;
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd, IDT_LOGVIEW_TIMER);
+            if (lv) {
+                SetWindowLongW(hwnd, GWL_USERDATA, 0);
+                free(lv);
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void open_log_viewer(GuiState *g, int is_subagent, int item_id) {
+    if (!g || !g->session || item_id <= 0) return;
+    LogViewState *lv = (LogViewState *)calloc(1, sizeof(LogViewState));
+    if (!lv) return;
+    lv->g = g;
+    lv->is_subagent = is_subagent;
+    lv->item_id = item_id;
+    lv->last_state = -1;
+
+    char title[160];
+    if (is_subagent) {
+        NtSubagentInfo info;
+        if (nt_sub_get_info(nt_session_sub_mgr(g->session), item_id, &info) == 0) {
+            snprintf(lv->label, sizeof(lv->label), "%s", info.label);
+        }
+        snprintf(title, sizeof(title), "Subagent #%d - %s", item_id, lv->label[0] ? lv->label : "Transcript");
+    } else {
+        NtBgTaskInfo info;
+        if (nt_bg_task_get_info(nt_session_bg_mgr(g->session), item_id, &info) == 0) {
+            snprintf(lv->label, sizeof(lv->label), "%s", info.label);
+            snprintf(lv->log_path, sizeof(lv->log_path), "%s", info.log_path);
+        }
+        snprintf(title, sizeof(title), "Background Task #%d - %s", item_id, lv->label[0] ? lv->label : "Log");
+    }
+
+    wchar_t *wtitle = nt_utf8_to_utf16(title);
+    int win_w = 640, win_h = 420;
+    HWND dlg = CreateWindowExW(
+        0, NTCODE_LOGVIEW_CLASS, wtitle ? wtitle : L"Live Log",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
+        g->hwnd, NULL, g->hinst, lv);
+    free(wtitle);
+    if (!dlg) { free(lv); return; }
+    lv->hwnd = dlg;
+
+    lv->h_meta = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+                                 0, 0, 100, 18, dlg, (HMENU)(intptr_t)ID_LOGV_META, g->hinst, NULL);
+    SendMessageW(lv->h_meta, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    lv->h_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+                                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+                                 0, 0, 100, 100, dlg, (HMENU)(intptr_t)ID_LOGV_EDIT, g->hinst, NULL);
+    SendMessageW(lv->h_edit, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
+    SendMessageW(lv->h_edit, EM_LIMITTEXT, (WPARAM)(256 * 1024), 0);
+
+    lv->h_btn_stop = CreateWindowExW(0, L"BUTTON", L"&Stop",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                     0, 0, 74, 24, dlg, (HMENU)(intptr_t)ID_LOGV_STOP, g->hinst, NULL);
+    SendMessageW(lv->h_btn_stop, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    lv->h_btn_notepad = CreateWindowExW(0, L"BUTTON", L"Open in &Notepad",
+                                        WS_CHILD | (is_subagent ? 0 : WS_VISIBLE) | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 118, 24, dlg, (HMENU)(intptr_t)ID_LOGV_NOTEPAD, g->hinst, NULL);
+    SendMessageW(lv->h_btn_notepad, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    lv->h_btn_refresh = CreateWindowExW(0, L"BUTTON", L"&Refresh",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        0, 0, 74, 24, dlg, (HMENU)(intptr_t)ID_LOGV_REFRESH, g->hinst, NULL);
+    SendMessageW(lv->h_btn_refresh, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    lv->h_btn_close = CreateWindowExW(0, L"BUTTON", L"&Close",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                      0, 0, 76, 24, dlg, (HMENU)(intptr_t)ID_LOGV_CLOSE, g->hinst, NULL);
+    SendMessageW(lv->h_btn_close, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    RECT cr;
+    GetClientRect(dlg, &cr);
+    logview_layout(lv, cr.right, cr.bottom);
+    logview_refresh(lv, 1);
+    center_on_owner(dlg, g->hwnd, win_w, win_h);
+    SetTimer(dlg, IDT_LOGVIEW_TIMER, 500, NULL);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+}
+
+/* --- Right-side Activity Panel (Subagents + Background Tasks) --- */
+
+static int lv_get_selected_lparam(HWND h_lv) {
+    if (!h_lv) return 0;
+    int sel = (int)SendMessageW(h_lv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+    if (sel < 0) return 0;
+    LVITEMW li;
+    memset(&li, 0, sizeof(li));
+    li.mask = LVIF_PARAM;
+    li.iItem = sel;
+    if (!SendMessageW(h_lv, LVM_GETITEMW, 0, (LPARAM)&li)) return 0;
+    return (int)li.lParam;
+}
+
+static void refresh_activity_lists(GuiState *g) {
+    if (!g || !g->session) return;
+
+    /* Refresh Subagents list */
+    if (g->h_lv_subs && g->show_activity) {
+        int prev_id = lv_get_selected_lparam(g->h_lv_subs);
+        NtSubagentInfo *subs = NULL;
+        size_t scount = 0;
+        nt_sub_list(nt_session_sub_mgr(g->session), &subs, &scount);
+
+        SendMessageW(g->h_lv_subs, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g->h_lv_subs, LVM_DELETEALLITEMS, 0, 0);
+        for (size_t i = 0; i < scount; ++i) {
+            char idbuf[16], tm[32], stbuf[32];
+            snprintf(idbuf, sizeof(idbuf), "#%d", subs[i].id);
+            snprintf(stbuf, sizeof(stbuf), "%s", nt_sub_state_name(subs[i].state));
+            snprintf(tm, sizeof(tm), "%lus", subs[i].elapsed_sec);
+            wchar_t *wid = nt_utf8_to_utf16(idbuf);
+            LVITEMW li;
+            memset(&li, 0, sizeof(li));
+            li.mask = LVIF_TEXT | LVIF_PARAM | LVIF_STATE;
+            li.iItem = (int)i;
+            li.pszText = wid ? wid : L"";
+            li.lParam = (LPARAM)subs[i].id;
+            if (subs[i].id == prev_id) {
+                li.state = LVIS_SELECTED | LVIS_FOCUSED;
+                li.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            }
+            int row = (int)SendMessageW(g->h_lv_subs, LVM_INSERTITEMW, 0, (LPARAM)&li);
+            free(wid);
+            if (row >= 0) {
+                lv_set_subitem_utf8(g->h_lv_subs, row, 1, subs[i].role);
+                lv_set_subitem_utf8(g->h_lv_subs, row, 2, stbuf);
+                lv_set_subitem_utf8(g->h_lv_subs, row, 3, subs[i].label);
+                lv_set_subitem_utf8(g->h_lv_subs, row, 4, tm);
+            }
+        }
+        SendMessageW(g->h_lv_subs, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g->h_lv_subs, NULL, FALSE);
+        free(subs);
+    }
+
+    /* Refresh Background Tasks list */
+    if (g->h_lv_tasks && g->show_activity) {
+        int prev_id = lv_get_selected_lparam(g->h_lv_tasks);
+        NtBgTaskInfo *tasks = NULL;
+        size_t tcount = 0;
+        nt_bg_task_list(nt_session_bg_mgr(g->session), &tasks, &tcount);
+
+        SendMessageW(g->h_lv_tasks, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g->h_lv_tasks, LVM_DELETEALLITEMS, 0, 0);
+        for (size_t i = 0; i < tcount; ++i) {
+            char idbuf[16], tm[32], stbuf[32];
+            snprintf(idbuf, sizeof(idbuf), "#%d", tasks[i].id);
+            snprintf(stbuf, sizeof(stbuf), "%s%s",
+                     nt_bg_state_name(tasks[i].state),
+                     tasks[i].is_daemon ? "*" : "");
+            snprintf(tm, sizeof(tm), "%lus", tasks[i].elapsed_sec);
+            wchar_t *wid = nt_utf8_to_utf16(idbuf);
+            LVITEMW li;
+            memset(&li, 0, sizeof(li));
+            li.mask = LVIF_TEXT | LVIF_PARAM | LVIF_STATE;
+            li.iItem = (int)i;
+            li.pszText = wid ? wid : L"";
+            li.lParam = (LPARAM)tasks[i].id;
+            if (tasks[i].id == prev_id) {
+                li.state = LVIS_SELECTED | LVIS_FOCUSED;
+                li.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            }
+            int row = (int)SendMessageW(g->h_lv_tasks, LVM_INSERTITEMW, 0, (LPARAM)&li);
+            free(wid);
+            if (row >= 0) {
+                lv_set_subitem_utf8(g->h_lv_tasks, row, 1, stbuf);
+                lv_set_subitem_utf8(g->h_lv_tasks, row, 2, tasks[i].label);
+                lv_set_subitem_utf8(g->h_lv_tasks, row, 3, tm);
+            }
+        }
+        SendMessageW(g->h_lv_tasks, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g->h_lv_tasks, NULL, FALSE);
+        free(tasks);
+    }
+}
+
+static void toggle_activity_panel(GuiState *g) {
+    if (!g || !g->hwnd) return;
+    g->show_activity = !g->show_activity;
+    int sw = g->show_activity ? SW_SHOW : SW_HIDE;
+    HWND ctrls[8] = {
+        g->h_rsplit, g->h_lbl_subs, g->h_btn_clear_subs, g->h_lv_subs,
+        g->h_rhsplit, g->h_lbl_tasks, g->h_btn_clear_tasks, g->h_lv_tasks
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (ctrls[i]) ShowWindow(ctrls[i], sw);
+    }
+    RECT cr;
+    GetClientRect(g->hwnd, &cr);
+    g->last_cw = 0; /* force full relayout */
+    layout_controls(g, cr.right, cr.bottom);
+    if (g->show_activity) refresh_activity_lists(g);
+    sync_mode_ui(g);
+    InvalidateRect(g->hwnd, NULL, TRUE);
+    UpdateWindow(g->hwnd);
+}
+
+static void on_activity_rclick(GuiState *g, int is_subagent) {
+    if (!g || !g->session) return;
+    HWND h_lv = is_subagent ? g->h_lv_subs : g->h_lv_tasks;
+    int item_id = lv_get_selected_lparam(h_lv);
+    int is_running = 0;
+    char log_path[580] = {0};
+
+    if (item_id > 0) {
+        if (is_subagent) {
+            NtSubagentInfo info;
+            if (nt_sub_get_info(nt_session_sub_mgr(g->session), item_id, &info) == 0) {
+                is_running = (info.state == NT_SUB_RUNNING);
+            }
+        } else {
+            NtBgTaskInfo info;
+            if (nt_bg_task_get_info(nt_session_bg_mgr(g->session), item_id, &info) == 0) {
+                is_running = (info.state == NT_BG_RUNNING);
+                snprintf(log_path, sizeof(log_path), "%s", info.log_path);
+            }
+        }
+    }
+
+    HMENU pm = CreatePopupMenu();
+    if (item_id > 0) {
+        AppendMenuW(pm, MF_STRING, IDM_ACT_VIEW,
+                    is_subagent ? L"&View Live Transcript..." : L"&View Live Log...");
+        AppendMenuW(pm, MF_STRING | (is_running ? MF_ENABLED : MF_GRAYED), IDM_ACT_STOP, L"&Stop");
+        if (!is_subagent && log_path[0]) {
+            AppendMenuW(pm, MF_STRING, IDM_ACT_NOTEPAD, L"Open Log in &Notepad");
+        }
+        AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+    }
+    AppendMenuW(pm, MF_STRING, IDM_ACT_CLEAR_DONE, L"&Clear Finished");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    UINT cmd = TrackPopupMenu(pm, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, g->hwnd, NULL);
+    DestroyMenu(pm);
+
+    if (cmd == IDM_ACT_VIEW && item_id > 0) {
+        open_log_viewer(g, is_subagent, item_id);
+    } else if (cmd == IDM_ACT_STOP && item_id > 0) {
+        if (is_subagent) nt_sub_stop(nt_session_sub_mgr(g->session), item_id);
+        else nt_bg_task_stop(nt_session_bg_mgr(g->session), item_id);
+        refresh_activity_lists(g);
+        update_status_bar(g);
+    } else if (cmd == IDM_ACT_NOTEPAD && !is_subagent && log_path[0]) {
+        wchar_t *wp = nt_utf8_to_utf16(log_path);
+        if (wp) {
+            ShellExecuteW(g->hwnd, L"open", L"notepad.exe", wp, NULL, SW_SHOWNORMAL);
+            free(wp);
+        }
+    } else if (cmd == IDM_ACT_CLEAR_DONE) {
+        if (is_subagent) nt_sub_clear_finished(nt_session_sub_mgr(g->session));
+        else nt_bg_task_clear_finished(nt_session_bg_mgr(g->session));
+        refresh_activity_lists(g);
+    }
 }
 
 /* --- Subclassed input box (Ctrl+Enter sends, drag-and-drop forwards to main window) --- */
@@ -4504,11 +5097,14 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_PAPER, L"Theme: Classic &Paper");
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_GREEN, L"Theme: CRT &Green");
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_AMBER, L"Theme: CRT &Amber");
+    AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_ACTIVITY, L"&Activity Panel (Tasks && Subagents)\tCtrl+Shift+T");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_view, L"&View");
 
     HMENU m_tools = CreatePopupMenu();
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_UNDO, L"&Undo Last Turn");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_INSPECTOR, L"Undo / &Mutations Inspector...");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_ACTIVITY, L"Tasks && Su&bagents Panel");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_COMPACT, L"C&ompact Conversation (/compact)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CLEAR, L"&Clear Conversation");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_THINKING, L"Show &Thinking Tokens");
@@ -4567,8 +5163,8 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     int usable_h = ch - sh;
     if (usable_h < 200) usable_h = 200;
 
-    /* Move all 18 child controls above h_status atomically to avoid Win2K GDI overlap artifacts. */
-    HDWP hdwp = BeginDeferWindowPos(18);
+    /* Move all child controls above h_status atomically to avoid Win2K GDI overlap artifacts. */
+    HDWP hdwp = BeginDeferWindowPos(30);
 
     /* Left sidebar */
     defer_move(&hdwp, g->h_lbl_ws, pad, pad + 1, (side_w > 60) ? (side_w - 58) : side_w, 16);
@@ -4617,10 +5213,18 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     int split_x = pad + side_w + (split_gap / 2) - 1;
     defer_move(&hdwp, g->h_splitter, split_x, pad, 2, usable_h - (pad * 2));
 
-    /* Right main pane */
+    /* Center transcript + prompt pane (shrinks when right Activity Panel is visible) */
     int rx = pad + side_w + split_gap;
-    int rw = cw - rx - pad;
-    if (rw < 200) rw = 200;
+    int act_w = 0;
+    if (g->show_activity) {
+        act_w = g->right_w > 0 ? g->right_w : 220;
+        if (act_w < 160) act_w = 160;
+        int max_act = cw - rx - pad - split_gap - 220;
+        if (max_act < 160) max_act = 160;
+        if (act_w > max_act) act_w = max_act;
+    }
+    int rw = cw - rx - pad - (g->show_activity ? (act_w + split_gap) : 0);
+    if (rw < 180) rw = 180;
 
     int input_h = 74;
     int send_w = 78;
@@ -4639,6 +5243,39 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     defer_move(&hdwp, g->h_btn_send, bx, input_y, send_w, 34);
     defer_move(&hdwp, g->h_btn_stop, bx, input_y + 40, send_w, 34);
 
+    if (g->show_activity) {
+        int rsplit_x = rx + rw + (split_gap / 2) - 1;
+        int ax = rx + rw + split_gap;
+        int avail_act_h = usable_h - (pad * 2);
+        if (avail_act_h < 160) avail_act_h = 160;
+
+        int rh_gap = 6;
+        int hdr_h = 20;
+        int sub_lv_y = pad + hdr_h + 1;
+        int sub_h = g->right_sub_h;
+        if (sub_h <= 0) sub_h = ((avail_act_h - hdr_h * 2 - rh_gap) * 45) / 100;
+        int max_sub_h = avail_act_h - hdr_h * 2 - rh_gap - 64;
+        if (max_sub_h < 60) max_sub_h = 60;
+        if (sub_h < 60) sub_h = 60;
+        if (sub_h > max_sub_h) sub_h = max_sub_h;
+
+        int rhsplit_y = sub_lv_y + sub_h + 2;
+        int task_hdr_y = sub_lv_y + sub_h + rh_gap;
+        int task_lv_y = task_hdr_y + hdr_h + 1;
+        int task_lv_h = (usable_h - pad) - task_lv_y;
+        if (task_lv_h < 60) task_lv_h = 60;
+
+        defer_move(&hdwp, g->h_rsplit, rsplit_x, pad, 2, usable_h - (pad * 2));
+        defer_move(&hdwp, g->h_lbl_subs, ax, pad + 2, (act_w > 54) ? (act_w - 50) : act_w, 16);
+        defer_move(&hdwp, g->h_btn_clear_subs, ax + act_w - 46, pad - 1, 46, 20);
+        defer_move(&hdwp, g->h_lv_subs, ax, sub_lv_y, act_w, sub_h);
+
+        defer_move(&hdwp, g->h_rhsplit, ax, rhsplit_y, act_w, 2);
+        defer_move(&hdwp, g->h_lbl_tasks, ax, task_hdr_y + 2, (act_w > 54) ? (act_w - 50) : act_w, 16);
+        defer_move(&hdwp, g->h_btn_clear_tasks, ax + act_w - 46, task_hdr_y - 1, 46, 20);
+        defer_move(&hdwp, g->h_lv_tasks, ax, task_lv_y, act_w, task_lv_h);
+    }
+
     if (hdwp) {
         EndDeferWindowPos(hdwp);
     }
@@ -4650,10 +5287,36 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     if (g->h_lbl_mode) InvalidateRect(g->h_lbl_mode, NULL, TRUE);
     if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
     if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
+    if (g->show_activity) {
+        if (g->h_rsplit) InvalidateRect(g->h_rsplit, NULL, TRUE);
+        if (g->h_rhsplit) InvalidateRect(g->h_rhsplit, NULL, TRUE);
+        if (g->h_lbl_subs) InvalidateRect(g->h_lbl_subs, NULL, TRUE);
+        if (g->h_lbl_tasks) InvalidateRect(g->h_lbl_tasks, NULL, TRUE);
+    }
     if (size_changed) {
         if (g->h_mode_combo) InvalidateRect(g->h_mode_combo, NULL, TRUE);
         update_status_bar(g);
     }
+}
+
+static int point_in_rsplitter(GuiState *g, int x, int y) {
+    if (!g || !g->show_activity || !g->h_rsplit) return 0;
+    RECT rr;
+    GetWindowRect(g->h_rsplit, &rr);
+    POINT p1 = { rr.left, rr.top }, p2 = { rr.right, rr.bottom };
+    ScreenToClient(g->hwnd, &p1);
+    ScreenToClient(g->hwnd, &p2);
+    return (x >= p1.x - 4 && x <= p2.x + 4 && y >= p1.y && y <= p2.y);
+}
+
+static int point_in_rhsplitter(GuiState *g, int x, int y) {
+    if (!g || !g->show_activity || !g->h_rhsplit) return 0;
+    RECT rr;
+    GetWindowRect(g->h_rhsplit, &rr);
+    POINT p1 = { rr.left, rr.top }, p2 = { rr.right, rr.bottom };
+    ScreenToClient(g->hwnd, &p1);
+    ScreenToClient(g->hwnd, &p2);
+    return (x >= p1.x && x <= p2.x && y >= p1.y - 4 && y <= p2.y + 4);
 }
 
 static int point_in_hsplitter(GuiState *g, int x, int y) {
@@ -4864,6 +5527,56 @@ static void create_main_controls(GuiState *g) {
                                   WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                   0, 0, 0, 0, g->hwnd, (HMENU)(intptr_t)ID_STATUSBAR, g->hinst, NULL);
     SendMessageW(g->h_status, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    /* Collapsible right-side Activity Panel (hidden by default; Ctrl+Shift+T to toggle) */
+    g->h_rsplit = CreateWindowExW(0, L"STATIC", L"",
+                                  WS_CHILD | SS_ETCHEDVERT,
+                                  0, 0, 2, 100, g->hwnd, (HMENU)(intptr_t)ID_RSPLITTER, g->hinst, NULL);
+
+    g->h_lbl_subs = CreateWindowExW(0, L"STATIC", L"Subagents",
+                                    WS_CHILD | WS_CLIPSIBLINGS,
+                                    0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_SUBS, g->hinst, NULL);
+    SendMessageW(g->h_lbl_subs, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    g->h_btn_clear_subs = CreateWindowExW(0, L"BUTTON", L"Clear",
+                                          WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                                          0, 0, 46, 20, g->hwnd, (HMENU)(intptr_t)ID_BTN_CLEAR_SUBS, g->hinst, NULL);
+    SendMessageW(g->h_btn_clear_subs, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_lv_subs = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                   WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                   0, 0, 100, 100, g->hwnd, (HMENU)(intptr_t)ID_LV_SUBS, g->hinst, NULL);
+    SendMessageW(g->h_lv_subs, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_lv_subs, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT);
+    lv_add_column(g->h_lv_subs, 0, L"ID", 28);
+    lv_add_column(g->h_lv_subs, 1, L"Role", 52);
+    lv_add_column(g->h_lv_subs, 2, L"State", 50);
+    lv_add_column(g->h_lv_subs, 3, L"Label", 86);
+    lv_add_column(g->h_lv_subs, 4, L"Time", 36);
+
+    g->h_rhsplit = CreateWindowExW(0, L"STATIC", L"",
+                                   WS_CHILD | SS_ETCHEDHORZ,
+                                   0, 0, 100, 2, g->hwnd, (HMENU)(intptr_t)ID_RHSPLITTER, g->hinst, NULL);
+
+    g->h_lbl_tasks = CreateWindowExW(0, L"STATIC", L"Background Tasks",
+                                     WS_CHILD | WS_CLIPSIBLINGS,
+                                     0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_TASKS, g->hinst, NULL);
+    SendMessageW(g->h_lbl_tasks, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    g->h_btn_clear_tasks = CreateWindowExW(0, L"BUTTON", L"Clear",
+                                           WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                                           0, 0, 46, 20, g->hwnd, (HMENU)(intptr_t)ID_BTN_CLEAR_TASKS, g->hinst, NULL);
+    SendMessageW(g->h_btn_clear_tasks, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    g->h_lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                    WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                    0, 0, 100, 100, g->hwnd, (HMENU)(intptr_t)ID_LV_TASKS, g->hinst, NULL);
+    SendMessageW(g->h_lv_tasks, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(g->h_lv_tasks, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT);
+    lv_add_column(g->h_lv_tasks, 0, L"ID", 28);
+    lv_add_column(g->h_lv_tasks, 1, L"State", 56);
+    lv_add_column(g->h_lv_tasks, 2, L"Label", 96);
+    lv_add_column(g->h_lv_tasks, 3, L"Time", 36);
 }
 
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4879,6 +5592,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g->hwnd = hwnd;
             create_main_controls(g);
             DragAcceptFiles(hwnd, TRUE);
+            SetTimer(hwnd, IDT_ACTIVITY_TIMER, 1000, NULL);
+            return 0;
+
+        case WM_TIMER:
+            if (g && wp == IDT_ACTIVITY_TIMER && g->session) {
+                int nt = 0, ns = 0;
+                nt_session_bg_running_counts(g->session, &nt, &ns);
+                if (g->show_activity && (nt > 0 || ns > 0 || g->last_bg_tasks > 0 || g->last_bg_subs > 0)) {
+                    refresh_activity_lists(g);
+                }
+                if (nt != g->last_bg_tasks || ns != g->last_bg_subs) {
+                    update_status_bar(g);
+                }
+            }
             return 0;
 
         case WM_DROPFILES:
@@ -4907,11 +5634,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 POINT pt;
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
-                if (g->cur_split && (g->dragging_split || point_in_splitter(g, pt.x, pt.y))) {
+                if (g->cur_split && (g->dragging_split || g->dragging_rsplit ||
+                                     point_in_splitter(g, pt.x, pt.y) || point_in_rsplitter(g, pt.x, pt.y))) {
                     SetCursor(g->cur_split);
                     return TRUE;
                 }
-                if (g->cur_hsplit && (g->dragging_hsplit || point_in_hsplitter(g, pt.x, pt.y))) {
+                if (g->cur_hsplit && (g->dragging_hsplit || g->dragging_rhsplit ||
+                                      point_in_hsplitter(g, pt.x, pt.y) || point_in_rhsplitter(g, pt.x, pt.y))) {
                     SetCursor(g->cur_hsplit);
                     return TRUE;
                 }
@@ -4929,6 +5658,18 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (g && point_in_hsplitter(g, mx, my)) {
                 g->dragging_hsplit = 1;
+                SetCapture(hwnd);
+                if (g->cur_hsplit) SetCursor(g->cur_hsplit);
+                return 0;
+            }
+            if (g && point_in_rsplitter(g, mx, my)) {
+                g->dragging_rsplit = 1;
+                SetCapture(hwnd);
+                if (g->cur_split) SetCursor(g->cur_split);
+                return 0;
+            }
+            if (g && point_in_rhsplitter(g, mx, my)) {
+                g->dragging_rhsplit = 1;
                 SetCapture(hwnd);
                 if (g->cur_hsplit) SetCursor(g->cur_hsplit);
                 return 0;
@@ -4991,10 +5732,49 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 return 0;
             }
+            if (g && g->dragging_rsplit) {
+                RECT cr, sr;
+                GetClientRect(hwnd, &cr);
+                GetWindowRect(g->h_status, &sr);
+                int sh = sr.bottom - sr.top;
+                int y_bottom = (cr.bottom > sh) ? (cr.bottom - sh) : cr.bottom;
+                int nx = (int)(short)LOWORD(lp);
+                int new_rw = cr.right - nx - 13;
+                if (new_rw < 160) new_rw = 160;
+                int max_rw = cr.right - (8 + g->side_w + 10) - 8 - 10 - 220;
+                if (max_rw < 160) max_rw = 160;
+                if (new_rw > max_rw) new_rw = max_rw;
+                if (new_rw != g->right_w) {
+                    g->right_w = new_rw;
+                    layout_controls(g, cr.right, cr.bottom);
+                    RECT body = { 8 + g->side_w + 10, 0, cr.right, y_bottom };
+                    InvalidateRect(hwnd, &body, FALSE);
+                    UpdateWindow(hwnd);
+                }
+                return 0;
+            }
+            if (g && g->dragging_rhsplit) {
+                RECT cr, sr;
+                GetClientRect(hwnd, &cr);
+                GetWindowRect(g->h_status, &sr);
+                int sh = sr.bottom - sr.top;
+                int y_bottom = (cr.bottom > sh) ? (cr.bottom - sh) : cr.bottom;
+                int ny = (int)(short)HIWORD(lp);
+                int new_sh = ny - 31;
+                if (new_sh < 60) new_sh = 60;
+                if (new_sh != g->right_sub_h) {
+                    g->right_sub_h = new_sh;
+                    layout_controls(g, cr.right, cr.bottom);
+                    RECT body = { cr.right - g->right_w - 16, 0, cr.right, y_bottom };
+                    InvalidateRect(hwnd, &body, TRUE);
+                    UpdateWindow(hwnd);
+                }
+                return 0;
+            }
             break;
 
         case WM_LBUTTONUP:
-            if (g && (g->dragging_split || g->dragging_hsplit)) {
+            if (g && (g->dragging_split || g->dragging_hsplit || g->dragging_rsplit || g->dragging_rhsplit)) {
                 RECT cr, sr;
                 GetClientRect(hwnd, &cr);
                 GetWindowRect(g->h_status, &sr);
@@ -5002,6 +5782,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int y_bottom = (cr.bottom > sh) ? (cr.bottom - sh) : cr.bottom;
                 g->dragging_split = 0;
                 g->dragging_hsplit = 0;
+                g->dragging_rsplit = 0;
+                g->dragging_rhsplit = 0;
                 ReleaseCapture();
                 RECT body = { 0, 0, cr.right, y_bottom };
                 InvalidateRect(hwnd, &body, FALSE);
@@ -5010,6 +5792,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (g->h_lbl_mode) InvalidateRect(g->h_lbl_mode, NULL, TRUE);
                 if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
                 if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
+                if (g->show_activity) {
+                    if (g->h_lbl_subs) InvalidateRect(g->h_lbl_subs, NULL, TRUE);
+                    if (g->h_lbl_tasks) InvalidateRect(g->h_lbl_tasks, NULL, TRUE);
+                }
                 UpdateWindow(hwnd);
                 return 0;
             }
@@ -5019,6 +5805,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (g) {
                 g->dragging_split = 0;
                 g->dragging_hsplit = 0;
+                g->dragging_rsplit = 0;
+                g->dragging_rhsplit = 0;
             }
             return 0;
 
@@ -5093,6 +5881,29 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     return 0;
                 }
+            } else if (nh && nh->idFrom == ID_LV_SUBS) {
+                if (nh->code == NM_DBLCLK) {
+                    int sid = lv_get_selected_lparam(g->h_lv_subs);
+                    if (sid > 0) open_log_viewer(g, 1, sid);
+                    return 0;
+                }
+                if (nh->code == NM_RCLICK) {
+                    on_activity_rclick(g, 1);
+                    return 0;
+                }
+            } else if (nh && nh->idFrom == ID_LV_TASKS) {
+                if (nh->code == NM_DBLCLK) {
+                    int tid = lv_get_selected_lparam(g->h_lv_tasks);
+                    if (tid > 0) open_log_viewer(g, 0, tid);
+                    return 0;
+                }
+                if (nh->code == NM_RCLICK) {
+                    on_activity_rclick(g, 0);
+                    return 0;
+                }
+            } else if (nh && nh->idFrom == ID_STATUSBAR && nh->code == NM_DBLCLK) {
+                toggle_activity_panel(g);
+                return 0;
             }
             break;
         }
@@ -5122,11 +5933,24 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     send_prompt_from_input(g);
                     return 0;
                 case ID_BTN_STOP:
+                    clear_pending_wakeups(g);
                     if (g->is_busy) {
                         InterlockedExchange(&g->cancel_flag, 1);
                         if (g->cancel_event) SetEvent(g->cancel_event);
                         set_status_text(g, "Stopping...");
                     }
+                    return 0;
+                case ID_BTN_CLEAR_SUBS:
+                    if (g->session) nt_sub_clear_finished(nt_session_sub_mgr(g->session));
+                    refresh_activity_lists(g);
+                    return 0;
+                case ID_BTN_CLEAR_TASKS:
+                    if (g->session) nt_bg_task_clear_finished(nt_session_bg_mgr(g->session));
+                    refresh_activity_lists(g);
+                    return 0;
+                case IDM_VIEW_ACTIVITY:
+                case IDM_TOOLS_ACTIVITY:
+                    toggle_activity_panel(g);
                     return 0;
                 case ID_BTN_UNDO:
                 case IDM_TOOLS_UNDO:
@@ -5363,6 +6187,52 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
+        case WM_APP_BG_EVENT: {
+            GuiBgEventMsg *ev = (GuiBgEventMsg *)lp;
+            if (ev) {
+                char line[256];
+                NtColor col = (strcmp(ev->state_name, "failed") == 0 || strcmp(ev->state_name, "timed_out") == 0)
+                    ? NT_COL_RED : NT_COL_CYAN;
+                if (ev->is_subagent) {
+                    snprintf(line, sizeof(line), "[subagent #%d %s (%s)] %.100s",
+                             ev->item_id, ev->state_name, ev->role[0] ? ev->role : "research", ev->label);
+                } else {
+                    snprintf(line, sizeof(line), "[task #%d %s (exit=%lu)] %.100s",
+                             ev->item_id, ev->state_name, ev->exit_code, ev->label);
+                }
+                append_transcript_line(g, col, line);
+                refresh_activity_lists(g);
+                update_status_bar(g);
+
+                if (ev->want_wakeup && InterlockedCompareExchange(&g->closing, 0, 0) == 0) {
+                    NtStrBuf wp_buf;
+                    nt_sb_init(&wp_buf);
+                    if (ev->is_subagent) {
+                        nt_sb_appendf(&wp_buf,
+                            "[Subagent #%d '%s' (%s) finished: state=%s]\nSummary:\n%s\n\n"
+                            "Use subagent_output(subagent_id=%d) if you need the full response, then continue.",
+                            ev->item_id, ev->label, ev->role[0] ? ev->role : "research",
+                            ev->state_name, ev->summary[0] ? ev->summary : "(empty)", ev->item_id);
+                    } else {
+                        nt_sb_appendf(&wp_buf,
+                            "[Background task #%d '%s' finished: state=%s, exit_code=%lu]\nOutput tail:\n%s\n\n"
+                            "Use task_output(task_id=%d) if you need more output, then continue.",
+                            ev->item_id, ev->label, ev->state_name, ev->exit_code,
+                            ev->summary[0] ? ev->summary : "(no output)", ev->item_id);
+                    }
+                    if (!g->is_busy) {
+                        append_transcript_line(g, NT_COL_DIM, "[auto-wakeup] Resuming agent with background result...");
+                        start_worker(g, wp_buf.data ? wp_buf.data : "", 0);
+                    } else {
+                        enqueue_wakeup(g, wp_buf.data ? wp_buf.data : "");
+                    }
+                    nt_sb_free(&wp_buf);
+                }
+                free(ev);
+            }
+            return 0;
+        }
+
         case WM_APP_TURN_DONE: {
             if (g->h_worker) {
                 WaitForSingleObject(g->h_worker, 2000);
@@ -5373,11 +6243,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             flush_md_pending_line(g, 1);
             refresh_workspace_tree(g);
             refresh_capabilities_tree(g);
+            refresh_activity_lists(g);
             sync_mode_ui(g);
             set_status_text(g, "Ready");
             if (InterlockedCompareExchange(&g->closing, 0, 0) != 0 || wp != 0) {
                 DestroyWindow(hwnd);
                 return 0;
+            }
+            if (g->pending_wakeup_count > 0 && InterlockedCompareExchange(&g->cancel_flag, 0, 0) == 0) {
+                char *next_wake = pop_wakeup(g);
+                if (next_wake) {
+                    append_transcript_line(g, NT_COL_DIM, "[auto-wakeup] Delivering queued background result...");
+                    start_worker(g, next_wake, 0);
+                    free(next_wake);
+                    return 0;
+                }
             }
             SetFocus(g->h_input);
             return 0;
@@ -5396,6 +6276,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_DESTROY:
+            KillTimer(hwnd, IDT_ACTIVITY_TIMER);
             remove_tray_icon(g);
             PostQuitMessage(0);
             return 0;
@@ -5468,7 +6349,10 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
 
     g.cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g.appr_done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    InitializeCriticalSection(&g.appr_cs);
+    g.appr_cs_init = 1;
     g.appr_reply = NT_REPLY_NO;
+    g.right_w = 220;
 
     g.h_riched = LoadLibraryW(L"riched20.dll");
     g.use_riched = g.h_riched ? 1 : 0;
@@ -5597,6 +6481,16 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     wcf.lpszClassName = NTCODE_FIND_CLASS;
     RegisterClassW(&wcf);
 
+    WNDCLASSW wclv;
+    memset(&wclv, 0, sizeof(wclv));
+    wclv.lpfnWndProc = logview_wnd_proc;
+    wclv.hInstance = g.hinst;
+    wclv.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wclv.hIcon = g.icon_sm;
+    wclv.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+    wclv.lpszClassName = NTCODE_LOGVIEW_CLASS;
+    RegisterClassW(&wclv);
+
     g.hmenu = build_menu_bar();
     if (g.hmenu) menu_owned = 1;
 
@@ -5631,6 +6525,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     cbs.on_mode_changed = gui_cb_mode_changed;
     cbs.on_cwd_changed = gui_cb_cwd_changed;
     cbs.on_status = gui_cb_status;
+    cbs.on_bg_event = gui_cb_bg_event;
     cbs.should_cancel = gui_cb_should_cancel;
     cbs.ctx = &g;
 
@@ -5660,6 +6555,11 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
             show_find_dialog(&g);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == 'T' &&
+            (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+            toggle_activity_panel(&g);
             continue;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F3) {
@@ -5725,6 +6625,8 @@ cleanup:
         DestroyWindow(g.h_find_dlg);
         g.h_find_dlg = NULL;
     }
+    clear_pending_wakeups(&g);
+    if (g.appr_cs_init) { DeleteCriticalSection(&g.appr_cs); g.appr_cs_init = 0; }
     free_transcript_chunks(&g);
     free_transcript_links(&g);
     free_md_table(&g);
@@ -5736,6 +6638,7 @@ cleanup:
     if (g.icon_sm_owned && g.icon_sm) DestroyIcon(g.icon_sm);
     if (g.icon_big_owned && g.icon_big) DestroyIcon(g.icon_big);
     if (g.h_cap_iml) ImageList_Destroy(g.h_cap_iml);
+    UnregisterClassW(NTCODE_LOGVIEW_CLASS, g.hinst);
     UnregisterClassW(NTCODE_FIND_CLASS, g.hinst);
     UnregisterClassW(NTCODE_PROMPT_CLASS, g.hinst);
     UnregisterClassW(NTCODE_MCP_CLASS, g.hinst);

@@ -15,6 +15,11 @@ extern "C" {
  */
 int nt_proc_ensure_shims(char *shim_dir_out, size_t shim_dir_len);
 
+/* Build a Unicode environment block with shim_dir prepended to PATH and API keys stripped. */
+#ifdef _WIN32
+wchar_t *nt_proc_build_shim_env(const char *shim_dir);
+#endif
+
 /* Execute a shell command via cmd.exe /C with Job Object cleanup and shim PATH. */
 char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps);
 

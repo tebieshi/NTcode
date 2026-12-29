@@ -64,6 +64,7 @@ typedef struct NtConfig {
     uint32_t mcp_timeout_ms;
     int verify_tls;
     int max_turns;
+    int max_subagents;
 
     NtApprovalMode approval_mode;
     NtUiTheme ui_theme;

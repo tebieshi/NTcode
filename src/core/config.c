@@ -39,6 +39,7 @@ void nt_config_init(NtConfig *cfg) {
     cfg->mcp_timeout_ms = 60000;
     cfg->verify_tls = 1;
     cfg->max_turns = 25;
+    cfg->max_subagents = 2;
     cfg->approval_mode = NT_APPROVAL_CONFIRM;
     cfg->ui_theme = NT_THEME_PAPER;
     cfg->trust_cwd = 0;
@@ -586,6 +587,10 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
         int mt = (int)yyjson_get_int(v);
         if (mt > 0 && mt <= 500) cfg->max_turns = mt;
     }
+    if ((v = yyjson_obj_get(root, "max_subagents")) && yyjson_is_int(v)) {
+        int ms = (int)yyjson_get_int(v);
+        if (ms >= 1 && ms <= 4) cfg->max_subagents = ms;
+    }
     if ((v = yyjson_obj_get(root, "approval_mode")) && yyjson_is_str(v)) {
         NtApprovalMode m;
         if (nt_config_parse_mode(yyjson_get_str(v), &m) == 0) cfg->approval_mode = m;
@@ -884,7 +889,8 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         "  \"verify_tls\": true,\r\n"
         "  \"timeout_ms\": 120000,\r\n"
         "  \"mcp_timeout_ms\": 60000,\r\n"
-        "  \"max_turns\": 25\r\n"
+        "  \"max_turns\": 25,\r\n"
+        "  \"max_subagents\": 2\r\n"
         "}\r\n";
     size_t n = strlen(tpl);
 #ifdef _WIN32
@@ -1071,6 +1077,7 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_obj_add_uint(doc, root, "timeout_ms", (uint64_t)cfg->timeout_ms);
     yyjson_mut_obj_add_uint(doc, root, "mcp_timeout_ms", (uint64_t)cfg->mcp_timeout_ms);
     yyjson_mut_obj_add_int(doc, root, "max_turns", (int64_t)cfg->max_turns);
+    yyjson_mut_obj_add_int(doc, root, "max_subagents", (int64_t)cfg->max_subagents);
     if (cfg->db_path[0]) {
         yyjson_mut_obj_add_str(doc, root, "db_path", cfg->db_path);
     }

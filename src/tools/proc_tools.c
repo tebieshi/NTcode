@@ -76,7 +76,7 @@ int nt_proc_ensure_shims(char *shim_dir_out, size_t shim_dir_len) {
 }
 
 /* Build Unicode environment block with shim_dir prepended to PATH. */
-static wchar_t *build_env_with_shim_path(const char *shim_dir) {
+wchar_t *nt_proc_build_shim_env(const char *shim_dir) {
     if (!shim_dir || !*shim_dir) return NULL;
     wchar_t *wshim = nt_utf8_to_utf16(shim_dir);
     if (!wshim) return NULL;
@@ -156,7 +156,7 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
 
     char shim_dir[MAX_PATH * 2] = {0};
     nt_proc_ensure_shims(shim_dir, sizeof(shim_dir));
-    wchar_t *env_block = build_env_with_shim_path(shim_dir);
+    wchar_t *env_block = nt_proc_build_shim_env(shim_dir);
 
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));

@@ -158,16 +158,47 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         return NT_DECISION_DENY;
     }
 
-    /* Read-only tools are always allowed. */
+    /* Read-only tools (plus task/subagent inspection & stop) are always allowed. */
     if (strcmp(tool_name, "fs_read") == 0 ||
         strcmp(tool_name, "fs_glob") == 0 ||
         strcmp(tool_name, "fs_grep") == 0 ||
         strcmp(tool_name, "reg_query") == 0 ||
         strcmp(tool_name, "sys_inspect") == 0 ||
         strcmp(tool_name, "com_inspect") == 0 ||
-        strcmp(tool_name, "a11y_tree") == 0) {
+        strcmp(tool_name, "a11y_tree") == 0 ||
+        strcmp(tool_name, "task_list") == 0 ||
+        strcmp(tool_name, "task_output") == 0 ||
+        strcmp(tool_name, "subagent_list") == 0 ||
+        strcmp(tool_name, "subagent_output") == 0 ||
+        strcmp(tool_name, "subagent_wait") == 0 ||
+        strcmp(tool_name, "subagent_stop") == 0) {
         set_reason(reason_out, reason_len, "read-only tool");
         return NT_DECISION_ALLOW;
+    }
+
+    /* Research subagents run locked in audit mode so spawning them is always safe. */
+    if (strcmp(tool_name, "subagent_spawn") == 0) {
+        const char *role = "research";
+        yyjson_doc *rdoc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+        yyjson_val *rroot = rdoc ? yyjson_doc_get_root(rdoc) : NULL;
+        yyjson_val *rv = (rroot && yyjson_is_obj(rroot)) ? yyjson_obj_get(rroot, "role") : NULL;
+        if (yyjson_is_str(rv) && yyjson_get_str(rv)[0]) role = yyjson_get_str(rv);
+        if (strcmp(role, "research") == 0) {
+            if (rdoc) yyjson_doc_free(rdoc);
+            set_reason(reason_out, reason_len, "read-only research subagent");
+            return NT_DECISION_ALLOW;
+        }
+        if (rdoc) yyjson_doc_free(rdoc);
+        if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
+            set_reason(reason_out, reason_len, "worker subagent blocked in audit mode");
+            return NT_DECISION_DENY;
+        }
+        if (cfg->approval_mode == NT_APPROVAL_YOLO) {
+            set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
+            return NT_DECISION_ALLOW;
+        }
+        set_reason(reason_out, reason_len, "worker subagent can mutate files/system and requires confirmation");
+        return NT_DECISION_ASK;
     }
 
     /* screen_capture is read-only unless a custom save_path is provided. */
@@ -212,6 +243,11 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
 
     if (cfg->approval_mode == NT_APPROVAL_YOLO) {
         set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
+        return NT_DECISION_ALLOW;
+    }
+
+    if (strcmp(tool_name, "task_stop") == 0) {
+        set_reason(reason_out, reason_len, "stopping background task");
         return NT_DECISION_ALLOW;
     }
 

@@ -1,9 +1,11 @@
 #ifndef NTCODE_TOOLS_DISPATCH_H
 #define NTCODE_TOOLS_DISPATCH_H
 
+#include "core/bg_tasks.h"
 #include "core/config.h"
 #include "core/store.h"
 #include "core/strbuf.h"
+#include "core/subagent.h"
 #include "net/mcp_client.h"
 #include "platform/os_caps.h"
 
@@ -17,18 +19,24 @@ typedef struct NtToolExecCtx {
     int turn_id;
     int mutation_seq;
     const NtOsCaps *caps;
+    const NtConfig *cfg;
+    const char *workspace_cwd;
+    NtBgTaskMgr *bg_mgr;
+    NtSubagentMgr *sub_mgr;
+    int is_subagent;
     NtStrBuf attached_image_url;
     char attached_image_label[256];
 } NtToolExecCtx;
 
-/* OpenAI function-calling tools JSON array covering all 16 built-in tools. */
+/* OpenAI function-calling tools JSON array covering all 24 built-in tools. */
 const char *nt_tools_schema_json(void);
 
-/* Canonical list of all 16 built-in tool names. */
+/* Canonical list of all 24 built-in tool names. */
 const char *const *nt_tools_builtin_names(size_t *count_out);
 
 /* Build merged tools JSON array filtering disabled built-in tools & adding enabled MCP tools. */
 char *nt_tools_build_merged_schema_json(const NtConfig *cfg, const NtMcpRegistry *mcp);
+char *nt_tools_build_merged_schema_json_ex(const NtConfig *cfg, const NtMcpRegistry *mcp, int is_subagent);
 
 /* Execute a tool call by name and return heap-allocated JSON result string. */
 char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_json);
