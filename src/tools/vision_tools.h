@@ -17,6 +17,17 @@ char *nt_tool_screen_capture(const char *args_json,
                              char *attached_label_out,
                              size_t attached_label_sz);
 
+/*
+ * Decode raw PNG/BMP/JPEG bytes from disk and attach as data:image/png;base64,...
+ * (compositing alpha over white and downscaling if > 1024px or > 1 MB).
+ */
+char *nt_vision_attach_image_bytes(const char *path,
+                                   const unsigned char *raw,
+                                   size_t raw_len,
+                                   NtStrBuf *attached_image_url_out,
+                                   char *attached_label_out,
+                                   size_t attached_label_sz);
+
 /* Tier 4 mouse/keyboard input synthesis via Win2K-native SendInput. */
 char *nt_tool_input_send(const char *args_json);
 

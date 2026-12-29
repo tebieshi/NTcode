@@ -4,18 +4,18 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation
 
 Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions, ~8.7 MiB RAM working set with the native GUI open).
 
-## Features in 1.7.0
+## Features in 1.7.1
 
 - **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os` and `-no-pthread` when supported by the toolchain, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
 - **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with embedded system/Mozilla root CAs (128 in official macOS builds; `TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
 - **24 Built-in JSON Tools:**
-  - *Filesystem & Shell:* `fs_read`, `fs_edit`, `fs_write` (auto-CRLF for Win2K Notepad), `fs_glob`, `fs_grep` (`PCRE2 10.45`), `proc_exec` (Job Object cleanup + auto-shimmed `rg`, `curl`, `jq`, plus `background`, `is_daemon`, and `notify_on_exit` modes).
+  - *Filesystem & Shell:* `fs_read` (UTF-8 text **and** local `.png`/`.bmp`/`.jpg`/`.jpeg` images attached visually), `fs_edit`, `fs_write` (auto-CRLF for Win2K Notepad), `fs_glob`, `fs_grep` (`PCRE2 10.45`), `proc_exec` (Job Object cleanup + auto-shimmed `rg`, `curl`, `jq`, plus `background`, `is_daemon`, and `notify_on_exit` modes).
   - *Background Tasks & Subagents:* `task_list`, `task_output`, `task_stop` (per-task Win2K Job Object, 64 KB ring buffer, `.ntcode\tasks\task_<id>.log`), plus `subagent_spawn` (`research` locked to `audit` mode or `worker` inheriting policy/approval), `subagent_list`, `subagent_output`, `subagent_wait`, and `subagent_stop`. Uses `subagent_provider`/`subagent_model` when configured and enforces global `max_subagents` (`1..4`, default `2`).
   - *OS Admin & Hardening:* `reg_query`, `reg_write` (WoW64-safe on 64-bit OS), `svc_manage` (SCM), `sys_inspect` (services, dynamic `iphlpapi.dll` ports, Toolhelp32 processes, WMI WQL).
   - *Tier 1 COM:* `com_inspect` (`ITypeInfo`/TypeLib/ROT) & `com_eval` (STA `IActiveScript` JScript/VBScript + Win32 modal-dialog watchdog).
   - *Tier 2 Win32 UI:* `win32_ui` (`list_windows`, `tree`, `menus`, `menu_cmd`, `click`, `set_text`, `focus`, `close`, `find_dialogs`).
   - *Tier 3 Accessibility:* `a11y_tree` (dynamic `oleacc.dll` MSAA on Win2K/XP, `CUIAutomation` UIA on Win7+).
-  - *Tier 4 Vision & Input:* `screen_capture` (`BitBlt` + `stb_image_write` PNG with base64 attachment & clickable `[View <file>]` link) & `input_send` (`SendInput`), plus a built-in native Win2K **Image Viewer** (`stb_image.h` PNG/BMP/JPEG decoder, Fit/1:1/zoom/pan, `CF_DIB` clipboard copy, Save BMP, Reveal).
+  - *Tier 4 Vision & Input:* `screen_capture` (`BitBlt` + `stb_image_write` PNG with base64 attachment, clickable `[View <file>]` link & inline `RichEdit` thumbnails) & `input_send` (`SendInput`), plus a built-in native Win2K **Image Viewer** (`stb_image.h` PNG/BMP/JPEG decoder, Fit/1:1/zoom/pan, `CF_DIB` clipboard copy, Save BMP, Reveal).
 - **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), a native **Undo / Mutations Inspector** with unified diffs and selective per-item/per-turn restore, plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `yolo` + `--trust-cwd`) and an optional fail-safe **Stage-2 LLM Approval Judge** (`Mode → Stage-2 LLM Approval Judge`, `/judge on|off|status`, hard-danger calls always ask a human).
 - **Built-in Legacy Playbooks:** Four toggleable starter playbooks (`win2k-hardening`, `hta-and-scripting`, `sys-diagnostics`, `retro-dev-workflow`) installable in one click via **Capabilities → Skills → Install Built-in Playbooks** or `/skills install [all|<name>] [global]`, paired with an upgraded base operating prompt covering stock Win2K missing binaries, Job Object/GUI launch rules, and **Inspect → Act → Verify**.
 - **Remote Hosted MCP Client:** Native Streamable HTTP and legacy HTTP+SSE JSON-RPC 2.0 client built directly on `mbedTLS 3.6.3` + `http_sse.c` + `yyjson` (zero local subprocesses, Node, or Python). Includes 1-click presets for **Microsoft Learn MCP**, **grep.app**, and **You.com Search MCP**, dynamic `mcp_<server>_<tool>` schema merging, and `/mcp` commands.
@@ -146,6 +146,7 @@ ntcode.exe --applet jq [-r] [-e] [query] [file]
 - **1.5.0** — Local modern TLS 1.3 loopback proxy bridge.
 - **1.6.1** — Stage-2 LLM approval judge, built-in legacy playbooks, menu `&` escaping, and `curl` `-A`/`-m` flags.
 - **1.7.0** — Built-in native Win2K Image Viewer (`stb_image.h`) + clickable screenshot & Markdown image links.
+- **1.7.1** — Inline `IRichEditOle` transcript thumbnails + multimodal `fs_read` image attachment.
 - **1.8.0** — Optional A2A server (`--serve`) + XP SP3 / Windows 7 SP1 matrix polish.
 
 ## Third-Party Licenses

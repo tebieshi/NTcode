@@ -22,7 +22,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.7.0 (i686-nt5.0)"
+#define AGENT_VERSION "1.7.1 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -245,7 +245,7 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "Approval mode: %s\n\n"
         "Environment capabilities (OsCaps):\n%s\n\n"
         "Guidelines:\n"
-        "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect, com_inspect, com_eval, win32_ui) over cmd.exe one-liners.\n"
+        "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect, com_inspect, com_eval, win32_ui) over cmd.exe one-liners. fs_read also inspects local .png/.bmp/.jpg image files visually.\n"
         "- Legacy OS realities: stock Windows 2000/XP may lack timeout.exe, tasklist.exe, taskkill.exe, wmic.exe, reg.exe, sc.exe, and PowerShell (check has_powershell in OsCaps). Native Win2K HTTP stacks lack TLS 1.2/1.3, and stock Win2K often lacks MSXML2.XMLHTTP (fall back to Microsoft.XMLHTTP). Use ping -n <sec+1> 127.0.0.1 >nul or WScript.Sleep for delays.\n"
         "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo. fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
@@ -315,12 +315,41 @@ static void print_tool_result_summary(NtAgentSession *s, const char *name, const
         snprintf(line, sizeof(line), "  -> FAIL: %s", yyjson_is_str(ev) ? yyjson_get_str(ev) : "error");
         emit_println(s, NT_COL_RED, line);
     } else if (strcmp(name, "fs_read") == 0) {
-        yyjson_val *tl = yyjson_obj_get(root, "total_lines");
-        yyjson_val *tr = yyjson_obj_get(root, "truncated");
-        snprintf(line, sizeof(line), "  -> OK (%lld lines%s)",
-                 yyjson_is_int(tl) ? (long long)yyjson_get_int(tl) : 0LL,
-                 (yyjson_is_bool(tr) && yyjson_get_bool(tr)) ? ", truncated" : "");
-        emit_println(s, NT_COL_GREEN, line);
+        yyjson_val *kd = yyjson_obj_get(root, "kind");
+        if (yyjson_is_str(kd) && strcmp(yyjson_get_str(kd), "image") == 0) {
+            yyjson_val *wv = yyjson_obj_get(root, "width");
+            yyjson_val *hv = yyjson_obj_get(root, "height");
+            yyjson_val *fv = yyjson_obj_get(root, "format");
+            yyjson_val *bv = yyjson_obj_get(root, "bytes");
+            yyjson_val *av = yyjson_obj_get(root, "attached");
+            yyjson_val *pv = yyjson_obj_get(root, "path");
+            const char *fmt = yyjson_is_str(fv) ? yyjson_get_str(fv) : "Image";
+            const char *spath = (yyjson_is_str(pv) && yyjson_get_len(pv) > 0) ? yyjson_get_str(pv) : NULL;
+            if (spath) {
+                snprintf(line, sizeof(line), "  -> OK (%dx%d %s, %llu bytes%s) [%s]",
+                         yyjson_is_int(wv) ? (int)yyjson_get_int(wv) : 0,
+                         yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
+                         fmt,
+                         yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
+                         (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "",
+                         spath);
+            } else {
+                snprintf(line, sizeof(line), "  -> OK (%dx%d %s, %llu bytes%s)",
+                         yyjson_is_int(wv) ? (int)yyjson_get_int(wv) : 0,
+                         yyjson_is_int(hv) ? (int)yyjson_get_int(hv) : 0,
+                         fmt,
+                         yyjson_is_uint(bv) ? (unsigned long long)yyjson_get_uint(bv) : 0ULL,
+                         (yyjson_is_bool(av) && yyjson_get_bool(av)) ? ", attached" : "");
+            }
+            emit_println(s, NT_COL_GREEN, line);
+        } else {
+            yyjson_val *tl = yyjson_obj_get(root, "total_lines");
+            yyjson_val *tr = yyjson_obj_get(root, "truncated");
+            snprintf(line, sizeof(line), "  -> OK (%lld lines%s)",
+                     yyjson_is_int(tl) ? (long long)yyjson_get_int(tl) : 0LL,
+                     (yyjson_is_bool(tr) && yyjson_get_bool(tr)) ? ", truncated" : "");
+            emit_println(s, NT_COL_GREEN, line);
+        }
     } else if (strcmp(name, "fs_edit") == 0) {
         yyjson_val *rp = yyjson_obj_get(root, "replacements");
         yyjson_val *bu = yyjson_obj_get(root, "backed_up");

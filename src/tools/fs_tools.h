@@ -42,7 +42,10 @@ int nt_fs_grep_walk(const char *root,
                     size_t errlen);
 
 /* JSON tool handlers (caller must free() returned JSON string). */
-char *nt_tool_fs_read(const char *args_json);
+char *nt_tool_fs_read(const char *args_json,
+                      NtStrBuf *attached_image_url_out,
+                      char *attached_label_out,
+                      size_t attached_label_sz);
 char *nt_tool_fs_edit(const char *args_json, NtStore *store, const char *session_id, int turn_id, int *seq_io);
 char *nt_tool_fs_write(const char *args_json, NtStore *store, const char *session_id, int turn_id, int *seq_io);
 char *nt_tool_fs_glob(const char *args_json);

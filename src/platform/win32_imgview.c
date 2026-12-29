@@ -169,6 +169,41 @@ static void iv_free_dib(ImgViewer *v) {
     v->img_h = 0;
 }
 
+unsigned char *nt_img_decode_rgba(const unsigned char *buf, size_t len,
+                                  int *w_out, int *h_out,
+                                  char *format_out, size_t format_cap,
+                                  char *errbuf, size_t errlen) {
+    if (!buf || len == 0 || !w_out || !h_out) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "empty image buffer");
+        return NULL;
+    }
+    if (len > IMGVIEW_MAX_FILE_BYTES) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "image exceeds 32 MB limit");
+        return NULL;
+    }
+    const char *fmt = detect_img_format(buf, len);
+    int w = 0, h = 0, comp = 0;
+    unsigned char *rgba = stbi_load_from_memory(buf, (int)len, &w, &h, &comp, 4);
+    if (!rgba) {
+        const char *reason = stbi_failure_reason();
+        if (errbuf && errlen) snprintf(errbuf, errlen, "decode failed: %s", reason ? reason : "invalid image");
+        return NULL;
+    }
+    if (w <= 0 || h <= 0 || w > IMGVIEW_MAX_DIM || h > IMGVIEW_MAX_DIM) {
+        stbi_image_free(rgba);
+        if (errbuf && errlen) snprintf(errbuf, errlen, "image dimensions out of range (%dx%d)", w, h);
+        return NULL;
+    }
+    *w_out = w;
+    *h_out = h;
+    if (format_out && format_cap > 0) snprintf(format_out, format_cap, "%s", fmt);
+    return rgba;
+}
+
+void nt_img_free_rgba(unsigned char *rgba) {
+    if (rgba) stbi_image_free(rgba);
+}
+
 static int iv_load_image(ImgViewer *v, const char *utf8_path, char *errbuf, size_t errlen) {
     if (!v || !utf8_path || !utf8_path[0]) {
         if (errbuf && errlen) snprintf(errbuf, errlen, "empty image path");
@@ -218,18 +253,11 @@ static int iv_load_image(ImgViewer *v, const char *utf8_path, char *errbuf, size
     }
     CloseHandle(hFile);
 
-    const char *fmt = detect_img_format(raw, total);
-    int w = 0, h = 0, comp = 0;
-    unsigned char *rgba = stbi_load_from_memory(raw, (int)total, &w, &h, &comp, 4);
+    char fmt[16] = "Image";
+    int w = 0, h = 0;
+    unsigned char *rgba = nt_img_decode_rgba(raw, total, &w, &h, fmt, sizeof(fmt), errbuf, errlen);
     free(raw);
     if (!rgba) {
-        const char *reason = stbi_failure_reason();
-        if (errbuf && errlen) snprintf(errbuf, errlen, "decode failed: %s", reason ? reason : "invalid image");
-        return -1;
-    }
-    if (w <= 0 || h <= 0 || w > IMGVIEW_MAX_DIM || h > IMGVIEW_MAX_DIM) {
-        stbi_image_free(rgba);
-        if (errbuf && errlen) snprintf(errbuf, errlen, "image dimensions out of range (%dx%d)", w, h);
         return -1;
     }
 

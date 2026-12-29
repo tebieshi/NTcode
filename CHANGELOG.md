@@ -2,6 +2,16 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.7.1] - 2026-12-29
+
+### Added
+- **Inline `IRichEditOle` Transcript Thumbnails (`src/platform/win32_riched_img.h/.cpp`, `src/platform/win32_gui.c`):** Stock Windows 2000 `riched20.dll` OLE static bitmap embedding (`CreateILockBytesOnHGlobal` + `OleCreateStaticFromData` + `IRichEditOle::InsertObject`, zero new DLLs, `-fno-exceptions -fno-rtti -nostdinc++`). Renders downscaled thumbnails (max `320×200`, 1px border, alpha checkerboard, capped at 10 per session) directly beneath `screen_capture` / image `fs_read` results and local Markdown image links. Clicking a thumbnail opens the full-resolution Image Viewer (Shift+click copies path); clipboard copy cleanly skips `0xFFFC` object placeholders.
+- **Global Toggle for Inline Thumbnails (`show_inline_images`):** Defaults to `true`, saved strictly in global `config.json` (ignored in `.ntcode\workspace.json`), exposed in both **Settings → Appearance** and **View → Show Inline Image Thumbnails**.
+- **Multimodal `fs_read` Image Attachment (`src/tools/fs_tools.c`, `src/tools/vision_tools.c`, `src/platform/win32_imgview.c`):** Shared `nt_img_decode_rgba()` helper allows `fs_read` to inspect local `.png`/`.bmp`/`.jpg`/`.jpeg` files directly, compositing alpha over white, downscaling oversized images (`<= 1024px`, `<= 1 MB`), and attaching them as `data:image/png;base64,...` to the next multimodal LLM turn.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.7.1`.
+
 ## [1.7.0] - 2026-12-29
 
 ### Added

@@ -11,6 +11,7 @@
 #include "stb_image_write.h"
 
 #include "platform/utf.h"
+#include "platform/win32_imgview.h"
 #include "tools/fs_tools.h"
 #include "yyjson.h"
 
@@ -272,6 +273,154 @@ char *nt_tool_screen_capture(const char *args_json,
     yyjson_mut_obj_add_uint(mdoc, mroot, "bytes", (uint64_t)png.len);
     yyjson_mut_obj_add_bool(mdoc, mroot, "attached", attached != 0);
     nt_sb_free(&png);
+
+    char *res = yyjson_mut_write(mdoc, 0, NULL);
+    yyjson_mut_doc_free(mdoc);
+    return res;
+}
+
+static void rgba_to_rgb_white(const unsigned char *rgba, int w, int h, unsigned char *rgb) {
+    size_t npix = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < npix; ++i) {
+        unsigned r = rgba[i * 4 + 0];
+        unsigned g = rgba[i * 4 + 1];
+        unsigned b = rgba[i * 4 + 2];
+        unsigned a = rgba[i * 4 + 3];
+        if (a == 255u) {
+            rgb[i * 3 + 0] = (unsigned char)r;
+            rgb[i * 3 + 1] = (unsigned char)g;
+            rgb[i * 3 + 2] = (unsigned char)b;
+        } else {
+            unsigned inv = 255u - a;
+            rgb[i * 3 + 0] = (unsigned char)((r * a + 255u * inv + 127u) / 255u);
+            rgb[i * 3 + 1] = (unsigned char)((g * a + 255u * inv + 127u) / 255u);
+            rgb[i * 3 + 2] = (unsigned char)((b * a + 255u * inv + 127u) / 255u);
+        }
+    }
+}
+
+static void fit_within_max(int sw, int sh, int max_side, int *dw_out, int *dh_out) {
+    int dw = sw, dh = sh;
+    if (dw > max_side || dh > max_side) {
+        if (dw >= dh) {
+            dw = max_side;
+            dh = (sh * max_side) / sw;
+        } else {
+            dh = max_side;
+            dw = (sw * max_side) / sh;
+        }
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+    }
+    *dw_out = dw;
+    *dh_out = dh;
+}
+
+char *nt_vision_attach_image_bytes(const char *path,
+                                   const unsigned char *raw,
+                                   size_t raw_len,
+                                   NtStrBuf *attached_image_url_out,
+                                   char *attached_label_out,
+                                   size_t attached_label_sz) {
+    if (!path || !raw || raw_len == 0) {
+        return make_vis_error("empty image input");
+    }
+    char fmt[16] = "Image";
+    char err[256] = {0};
+    int src_w = 0, src_h = 0;
+    unsigned char *rgba = nt_img_decode_rgba(raw, raw_len, &src_w, &src_h, fmt, sizeof(fmt), err, sizeof(err));
+    if (!rgba) {
+        return make_vis_error(err[0] ? err : "failed to decode image");
+    }
+
+    int out_w = src_w, out_h = src_h;
+    int attached = 0;
+    size_t out_bytes = raw_len;
+
+    if (strcmp(fmt, "PNG") == 0 && src_w <= 1024 && src_h <= 1024 && raw_len <= MAX_ATTACH_PNG_BYTES) {
+        nt_img_free_rgba(rgba);
+        if (attached_image_url_out) {
+            nt_sb_clear(attached_image_url_out);
+            nt_sb_append_str(attached_image_url_out, "data:image/png;base64,");
+            if (nt_base64_encode(raw, raw_len, attached_image_url_out) == 0) {
+                attached = 1;
+            }
+        }
+    } else {
+        unsigned char *rgb = (unsigned char *)malloc((size_t)src_w * (size_t)src_h * 3u);
+        if (!rgb) {
+            nt_img_free_rgba(rgba);
+            return make_vis_error("out of memory converting image");
+        }
+        rgba_to_rgb_white(rgba, src_w, src_h, rgb);
+        nt_img_free_rgba(rgba);
+
+        fit_within_max(src_w, src_h, 1024, &out_w, &out_h);
+        unsigned char *work = rgb;
+        if (out_w != src_w || out_h != src_h) {
+            unsigned char *scaled = downscale_rgb(rgb, src_w, src_h, out_w, out_h);
+            if (scaled) {
+                free(rgb);
+                work = scaled;
+            } else {
+                out_w = src_w;
+                out_h = src_h;
+            }
+        }
+
+        NtStrBuf png;
+        nt_sb_init(&png);
+        int ok = stbi_write_png_to_func(png_write_cb, &png, out_w, out_h, 3, work, out_w * 3);
+
+        if (ok && png.len > MAX_ATTACH_PNG_BYTES && (out_w > 640 || out_h > 640)) {
+            int w2 = out_w, h2 = out_h;
+            fit_within_max(out_w, out_h, 640, &w2, &h2);
+            unsigned char *s2 = downscale_rgb(work, out_w, out_h, w2, h2);
+            if (s2) {
+                nt_sb_clear(&png);
+                ok = stbi_write_png_to_func(png_write_cb, &png, w2, h2, 3, s2, w2 * 3);
+                free(s2);
+                if (ok) {
+                    out_w = w2;
+                    out_h = h2;
+                }
+            }
+        }
+        free(work);
+
+        if (!ok || png.len == 0) {
+            nt_sb_free(&png);
+            return make_vis_error("failed to encode image as PNG");
+        }
+        out_bytes = png.len;
+        if (attached_image_url_out && png.len <= MAX_ATTACH_PNG_BYTES) {
+            nt_sb_clear(attached_image_url_out);
+            nt_sb_append_str(attached_image_url_out, "data:image/png;base64,");
+            if (nt_base64_encode(png.data, png.len, attached_image_url_out) == 0) {
+                attached = 1;
+            }
+        }
+        nt_sb_free(&png);
+    }
+
+    if (attached && attached_label_out && attached_label_sz > 0) {
+        snprintf(attached_label_out, attached_label_sz,
+                 "Image file read (%dx%d %s, path: %s).", out_w, out_h, fmt, path);
+    }
+
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, mroot);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "ok", true);
+    yyjson_mut_obj_add_str(mdoc, mroot, "kind", "image");
+    yyjson_mut_obj_add_str(mdoc, mroot, "path", path);
+    yyjson_mut_obj_add_str(mdoc, mroot, "format", fmt);
+    yyjson_mut_obj_add_int(mdoc, mroot, "width", out_w);
+    yyjson_mut_obj_add_int(mdoc, mroot, "height", out_h);
+    yyjson_mut_obj_add_int(mdoc, mroot, "src_width", src_w);
+    yyjson_mut_obj_add_int(mdoc, mroot, "src_height", src_h);
+    yyjson_mut_obj_add_uint(mdoc, mroot, "bytes", (uint64_t)out_bytes);
+    yyjson_mut_obj_add_bool(mdoc, mroot, "attached", attached != 0);
 
     char *res = yyjson_mut_write(mdoc, 0, NULL);
     yyjson_mut_doc_free(mdoc);

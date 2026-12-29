@@ -10,7 +10,9 @@
 #include "pcre2.h"
 #include "yyjson.h"
 
+#include "core/md_lite.h"
 #include "platform/utf.h"
+#include "tools/vision_tools.h"
 
 #define FS_MAX_READ_BYTES     32768u
 #define FS_DEFAULT_MAX_LINES  250
@@ -302,7 +304,18 @@ static int should_skip_dir(const char *name) {
 
 /* --- fs_read --- */
 
-char *nt_tool_fs_read(const char *args_json) {
+static int is_supported_image_buffer(const char *path, const unsigned char *buf, size_t len) {
+    if (len >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') return 1;
+    if (len >= 2 && buf[0] == 'B' && buf[1] == 'M') return 1;
+    if (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) return 1;
+    if (path && nt_md_is_local_image_target(path, strlen(path), NULL, 0)) return 1;
+    return 0;
+}
+
+char *nt_tool_fs_read(const char *args_json,
+                      NtStrBuf *attached_image_url_out,
+                      char *attached_label_out,
+                      size_t attached_label_sz) {
     yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
     if (!doc) return make_error_json("invalid arguments JSON");
     yyjson_val *root = yyjson_doc_get_root(doc);
@@ -331,6 +344,15 @@ char *nt_tool_fs_read(const char *args_json) {
         snprintf(ebuf, sizeof(ebuf), "cannot read file: %s", path);
         yyjson_doc_free(doc);
         return make_error_json(ebuf);
+    }
+    if (is_supported_image_buffer(path, raw, raw_len)) {
+        char *ires = nt_vision_attach_image_bytes(path, raw, raw_len,
+                                                  attached_image_url_out,
+                                                  attached_label_out,
+                                                  attached_label_sz);
+        free(raw);
+        yyjson_doc_free(doc);
+        return ires;
     }
     if (is_binary_buffer(raw, raw_len)) {
         free(raw);

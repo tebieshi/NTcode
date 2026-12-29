@@ -44,6 +44,7 @@ void nt_config_init(NtConfig *cfg) {
     cfg->max_subagents = 2;
     cfg->approval_mode = NT_APPROVAL_CONFIRM;
     cfg->ui_theme = NT_THEME_PAPER;
+    cfg->show_inline_images = 1;
     cfg->trust_cwd = 0;
     cfg->plain_ui = 0;
 #ifdef _WIN32
@@ -607,6 +608,8 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
         NtUiTheme t;
         if (nt_config_parse_theme(yyjson_get_str(v), &t) == 0) cfg->ui_theme = t;
     }
+    if ((v = yyjson_obj_get(root, "show_inline_images")) && yyjson_is_bool(v))
+        cfg->show_inline_images = yyjson_get_bool(v) ? 1 : 0;
     if ((v = yyjson_obj_get(root, "trust_cwd")) && yyjson_is_bool(v))
         cfg->trust_cwd = yyjson_get_bool(v) ? 1 : 0;
     if ((v = yyjson_obj_get(root, "plain_ui")) && yyjson_is_bool(v))
@@ -1089,6 +1092,7 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_obj_add_str(doc, root, "prompt_cache_key", cfg->prompt_cache_key);
     yyjson_mut_obj_add_str(doc, root, "approval_mode", nt_config_mode_name(cfg->approval_mode));
     yyjson_mut_obj_add_str(doc, root, "ui_theme", nt_config_theme_name(cfg->ui_theme));
+    yyjson_mut_obj_add_bool(doc, root, "show_inline_images", cfg->show_inline_images ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "verify_tls", cfg->verify_tls ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "tls_proxy_enabled", cfg->tls_proxy_enabled ? true : false);

@@ -1251,7 +1251,9 @@ static int test_ui_theme_config(void) {
     NtConfig cfg;
     nt_config_init(&cfg);
     CHECK(cfg.ui_theme == NT_THEME_PAPER, "default theme == paper");
+    CHECK(cfg.show_inline_images == 1, "default show_inline_images == 1");
     cfg.ui_theme = NT_THEME_CRT_AMBER;
+    cfg.show_inline_images = 0;
     CHECK(nt_config_save_file(&cfg, gpath, err, sizeof(err)) == 0, "save global theme");
     CHECK(nt_config_save_workspace(&cfg, wpath, err, sizeof(err)) == 0, "save ws without theme");
 
@@ -1262,18 +1264,21 @@ static int test_ui_theme_config(void) {
     fclose(f);
     raw[n] = '\0';
     CHECK(strstr(raw, "\"ui_theme\"") == NULL, "workspace must NOT save ui_theme");
+    CHECK(strstr(raw, "\"show_inline_images\"") == NULL, "workspace must NOT save show_inline_images");
 
     NtConfig loaded;
     nt_config_init(&loaded);
     CHECK(nt_config_load_file(&loaded, gpath, err, sizeof(err)) == 0 && loaded.ui_theme == NT_THEME_CRT_AMBER, "roundtrip ui_theme");
+    CHECK(loaded.show_inline_images == 0, "roundtrip show_inline_images == 0");
 
     f = fopen(winj, "wb");
     CHECK(f != NULL, "open winj");
-    const char *inj = "{\"ui_theme\":\"crt_green\"}\n";
+    const char *inj = "{\"ui_theme\":\"crt_green\",\"show_inline_images\":true}\n";
     fwrite(inj, 1, strlen(inj), f);
     fclose(f);
     CHECK(nt_config_load_workspace(&loaded, winj, err, sizeof(err)) == 0 && loaded.ui_theme == NT_THEME_CRT_AMBER,
           "workspace cannot override ui_theme");
+    CHECK(loaded.show_inline_images == 0, "workspace cannot override show_inline_images");
 
     nt_config_free(&cfg);
     nt_config_free(&loaded);
@@ -1781,7 +1786,7 @@ int main(void) {
     fails += test_builtin_playbooks();
     fails += test_md_lite_image_links();
     if (fails == 0) {
-        printf("All 37 v1.7.0 host tests PASSED.\n");
+        printf("All 37 v1.7.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

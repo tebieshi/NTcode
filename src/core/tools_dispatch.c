@@ -20,7 +20,7 @@ static const char *const TOOLS_SCHEMA_JSON =
 "    \"type\": \"function\","
 "    \"function\": {"
 "      \"name\": \"fs_read\","
-"      \"description\": \"Read a text file with 1-based line numbers (UTF-8 safe, capped at 32 KB).\","
+"      \"description\": \"Read a text file with 1-based line numbers (UTF-8 safe, capped at 32 KB), or read a local image (.png, .bmp, .jpg, .jpeg) to attach it for visual inspection.\","
 "      \"parameters\": {"
 "        \"type\": \"object\","
 "        \"properties\": {"
@@ -817,7 +817,12 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
     int *seq = ctx ? &ctx->mutation_seq : NULL;
     const NtOsCaps *caps = ctx ? ctx->caps : NULL;
 
-    if (strcmp(name, "fs_read") == 0)     return nt_tool_fs_read(args_json);
+    if (strcmp(name, "fs_read") == 0) {
+        return nt_tool_fs_read(args_json,
+                               ctx ? &ctx->attached_image_url : NULL,
+                               ctx ? ctx->attached_image_label : NULL,
+                               ctx ? sizeof(ctx->attached_image_label) : 0);
+    }
     if (strcmp(name, "fs_edit") == 0)     return nt_tool_fs_edit(args_json, store, sid, tid, seq);
     if (strcmp(name, "fs_write") == 0)    return nt_tool_fs_write(args_json, store, sid, tid, seq);
     if (strcmp(name, "fs_glob") == 0)     return nt_tool_fs_glob(args_json);

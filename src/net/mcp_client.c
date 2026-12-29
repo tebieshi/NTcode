@@ -693,7 +693,7 @@ static int refresh_streamable(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
     st->session_id[0] = '\0';
     const char *init_params =
         "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.7.0\"}}";
+        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.7.1\"}}";
 
     char *init_res = NULL;
     if (streamable_rpc(reg, srv, st, cfg, "initialize", init_params,
@@ -781,7 +781,7 @@ static NtConn *open_legacy_sse(const NtMcpServerConfig *srv, const NtConfig *cfg
     int is_def = (!u.is_tls && u.port == 80) || (u.is_tls && u.port == 443);
     if (is_def) nt_sb_appendf(&req, "GET %s HTTP/1.1\r\nHost: %s\r\n", u.path, u.host);
     else nt_sb_appendf(&req, "GET %s HTTP/1.1\r\nHost: %s:%u\r\n", u.path, u.host, (unsigned)u.port);
-    nt_sb_append_str(&req, "Accept: text/event-stream\r\nUser-Agent: NTcode/1.7.0\r\nCache-Control: no-cache\r\n");
+    nt_sb_append_str(&req, "Accept: text/event-stream\r\nUser-Agent: NTcode/1.7.1\r\nCache-Control: no-cache\r\n");
     if (srv->auth_header[0] && srv->api_key[0]) {
         nt_sb_appendf(&req, "%s: %s%s\r\n", srv->auth_header, srv->auth_prefix, srv->api_key);
     }
@@ -910,7 +910,7 @@ static int refresh_legacy_sse(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
 
     const char *init_params =
         "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.7.0\"}}";
+        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.7.1\"}}";
     char *res = NULL;
     int rc = legacy_sse_rpc(reg, srv, cfg, ep, conn, &parser, &lc,
                             "initialize", init_params, &res, errbuf, errlen);

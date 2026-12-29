@@ -70,6 +70,7 @@ typedef struct NtConfig {
 
     NtApprovalMode approval_mode;
     NtUiTheme ui_theme;
+    int show_inline_images;
     int trust_cwd;
     int plain_ui;
 

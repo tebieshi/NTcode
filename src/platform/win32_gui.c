@@ -25,6 +25,7 @@
 #include "platform/install_helper.h"
 #include "platform/utf.h"
 #include "platform/win32_imgview.h"
+#include "platform/win32_riched_img.h"
 #include "tools/fs_tools.h"
 
 #ifndef EM_EXLIMITTEXT
@@ -154,6 +155,7 @@ enum {
     IDM_VIEW_THEME_PAPER,
     IDM_VIEW_THEME_GREEN,
     IDM_VIEW_THEME_AMBER,
+    IDM_VIEW_INLINE_IMG,
     IDM_VIEW_ACTIVITY,
 
     IDM_TOOLS_UNDO,
@@ -199,6 +201,7 @@ enum {
     ID_SET_REASON_HIST,
     ID_SET_CACHE_KEY,
     ID_SET_THEME,
+    ID_SET_INLINE_IMG,
     ID_SET_GLOBAL_PATH,
     ID_SET_WS_PATH,
     ID_SET_SAVE,
@@ -319,6 +322,7 @@ typedef struct SettingsState {
     HWND h_proxy_en;
     HWND h_proxy_port;
     HWND h_theme;
+    HWND h_inline_img;
     HWND h_global_path;
     HWND h_ws_path;
     int ok_pressed;
@@ -331,11 +335,18 @@ typedef struct NtTranscriptChunk {
     size_t len;
 } NtTranscriptChunk;
 
+#define GUI_MAX_INLINE_THUMBS 10
+#define GUI_THUMB_MAX_W       320
+#define GUI_THUMB_MAX_H       200
+
 typedef struct NtTranscriptLink {
     long cp_min;
     long cp_max;
     char *url;
     int is_titled;
+    int is_thumb;
+    int thumb_w;
+    int thumb_h;
 } NtTranscriptLink;
 
 typedef struct WorkerTask {
@@ -428,6 +439,8 @@ typedef struct GuiState {
     NtTranscriptLink *links;
     size_t link_count;
     size_t link_cap;
+    int inline_thumb_count;
+    const char *pressed_thumb_url;
     HWND h_find_dlg;
     HWND h_find_edit;
     HWND h_find_case;
@@ -585,6 +598,8 @@ static void free_transcript_links(GuiState *g) {
     g->links = NULL;
     g->link_count = 0;
     g->link_cap = 0;
+    g->inline_thumb_count = 0;
+    g->pressed_thumb_url = NULL;
 }
 
 static void prune_transcript_links_from(GuiState *g, long cp_start) {
@@ -595,8 +610,10 @@ static void prune_transcript_links_from(GuiState *g, long cp_start) {
     }
 }
 
-static void record_transcript_link(GuiState *g, long cp_min, long cp_max,
-                                   const char *url, size_t url_len, int is_titled) {
+static void record_transcript_link_ex(GuiState *g, long cp_min, long cp_max,
+                                      const char *url, size_t url_len,
+                                      int is_titled, int is_thumb,
+                                      int thumb_w, int thumb_h) {
     if (!g || !url || url_len == 0 || cp_max <= cp_min) return;
     if (g->link_count >= g->link_cap) {
         size_t nc = g->link_cap ? g->link_cap * 2 : 32;
@@ -613,7 +630,15 @@ static void record_transcript_link(GuiState *g, long cp_min, long cp_max,
     g->links[g->link_count].cp_max = cp_max;
     g->links[g->link_count].url = copy;
     g->links[g->link_count].is_titled = is_titled ? 1 : 0;
+    g->links[g->link_count].is_thumb = is_thumb ? 1 : 0;
+    g->links[g->link_count].thumb_w = thumb_w;
+    g->links[g->link_count].thumb_h = thumb_h;
     g->link_count++;
+}
+
+static void record_transcript_link(GuiState *g, long cp_min, long cp_max,
+                                   const char *url, size_t url_len, int is_titled) {
+    record_transcript_link_ex(g, cp_min, cp_max, url, url_len, is_titled, 0, 0, 0);
 }
 
 static int copy_utf8_to_clipboard(HWND owner, const char *utf8) {
@@ -650,8 +675,25 @@ static int copy_utf8_to_clipboard(HWND owner, const char *utf8) {
     return 0;
 }
 
+static const char *find_thumb_link_at_point(GuiState *g, int x, int y) {
+    if (!g || !g->h_transcript || !g->use_riched || g->link_count == 0) return NULL;
+    for (size_t i = 0; i < g->link_count; ++i) {
+        const NtTranscriptLink *lk = &g->links[i];
+        if (!lk->is_thumb || !lk->url || lk->thumb_w <= 0 || lk->thumb_h <= 0) continue;
+        POINTL chpt = { 0, 0 };
+        SendMessageW(g->h_transcript, EM_POSFROMCHAR, (WPARAM)&chpt, (LPARAM)lk->cp_min);
+        if (x >= chpt.x - 2 && x <= chpt.x + lk->thumb_w + 4 &&
+            y >= chpt.y - 2 && y <= chpt.y + lk->thumb_h + 4) {
+            return lk->url;
+        }
+    }
+    return NULL;
+}
+
 static const char *find_link_at_point(GuiState *g, int x, int y) {
     if (!g || !g->h_transcript || !g->use_riched || g->link_count == 0) return NULL;
+    const char *thumb = find_thumb_link_at_point(g, x, y);
+    if (thumb) return thumb;
     POINTL ptl = { x, y };
     LRESULT idx = SendMessageW(g->h_transcript, EM_CHARFROMPOS, 0, (LPARAM)&ptl);
     if (idx < 0) return NULL;
@@ -673,21 +715,41 @@ static const char *find_link_at_point(GuiState *g, int x, int y) {
     return found;
 }
 
+static void append_wbuf_clean(const wchar_t *wbuf, long start, long end, NtStrBuf *out) {
+    if (!wbuf || end <= start || !out) return;
+    size_t n = (size_t)(end - start);
+    wchar_t *tmp = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+    if (!tmp) return;
+    size_t wlen = 0;
+    for (long i = start; i < end; ++i) {
+        if (wbuf[i] != 0xFFFCu) tmp[wlen++] = wbuf[i];
+    }
+    tmp[wlen] = L'\0';
+    if (wlen > 0) {
+        char *u = nt_utf16_to_utf8(tmp);
+        if (u) {
+            nt_normalize_line_endings(u, strlen(u), 1, out);
+            free(u);
+        }
+    }
+    free(tmp);
+}
+
 static int copy_transcript_selection_with_urls(GuiState *g) {
     if (!g || !g->h_transcript || !g->use_riched) return -1;
     CHARRANGE cr = { 0, 0 };
     SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cr);
     if (cr.cpMax <= cr.cpMin) return 0;
 
-    int has_titled = 0;
+    int needs_custom = 0;
     for (size_t i = 0; i < g->link_count; ++i) {
         const NtTranscriptLink *lk = &g->links[i];
-        if (lk->is_titled && lk->cp_max > cr.cpMin && lk->cp_min < cr.cpMax) {
-            has_titled = 1;
+        if ((lk->is_titled || lk->is_thumb) && lk->cp_max > cr.cpMin && lk->cp_min < cr.cpMax) {
+            needs_custom = 1;
             break;
         }
     }
-    if (!has_titled) return -1; /* let RichEdit handle plain selection copy */
+    if (!needs_custom) return -1; /* let RichEdit handle plain selection copy */
 
     size_t span = (size_t)(cr.cpMax - cr.cpMin);
     wchar_t *wbuf = (wchar_t *)calloc(span + 2, sizeof(wchar_t));
@@ -707,18 +769,11 @@ static int copy_transcript_selection_with_urls(GuiState *g) {
     long cursor = 0;
     for (size_t i = 0; i < g->link_count; ++i) {
         const NtTranscriptLink *lk = &g->links[i];
-        if (!lk->is_titled || !lk->url || !lk->url[0]) continue;
+        if (!lk->is_titled || lk->is_thumb || !lk->url || !lk->url[0]) continue;
         if (lk->cp_max <= cr.cpMin || lk->cp_min >= cr.cpMax) continue;
         long e = (lk->cp_max < cr.cpMax) ? (lk->cp_max - cr.cpMin) : got;
         if (e > cursor) {
-            wchar_t saved = wbuf[e];
-            wbuf[e] = L'\0';
-            char *u = nt_utf16_to_utf8(wbuf + cursor);
-            wbuf[e] = saved;
-            if (u) {
-                nt_normalize_line_endings(u, strlen(u), 1, &out);
-                free(u);
-            }
+            append_wbuf_clean(wbuf, cursor, e, &out);
             cursor = e;
         }
         nt_sb_append_str(&out, " (");
@@ -726,11 +781,7 @@ static int copy_transcript_selection_with_urls(GuiState *g) {
         nt_sb_append_char(&out, ')');
     }
     if (cursor < got) {
-        char *u = nt_utf16_to_utf8(wbuf + cursor);
-        if (u) {
-            nt_normalize_line_endings(u, strlen(u), 1, &out);
-            free(u);
-        }
+        append_wbuf_clean(wbuf, cursor, got, &out);
     }
     free(wbuf);
 
@@ -778,6 +829,38 @@ static void resolve_workspace_path(GuiState *g, const char *rel_or_abs, char *ou
     }
 }
 
+static void open_or_copy_link_target(GuiState *g, const char *url) {
+    if (!g || !url || !url[0]) return;
+    char img_rel[MAX_PATH * 2];
+    if (!(GetKeyState(VK_SHIFT) & 0x8000) &&
+        nt_md_is_local_image_target(url, strlen(url), img_rel, sizeof(img_rel))) {
+        char full[MAX_PATH * 2];
+        resolve_workspace_path(g, img_rel, full, sizeof(full));
+        wchar_t *wfull = nt_utf8_to_utf16(full);
+        DWORD attr = INVALID_FILE_ATTRIBUTES;
+        if (wfull) {
+            attr = GetFileAttributesW(wfull);
+            free(wfull);
+        }
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            nt_imgview_open(g->hwnd, g->hinst, g->font_ui, g->font_bold, full);
+            char msgbuf[128];
+            snprintf(msgbuf, sizeof(msgbuf), "Opened image: %.105s", path_basename_utf8(full));
+            set_status_text(g, msgbuf);
+        } else if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
+            char msgbuf[128];
+            snprintf(msgbuf, sizeof(msgbuf), "Image not found (copied path): %.90s", url);
+            set_status_text(g, msgbuf);
+        }
+    } else if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
+        char msgbuf[128];
+        snprintf(msgbuf, sizeof(msgbuf), "Copied URL: %.100s", url);
+        set_status_text(g, msgbuf);
+    } else {
+        set_status_text(g, "Failed to copy URL to clipboard");
+    }
+}
+
 static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     GuiState *g = g_state;
     if (!g) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -795,7 +878,28 @@ static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
             SetCursor(g->cur_hand);
             return TRUE;
         }
+    } else if (msg == WM_LBUTTONDOWN) {
+        int mx = (int)(short)LOWORD(lp);
+        int my = (int)(short)HIWORD(lp);
+        const char *thumb = find_thumb_link_at_point(g, mx, my);
+        if (thumb) {
+            g->pressed_thumb_url = thumb;
+            SetFocus(hwnd);
+            return 0; /* avoid ugly RichEdit OLE resize handles on click */
+        }
+        g->pressed_thumb_url = NULL;
     } else if (msg == WM_LBUTTONUP) {
+        if (g->pressed_thumb_url) {
+            int mx = (int)(short)LOWORD(lp);
+            int my = (int)(short)HIWORD(lp);
+            const char *want = g->pressed_thumb_url;
+            g->pressed_thumb_url = NULL;
+            const char *now = find_thumb_link_at_point(g, mx, my);
+            if (now && now == want) {
+                open_or_copy_link_target(g, want);
+            }
+            return 0;
+        }
         LRESULT res = CallWindowProcW(g->orig_transcript_proc, hwnd, msg, wp, lp);
         CHARRANGE cr = { 0, 0 };
         SendMessageW(hwnd, EM_EXGETSEL, 0, (LPARAM)&cr);
@@ -803,36 +907,7 @@ static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
             int mx = (int)(short)LOWORD(lp);
             int my = (int)(short)HIWORD(lp);
             const char *url = find_link_at_point(g, mx, my);
-            if (url && url[0]) {
-                char img_rel[MAX_PATH * 2];
-                if (!(GetKeyState(VK_SHIFT) & 0x8000) &&
-                    nt_md_is_local_image_target(url, strlen(url), img_rel, sizeof(img_rel))) {
-                    char full[MAX_PATH * 2];
-                    resolve_workspace_path(g, img_rel, full, sizeof(full));
-                    wchar_t *wfull = nt_utf8_to_utf16(full);
-                    DWORD attr = INVALID_FILE_ATTRIBUTES;
-                    if (wfull) {
-                        attr = GetFileAttributesW(wfull);
-                        free(wfull);
-                    }
-                    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                        nt_imgview_open(g->hwnd, g->hinst, g->font_ui, g->font_bold, full);
-                        char msgbuf[160];
-                        snprintf(msgbuf, sizeof(msgbuf), "Opened image: %.120s", path_basename_utf8(full));
-                        set_status_text(g, msgbuf);
-                    } else if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
-                        char msgbuf[160];
-                        snprintf(msgbuf, sizeof(msgbuf), "Image not found (copied path): %.110s", url);
-                        set_status_text(g, msgbuf);
-                    }
-                } else if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
-                    char msgbuf[128];
-                    snprintf(msgbuf, sizeof(msgbuf), "Copied URL: %.100s", url);
-                    set_status_text(g, msgbuf);
-                } else {
-                    set_status_text(g, "Failed to copy URL to clipboard");
-                }
-            }
+            open_or_copy_link_target(g, url);
         }
         return res;
     }
@@ -945,6 +1020,43 @@ static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int 
     }
 }
 
+static void riched_append_inline_thumb(GuiState *g, const char *raw_target) {
+    if (!g || !g->h_transcript || !g->use_riched || !raw_target || !raw_target[0]) return;
+    if (!g->cfg || !g->cfg->show_inline_images) return;
+    if (g->inline_thumb_count >= GUI_MAX_INLINE_THUMBS) return;
+
+    char img_norm[MAX_PATH * 2];
+    if (!nt_md_is_local_image_target(raw_target, strlen(raw_target), img_norm, sizeof(img_norm))) return;
+    char full[MAX_PATH * 2];
+    resolve_workspace_path(g, img_norm, full, sizeof(full));
+    wchar_t *wfull = nt_utf8_to_utf16(full);
+    DWORD attr = INVALID_FILE_ATTRIBUTES;
+    if (wfull) {
+        attr = GetFileAttributesW(wfull);
+        free(wfull);
+    }
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    CHARRANGE cr = { -1, -1 };
+    SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+    SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cr);
+    long cp_start = cr.cpMax;
+
+    int tw = 0, th = 0;
+    SendMessageW(g->h_transcript, EM_SETREADONLY, FALSE, 0);
+    int irc = nt_riched_insert_image_thumb(g->h_transcript, full,
+                                           GUI_THUMB_MAX_W, GUI_THUMB_MAX_H,
+                                           &tw, &th);
+    SendMessageW(g->h_transcript, EM_SETREADONLY, TRUE, 0);
+    if (irc == 0) {
+        record_transcript_link_ex(g, cp_start, cp_start + 1, raw_target, strlen(raw_target),
+                                  0, 1, tw, th);
+        g->inline_thumb_count++;
+        const GuiThemePalette *p = get_theme_palette(g);
+        riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 120);
+    }
+}
+
 static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int add_newline) {
     const GuiThemePalette *p = get_theme_palette(g);
     NtMdParsedLine pl;
@@ -956,6 +1068,32 @@ static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int a
             riched_append_fmt(g, "\r\n", 2, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
         } else {
             riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 185);
+        }
+    }
+    if (!pl.is_code_block && g->cfg && g->cfg->show_inline_images &&
+        g->inline_thumb_count < GUI_MAX_INLINE_THUMBS) {
+        char imgs[2][MAX_PATH * 2];
+        int nimgs = 0;
+        for (size_t i = 0; i < pl.count && nimgs < 2; ++i) {
+            const NtMdSpan *sp = &pl.spans[i];
+            if (sp->kind != NT_MD_LINK_TEXT || sp->url_len == 0) continue;
+            const char *url = pl.arena.data + sp->url_offset;
+            char norm[MAX_PATH * 2];
+            if (!nt_md_is_local_image_target(url, sp->url_len, norm, sizeof(norm))) continue;
+            int dup = 0;
+            for (int k = 0; k < nimgs; ++k) {
+                if (strcmp(imgs[k], norm) == 0) { dup = 1; break; }
+            }
+            if (!dup) {
+                snprintf(imgs[nimgs], sizeof(imgs[nimgs]), "%s", norm);
+                nimgs++;
+            }
+        }
+        for (int k = 0; k < nimgs; ++k) {
+            if (!add_newline) {
+                riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 120);
+            }
+            riched_append_inline_thumb(g, imgs[k]);
         }
     }
     nt_md_line_free(&pl);
@@ -1251,20 +1389,29 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
                 const char *cand = data + lb + 1;
                 size_t cand_len = (trim - 1) - (lb + 1);
                 char img_norm[MAX_PATH * 2];
-                int has_png = 0;
+                int has_img_tag = 0;
                 for (size_t k = 0; k + 4 <= lb; ++k) {
-                    if (memcmp(data + k, "PNG,", 4) == 0) { has_png = 1; break; }
+                    if (memcmp(data + k, "PNG,", 4) == 0 ||
+                        memcmp(data + k, "BMP,", 4) == 0 ||
+                        (k + 5 <= lb && memcmp(data + k, "JPEG,", 5) == 0) ||
+                        (k + 6 <= lb && memcmp(data + k, "Image,", 6) == 0)) {
+                        has_img_tag = 1;
+                        break;
+                    }
                 }
-                if (has_png && nt_md_is_local_image_target(cand, cand_len, img_norm, sizeof(img_norm))) {
+                if (has_img_tag && nt_md_is_local_image_target(cand, cand_len, img_norm, sizeof(img_norm))) {
                     const GuiThemePalette *p = get_theme_palette(g);
                     riched_append_fmt(g, data, lb, fg, 0, 0, bold, 0, 0, 1, 180);
                     char label[MAX_PATH + 16];
-                    snprintf(label, sizeof(label), "[View %s]", path_basename_utf8(img_norm));
+                    snprintf(label, sizeof(label), "[View %.250s]", path_basename_utf8(img_norm));
                     riched_append_fmt_link(g, label, strlen(label), p->link_fg, 0, 0,
                                            0, 0, 1, 1, 180, cand, cand_len, 1);
                     if (trim < len) {
                         riched_append_fmt(g, data + trim, len - trim, fg, 0, 0, bold, 0, 0, 1, 180);
+                    } else {
+                        riched_append_fmt(g, "\r\n", 2, fg, 0, 0, bold, 0, 0, 1, 180);
                     }
+                    riched_append_inline_thumb(g, img_norm);
                     return;
                 }
             }
@@ -1522,6 +1669,8 @@ static void sync_mode_ui(GuiState *g) {
         if (g->cfg->ui_theme == NT_THEME_CRT_GREEN) tid = IDM_VIEW_THEME_GREEN;
         else if (g->cfg->ui_theme == NT_THEME_CRT_AMBER) tid = IDM_VIEW_THEME_AMBER;
         CheckMenuRadioItem(g->hmenu, IDM_VIEW_THEME_PAPER, IDM_VIEW_THEME_AMBER, tid, MF_BYCOMMAND);
+        CheckMenuItem(g->hmenu, IDM_VIEW_INLINE_IMG,
+                      MF_BYCOMMAND | (g->cfg->show_inline_images ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(g->hmenu, IDM_VIEW_ACTIVITY,
                       MF_BYCOMMAND | (g->show_activity ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(g->hmenu, IDM_TOOLS_ACTIVITY,
@@ -2545,6 +2694,9 @@ static void settings_apply_to_cfg(SettingsState *ss) {
         else if (ts == 2) ss->cfg->ui_theme = NT_THEME_CRT_AMBER;
         else ss->cfg->ui_theme = NT_THEME_PAPER;
     }
+    if (ss->h_inline_img) {
+        ss->cfg->show_inline_images = (SendMessageW(ss->h_inline_img, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
 }
 
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2622,6 +2774,7 @@ static void show_settings_dialog(GuiState *g) {
     if (!g || g->is_busy) return;
 
     NtUiTheme prev_theme = g->cfg->ui_theme;
+    int prev_inline = g->cfg->show_inline_images;
 
     SettingsState ss;
     memset(&ss, 0, sizeof(ss));
@@ -2857,9 +3010,9 @@ static void show_settings_dialog(GuiState *g) {
 
     /* --- Tab 2: Appearance & Paths --- */
     HWND p2 = ss.h_page[2];
-    HWND hg3 = CreateWindowExW(0, L"BUTTON", L"Transcript Theme (Global)",
+    HWND hg3 = CreateWindowExW(0, L"BUTTON", L"Transcript Appearance (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 4, pw - 12, 68, p2, NULL, g->hinst, NULL);
+                               6, 4, pw - 12, 94, p2, NULL, g->hinst, NULL);
     SendMessageW(hg3, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     hl = CreateWindowExW(0, L"STATIC", L"Color theme:", WS_CHILD | WS_VISIBLE,
                          16, 31, 96, 18, p2, NULL, g->hinst, NULL);
@@ -2874,9 +3027,16 @@ static void show_settings_dialog(GuiState *g) {
     int thsel = (g->cfg->ui_theme == NT_THEME_CRT_GREEN) ? 1 : (g->cfg->ui_theme == NT_THEME_CRT_AMBER ? 2 : 0);
     SendMessageW(ss.h_theme, CB_SETCURSEL, (WPARAM)thsel, 0);
 
+    ss.h_inline_img = CreateWindowExW(0, L"BUTTON",
+                                      L"Show inline image thumbnails in transcript (max 10/session)",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      16, 62, pw - 36, 20, p2, (HMENU)(intptr_t)ID_SET_INLINE_IMG, g->hinst, NULL);
+    SendMessageW(ss.h_inline_img, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_inline_img, BM_SETCHECK, g->cfg->show_inline_images ? BST_CHECKED : BST_UNCHECKED, 0);
+
     HWND hg4 = CreateWindowExW(0, L"BUTTON", L"Configuration Files (Read-Only)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 82, pw - 12, 118, p2, NULL, g->hinst, NULL);
+                               6, 108, pw - 12, 118, p2, NULL, g->hinst, NULL);
     SendMessageW(hg4, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     char gpath_buf[MAX_PATH * 3] = {0};
     const char *gpath_show = g->cfg->config_path;
@@ -2884,20 +3044,20 @@ static void show_settings_dialog(GuiState *g) {
         gpath_show = gpath_buf;
     }
     hl = CreateWindowExW(0, L"STATIC", L"Global config:", WS_CHILD | WS_VISIBLE,
-                         16, 106, 120, 16, p2, NULL, g->hinst, NULL);
+                         16, 132, 120, 16, p2, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_global_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-                                       16, 124, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_GLOBAL_PATH, g->hinst, NULL);
+                                       16, 150, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_GLOBAL_PATH, g->hinst, NULL);
     SendMessageW(ss.h_global_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_global_path, gpath_show[0] ? gpath_show : "(not saved yet)");
 
     hl = CreateWindowExW(0, L"STATIC", L"Workspace config:", WS_CHILD | WS_VISIBLE,
-                         16, 152, 140, 16, p2, NULL, g->hinst, NULL);
+                         16, 178, 140, 16, p2, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_ws_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                    WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-                                   16, 170, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_WS_PATH, g->hinst, NULL);
+                                   16, 196, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_WS_PATH, g->hinst, NULL);
     SendMessageW(ss.h_ws_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_ws_path, g->cfg->workspace_config_path[0] ? g->cfg->workspace_config_path : "(none)");
 
@@ -2971,7 +3131,7 @@ static void show_settings_dialog(GuiState *g) {
             }
             nt_session_proxy_sync_options(g->session);
         }
-        if (g->cfg->ui_theme != prev_theme) {
+        if (g->cfg->ui_theme != prev_theme || g->cfg->show_inline_images != prev_inline) {
             apply_transcript_theme(g);
         }
         sync_mode_ui(g);
@@ -5350,6 +5510,8 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_GREEN, L"Theme: CRT &Green");
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_AMBER, L"Theme: CRT &Amber");
     AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_INLINE_IMG, L"Show &Inline Image Thumbnails");
+    AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_ACTIVITY, L"&Activity Panel (Tasks && Subagents)\tCtrl+Shift+T");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_view, L"&View");
 
@@ -6389,6 +6551,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     apply_transcript_theme(g);
                     sync_mode_ui(g);
                     return 0;
+                case IDM_VIEW_INLINE_IMG:
+                    g->cfg->show_inline_images = !g->cfg->show_inline_images;
+                    save_global_config_quiet(g);
+                    if (g->session) nt_session_sync_base_cfg(g->session);
+                    apply_transcript_theme(g);
+                    sync_mode_ui(g);
+                    return 0;
                 case IDM_TOOLS_THINKING:
                     if (!g->is_busy && g->session) {
                         int next = !nt_session_get_thinking(g->session);
@@ -6591,6 +6760,8 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     if (!keep_console) {
         FreeConsole();
     }
+
+    HRESULT hr_ole = OleInitialize(NULL);
 
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
@@ -6946,6 +7117,7 @@ cleanup:
     UnregisterClassW(NTCODE_INSPECTOR_CLASS, g.hinst);
     UnregisterClassW(NTCODE_SESSIONS_CLASS, g.hinst);
     if (g.h_riched) FreeLibrary(g.h_riched);
+    if (SUCCEEDED(hr_ole)) OleUninitialize();
     g_state = NULL;
     return exit_code;
 }
