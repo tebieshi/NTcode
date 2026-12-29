@@ -3114,6 +3114,15 @@ static HMENU build_menu_bar(void) {
 
 /* --- Layout --- */
 
+static void defer_move(HDWP *hdwp, HWND h, int x, int y, int w, int ht) {
+    if (!h) return;
+    if (*hdwp) {
+        *hdwp = DeferWindowPos(*hdwp, h, NULL, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        MoveWindow(h, x, y, w, ht, TRUE);
+    }
+}
+
 static void layout_controls(GuiState *g, int cw, int ch) {
     if (!g || !g->h_status) return;
     int size_changed = (cw != g->last_cw || ch != g->last_ch);
@@ -3144,9 +3153,12 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     int usable_h = ch - sh;
     if (usable_h < 200) usable_h = 200;
 
+    /* Move all 18 child controls above h_status atomically to avoid Win2K GDI overlap artifacts. */
+    HDWP hdwp = BeginDeferWindowPos(18);
+
     /* Left sidebar */
-    MoveWindow(g->h_lbl_ws, pad, pad + 1, (side_w > 60) ? (side_w - 58) : side_w, 16, TRUE);
-    MoveWindow(g->h_btn_open_ws, pad + side_w - 54, pad - 2, 54, 20, TRUE);
+    defer_move(&hdwp, g->h_lbl_ws, pad, pad + 1, (side_w > 60) ? (side_w - 58) : side_w, 16);
+    defer_move(&hdwp, g->h_btn_open_ws, pad + side_w - 54, pad - 2, 54, 20);
 
     int btn_h = 24;
     int btn_w = (side_w - 6) / 2;
@@ -3173,22 +3185,23 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     int cap_tree_h = (tree_y + avail_side_h) - cap_tree_y;
     if (cap_tree_h < 56) cap_tree_h = 56;
 
-    MoveWindow(g->h_tree, pad, tree_y, side_w, ws_h, TRUE);
-    MoveWindow(g->h_hsplit, pad, hsplit_y, side_w, 2, TRUE);
-    MoveWindow(g->h_lbl_caps, pad, cap_lbl_y + 1, side_w, 16, TRUE);
-    MoveWindow(g->h_cap_tree, pad, cap_tree_y, side_w, cap_tree_h, TRUE);
+    defer_move(&hdwp, g->h_tree, pad, tree_y, side_w, ws_h);
+    defer_move(&hdwp, g->h_hsplit, pad, hsplit_y, side_w, 2);
+    defer_move(&hdwp, g->h_lbl_caps, pad, cap_lbl_y + 1, side_w, 16);
+    defer_move(&hdwp, g->h_cap_tree, pad, cap_tree_y, side_w, cap_tree_h);
 
-    MoveWindow(g->h_lbl_mode, pad, mode_y + 4, 40, 16, TRUE);
-    MoveWindow(g->h_mode_combo, pad + 42, mode_y, side_w - 42, 120, TRUE);
+    defer_move(&hdwp, g->h_lbl_mode, pad, mode_y + 4, 40, 16);
+    /* Drop height 80 fits audit/confirm/yolo while staying strictly above h_status (zero overlap/flicker). */
+    defer_move(&hdwp, g->h_mode_combo, pad + 42, mode_y, side_w - 42, 80);
 
-    MoveWindow(g->h_btn_undo, pad, bottom_row1_y, btn_w, btn_h, TRUE);
-    MoveWindow(g->h_btn_clear, pad + btn_w + 6, bottom_row1_y, btn_w, btn_h, TRUE);
-    MoveWindow(g->h_btn_refresh, pad, bottom_row2_y, btn_w, btn_h, TRUE);
-    MoveWindow(g->h_btn_caps, pad + btn_w + 6, bottom_row2_y, btn_w, btn_h, TRUE);
+    defer_move(&hdwp, g->h_btn_undo, pad, bottom_row1_y, btn_w, btn_h);
+    defer_move(&hdwp, g->h_btn_clear, pad + btn_w + 6, bottom_row1_y, btn_w, btn_h);
+    defer_move(&hdwp, g->h_btn_refresh, pad, bottom_row2_y, btn_w, btn_h);
+    defer_move(&hdwp, g->h_btn_caps, pad + btn_w + 6, bottom_row2_y, btn_w, btn_h);
 
     /* Vertical etched splitter grip */
     int split_x = pad + side_w + (split_gap / 2) - 1;
-    MoveWindow(g->h_splitter, split_x, pad, 2, usable_h - (pad * 2), TRUE);
+    defer_move(&hdwp, g->h_splitter, split_x, pad, 2, usable_h - (pad * 2));
 
     /* Right main pane */
     int rx = pad + side_w + split_gap;
@@ -3203,15 +3216,21 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     int trans_h = prompt_lbl_y - 6 - trans_y;
     if (trans_h < 80) trans_h = 80;
 
-    MoveWindow(g->h_lbl_transcript, rx, pad, rw, 16, TRUE);
-    MoveWindow(g->h_transcript, rx, trans_y, rw, trans_h, TRUE);
-    MoveWindow(g->h_lbl_prompt, rx, prompt_lbl_y, rw - send_w - 6, 16, TRUE);
-    MoveWindow(g->h_input, rx, input_y, rw - send_w - 6, input_h, TRUE);
+    defer_move(&hdwp, g->h_lbl_transcript, rx, pad, rw, 16);
+    defer_move(&hdwp, g->h_transcript, rx, trans_y, rw, trans_h);
+    defer_move(&hdwp, g->h_lbl_prompt, rx, prompt_lbl_y, rw - send_w - 6, 16);
+    defer_move(&hdwp, g->h_input, rx, input_y, rw - send_w - 6, input_h);
 
     int bx = rx + rw - send_w;
-    MoveWindow(g->h_btn_send, bx, input_y, send_w, 34, TRUE);
-    MoveWindow(g->h_btn_stop, bx, input_y + 40, send_w, 34, TRUE);
+    defer_move(&hdwp, g->h_btn_send, bx, input_y, send_w, 34);
+    defer_move(&hdwp, g->h_btn_stop, bx, input_y + 40, send_w, 34);
 
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
+    }
+
+    if (g->h_splitter) InvalidateRect(g->h_splitter, NULL, TRUE);
+    if (g->h_hsplit) InvalidateRect(g->h_hsplit, NULL, TRUE);
     if (g->h_lbl_ws) InvalidateRect(g->h_lbl_ws, NULL, TRUE);
     if (g->h_lbl_caps) InvalidateRect(g->h_lbl_caps, NULL, TRUE);
     if (g->h_lbl_mode) InvalidateRect(g->h_lbl_mode, NULL, TRUE);
@@ -3351,7 +3370,7 @@ static void create_main_controls(GuiState *g) {
 
     g->h_mode_combo = CreateWindowExW(0, L"COMBOBOX", L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                      0, 0, 120, 100, g->hwnd, (HMENU)(intptr_t)ID_MODE_COMBO, g->hinst, NULL);
+                                      0, 0, 120, 80, g->hwnd, (HMENU)(intptr_t)ID_MODE_COMBO, g->hinst, NULL);
     SendMessageW(g->h_mode_combo, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"audit");
     SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"confirm");
@@ -3508,12 +3527,15 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (cr.right > 420 && new_w > cr.right - 260) new_w = cr.right - 260;
                 if (new_w != g->side_w) {
                     int old_w = g->side_w;
-                    int lo = (old_w < new_w) ? old_w : new_w;
-                    int hi = (old_w > new_w) ? old_w : new_w;
+                    int old_split_x = 8 + old_w + 4;
+                    int new_split_x = 8 + new_w + 4;
+                    int lo_x = (old_split_x < new_split_x) ? old_split_x : new_split_x;
+                    int hi_x = (old_split_x > new_split_x) ? old_split_x : new_split_x;
                     g->side_w = new_w;
                     layout_controls(g, cr.right, cr.bottom);
-                    RECT gutter = { 8 + lo - 2, 0, 8 + hi + 14, y_bottom };
+                    RECT gutter = { lo_x - 6, 0, hi_x + 8, y_bottom };
                     InvalidateRect(hwnd, &gutter, TRUE);
+                    if (g->h_splitter) InvalidateRect(g->h_splitter, NULL, TRUE);
                     if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
                     if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
                     UpdateWindow(hwnd);
@@ -3541,6 +3563,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (strip_bot > y_bottom) strip_bot = y_bottom;
                     RECT strip = { 8, strip_top, 8 + g->side_w, strip_bot };
                     InvalidateRect(hwnd, &strip, TRUE);
+                    if (g->h_hsplit) InvalidateRect(g->h_hsplit, NULL, TRUE);
                     if (g->h_lbl_caps) InvalidateRect(g->h_lbl_caps, NULL, TRUE);
                     UpdateWindow(hwnd);
                 }

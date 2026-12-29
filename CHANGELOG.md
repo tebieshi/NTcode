@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.2.3] - 2026-12-28
+
+### Fixed
+- **Status bar flicker offset & ComboBox overlap:** Reduced the `Mode` combobox drop-list height from `120` to `80` (still fits all 3 items cleanly on `Tahoma 8pt`) so its bounding rectangle stays strictly `12px` above the status bar instead of overlapping `28px` into it starting at `x = pad + 42`.
+- **Splitter drag ghosting:** Switched `layout_controls()` to atomic `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` positioning for all 18 controls above the status bar, and invalidated the exact splitter gutter + etched splitter controls cleanly on drag.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.2.3`.
+
 ## [1.2.2] - 2026-12-28
 
 ### Fixed
