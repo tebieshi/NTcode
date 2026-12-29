@@ -244,6 +244,8 @@ typedef struct GuiState {
 
     int side_w;
     int ws_pane_h;
+    int last_cw;
+    int last_ch;
     int dragging_split;
     int dragging_hsplit;
     int show_token_lines;
@@ -3114,18 +3116,25 @@ static HMENU build_menu_bar(void) {
 
 static void layout_controls(GuiState *g, int cw, int ch) {
     if (!g || !g->h_status) return;
-    SendMessageW(g->h_status, WM_SIZE, 0, 0);
+    int size_changed = (cw != g->last_cw || ch != g->last_ch);
+    if (size_changed) {
+        SendMessageW(g->h_status, WM_SIZE, 0, 0);
+    }
 
     RECT sr;
     GetWindowRect(g->h_status, &sr);
     int sh = sr.bottom - sr.top;
 
-    /* Status bar 4 parts */
-    int w0 = (cw * 24) / 100; if (w0 < 140) w0 = 140;
-    int w1 = (cw * 28) / 100; if (w1 < 140) w1 = 140;
-    int w2 = 104;
-    int parts[4] = { w0, w0 + w1, w0 + w1 + w2, -1 };
-    SendMessageW(g->h_status, SB_SETPARTS, 4, (LPARAM)parts);
+    if (size_changed) {
+        /* Status bar 4 parts */
+        int w0 = (cw * 24) / 100; if (w0 < 140) w0 = 140;
+        int w1 = (cw * 28) / 100; if (w1 < 140) w1 = 140;
+        int w2 = 104;
+        int parts[4] = { w0, w0 + w1, w0 + w1 + w2, -1 };
+        SendMessageW(g->h_status, SB_SETPARTS, 4, (LPARAM)parts);
+    }
+    g->last_cw = cw;
+    g->last_ch = ch;
 
     int pad = 8;
     int split_gap = 10;
@@ -3205,9 +3214,13 @@ static void layout_controls(GuiState *g, int cw, int ch) {
 
     if (g->h_lbl_ws) InvalidateRect(g->h_lbl_ws, NULL, TRUE);
     if (g->h_lbl_caps) InvalidateRect(g->h_lbl_caps, NULL, TRUE);
+    if (g->h_lbl_mode) InvalidateRect(g->h_lbl_mode, NULL, TRUE);
     if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
     if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
-    update_status_bar(g);
+    if (size_changed) {
+        if (g->h_mode_combo) InvalidateRect(g->h_mode_combo, NULL, TRUE);
+        update_status_bar(g);
+    }
 }
 
 static int point_in_hsplitter(GuiState *g, int x, int y) {
@@ -3297,7 +3310,7 @@ static void print_welcome_banner(GuiState *g) {
 
 static void create_main_controls(GuiState *g) {
     g->h_lbl_ws = CreateWindowExW(0, L"STATIC", L"Workspace",
-                                  WS_CHILD | WS_VISIBLE,
+                                  WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                   0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_WORKSPACE, g->hinst, NULL);
     SendMessageW(g->h_lbl_ws, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
@@ -3317,7 +3330,7 @@ static void create_main_controls(GuiState *g) {
                                   0, 0, 100, 2, g->hwnd, (HMENU)(intptr_t)ID_HSPLITTER, g->hinst, NULL);
 
     g->h_lbl_caps = CreateWindowExW(0, L"STATIC", L"Capabilities",
-                                    WS_CHILD | WS_VISIBLE,
+                                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                     0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_CAPS, g->hinst, NULL);
     SendMessageW(g->h_lbl_caps, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
@@ -3332,12 +3345,12 @@ static void create_main_controls(GuiState *g) {
     }
 
     g->h_lbl_mode = CreateWindowExW(0, L"STATIC", L"Mode:",
-                                    WS_CHILD | WS_VISIBLE,
+                                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                     0, 0, 40, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_MODE, g->hinst, NULL);
     SendMessageW(g->h_lbl_mode, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     g->h_mode_combo = CreateWindowExW(0, L"COMBOBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST | WS_VSCROLL,
                                       0, 0, 120, 100, g->hwnd, (HMENU)(intptr_t)ID_MODE_COMBO, g->hinst, NULL);
     SendMessageW(g->h_mode_combo, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(g->h_mode_combo, CB_ADDSTRING, 0, (LPARAM)L"audit");
@@ -3368,7 +3381,7 @@ static void create_main_controls(GuiState *g) {
 
     /* Transcript label (directly precedes h_transcript for Win2K MSAA association) */
     g->h_lbl_transcript = CreateWindowExW(0, L"STATIC", L"Transcript",
-                                          WS_CHILD | WS_VISIBLE,
+                                          WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                           0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_TRANSCRIPT, g->hinst, NULL);
     SendMessageW(g->h_lbl_transcript, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
@@ -3388,7 +3401,7 @@ static void create_main_controls(GuiState *g) {
 
     /* Prompt label (directly precedes h_input for Win2K MSAA association) */
     g->h_lbl_prompt = CreateWindowExW(0, L"STATIC", L"Prompt (Ctrl+Enter to send)",
-                                      WS_CHILD | WS_VISIBLE,
+                                      WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                       0, 0, 200, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_PROMPT, g->hinst, NULL);
     SendMessageW(g->h_lbl_prompt, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
@@ -3434,6 +3447,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SIZE:
             if (g && wp != SIZE_MINIMIZED) {
                 layout_controls(g, LOWORD(lp), HIWORD(lp));
+                if (g->h_lbl_mode) {
+                    InvalidateRect(g->h_lbl_mode, NULL, TRUE);
+                    UpdateWindow(g->h_lbl_mode);
+                }
             }
             return 0;
 
@@ -3480,30 +3497,51 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_MOUSEMOVE:
             if (g && g->dragging_split) {
-                RECT cr;
+                RECT cr, sr;
                 GetClientRect(hwnd, &cr);
+                GetWindowRect(g->h_status, &sr);
+                int sh = sr.bottom - sr.top;
+                int y_bottom = (cr.bottom > sh) ? (cr.bottom - sh) : cr.bottom;
                 int nx = (int)(short)LOWORD(lp);
                 int new_w = nx - 8 - 5;
                 if (new_w < 140) new_w = 140;
                 if (cr.right > 420 && new_w > cr.right - 260) new_w = cr.right - 260;
                 if (new_w != g->side_w) {
+                    int old_w = g->side_w;
+                    int lo = (old_w < new_w) ? old_w : new_w;
+                    int hi = (old_w > new_w) ? old_w : new_w;
                     g->side_w = new_w;
                     layout_controls(g, cr.right, cr.bottom);
-                    InvalidateRect(hwnd, NULL, TRUE);
+                    RECT gutter = { 8 + lo - 2, 0, 8 + hi + 14, y_bottom };
+                    InvalidateRect(hwnd, &gutter, TRUE);
+                    if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
+                    if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
                     UpdateWindow(hwnd);
                 }
                 return 0;
             }
             if (g && g->dragging_hsplit) {
-                RECT cr;
+                RECT cr, sr;
                 GetClientRect(hwnd, &cr);
+                GetWindowRect(g->h_status, &sr);
+                int sh = sr.bottom - sr.top;
+                int y_bottom = (cr.bottom > sh) ? (cr.bottom - sh) : cr.bottom;
                 int ny = (int)(short)HIWORD(lp);
                 int new_ws_h = ny - 29;
                 if (new_ws_h < 64) new_ws_h = 64;
                 if (new_ws_h != g->ws_pane_h) {
+                    int old_h = (g->ws_pane_h > 0) ? g->ws_pane_h : new_ws_h;
+                    int lo = (old_h < new_ws_h) ? old_h : new_ws_h;
+                    int hi = (old_h > new_ws_h) ? old_h : new_ws_h;
                     g->ws_pane_h = new_ws_h;
                     layout_controls(g, cr.right, cr.bottom);
-                    InvalidateRect(hwnd, NULL, TRUE);
+                    int strip_top = 29 + lo - 4;
+                    int strip_bot = 29 + hi + 28;
+                    if (strip_top < 0) strip_top = 0;
+                    if (strip_bot > y_bottom) strip_bot = y_bottom;
+                    RECT strip = { 8, strip_top, 8 + g->side_w, strip_bot };
+                    InvalidateRect(hwnd, &strip, TRUE);
+                    if (g->h_lbl_caps) InvalidateRect(g->h_lbl_caps, NULL, TRUE);
                     UpdateWindow(hwnd);
                 }
                 return 0;
@@ -3512,10 +3550,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_LBUTTONUP:
             if (g && (g->dragging_split || g->dragging_hsplit)) {
+                RECT cr, sr;
+                GetClientRect(hwnd, &cr);
+                GetWindowRect(g->h_status, &sr);
+                int sh = sr.bottom - sr.top;
+                int y_bottom = (cr.bottom > sh) ? (cr.bottom - sh) : cr.bottom;
                 g->dragging_split = 0;
                 g->dragging_hsplit = 0;
                 ReleaseCapture();
-                InvalidateRect(hwnd, NULL, TRUE);
+                RECT body = { 0, 0, cr.right, y_bottom };
+                InvalidateRect(hwnd, &body, FALSE);
+                if (g->h_lbl_ws) InvalidateRect(g->h_lbl_ws, NULL, TRUE);
+                if (g->h_lbl_caps) InvalidateRect(g->h_lbl_caps, NULL, TRUE);
+                if (g->h_lbl_mode) InvalidateRect(g->h_lbl_mode, NULL, TRUE);
+                if (g->h_lbl_transcript) InvalidateRect(g->h_lbl_transcript, NULL, TRUE);
+                if (g->h_lbl_prompt) InvalidateRect(g->h_lbl_prompt, NULL, TRUE);
                 UpdateWindow(hwnd);
                 return 0;
             }
@@ -3895,6 +3944,8 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     g.cfg = cfg;
     g.caps = caps;
     g.side_w = 210;
+    g.last_cw = -1;
+    g.last_ch = -1;
     g.show_token_lines = 0;
     g.cur_split = LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE);
     g.cur_hsplit = LoadCursorW(NULL, (LPCWSTR)IDC_SIZENS);

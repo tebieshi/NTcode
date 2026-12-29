@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.2.2] - 2026-12-28
+
+### Fixed
+- **`Mode:` label paint artifact on maximize:** Added `WS_CLIPSIBLINGS` to the main `STATIC` labels and `Mode` combobox, and explicitly invalidated/updated `h_lbl_mode` on `WM_SIZE` and layout changes so `"Mode:"` always renders crisply on Windows 2000.
+- **Zero-flicker status bar during splitter drags:** Cached `last_cw`/`last_ch` so `layout_controls()` skips resizing/rebuilding the status bar unless the window dimensions actually changed, and replaced whole-window `InvalidateRect(hwnd, NULL, TRUE)` during splitter drags with tight strip invalidations clipped strictly above the status bar.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.2.2`.
+
 ## [1.2.1] - 2026-12-28
 
 ### Fixed
