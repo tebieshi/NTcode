@@ -194,6 +194,75 @@ void nt_skills_format_prompt_section(const NtSkillList *list, const NtConfig *cf
     nt_sb_free(&sec);
 }
 
+static const NtBuiltinPlaybook BUILTIN_PLAYBOOKS[] = {
+    {
+        "win2k-hardening",
+        "Win2K/XP Hardening",
+        "Hardening checklist for SMB signing, RestrictAnonymous, legacy services, and listening ports",
+        "---\r\n"
+        "name: win2k-hardening\r\n"
+        "description: Hardening checklist for SMB signing, RestrictAnonymous, legacy services, and listening ports\r\n"
+        "---\r\n\r\n"
+        "# Windows 2000 / XP Hardening Playbook\r\n\r\n"
+        "- Audit first in read-only mode before modifying anything; never assume a setting's value without querying it.\r\n"
+        "- Check anonymous access: `reg_query` `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\RestrictAnonymous` (0=default, 1=restricted, 2=strict — note value 2 can break legacy NetBIOS/domain services).\r\n"
+        "- Check SMB signing: `reg_query` `RequireSecuritySignature` and `EnableSecuritySignature` under `LanmanServer\\Parameters` and `LanmanWorkstation\\Parameters`.\r\n"
+        "- Audit listening ports with `sys_inspect(kind='ports')`, paying attention to TCP 135 (RPC), 139 (NetBIOS), 445 (SMB), and 23 (Telnet).\r\n"
+        "- Review legacy services via `sys_inspect(kind='services')`: `Messenger`, `RemoteRegistry`, `TlntSvr`, `Alerter`, `ClipSrv`, `SNMP`. Stop and set to `disabled` only when approved.\r\n"
+        "- After every `reg_write` or `svc_manage` change, re-verify with `reg_query` or `sys_inspect` (all mutations are backed up to SQLite for `/undo`).\r\n"
+    },
+    {
+        "hta-and-scripting",
+        "HTA & WSH Scripting",
+        "Build Win2K-compatible HTML Applications (.hta), VBScript/JScript, and TLS 1.3 bridge calls",
+        "---\r\n"
+        "name: hta-and-scripting\r\n"
+        "description: Build Win2K-compatible HTML Applications (.hta), VBScript/JScript, and TLS 1.3 bridge calls\r\n"
+        "---\r\n\r\n"
+        "# HTA & WSH Scripting Playbook (IE5 / MSHTML)\r\n\r\n"
+        "- Use HTML 4.01 + classic CSS (`Tahoma`, `font-size: 11px/12px`, `#D4D0C8` / `#ECE9D8`, beveled `2px outset #FFF` borders, `<table>` layout). Avoid flexbox, CSS grid, `border-radius`, `let`/`const`, arrow functions, or `fetch()`.\r\n"
+        "- Stock Windows 2000 often lacks `MSXML2.XMLHTTP`: try `Microsoft.XMLHTTP` fallback (check `HKCR\\Microsoft.XMLHTTP\\CLSID` with `reg_query` if unsure).\r\n"
+        "- For modern HTTPS APIs from `.hta`/VBScript/JScript, call NTcode's loopback TLS 1.3 proxy bridge (`http://127.0.0.1:8088/https://example.com/path` or `X-NTcode-Target`), and read `X-NTcode-TLS-Protocol` / `X-NTcode-TLS-Cipher` response headers if useful.\r\n"
+        "- Never launch GUI apps (`mshta.exe`, `notepad.exe`) in foreground `proc_exec` — its Job Object closes child windows on exit. Launch with `proc_exec(background=true, is_daemon=true)` or `com_eval` `WScript.Shell.Run`.\r\n"
+        "- Verify `.hta` UI live with `win32_ui(list_windows)` + `a11y_tree`, then capture a cropped screenshot via `screen_capture(hwnd=..., attach_image=true)`.\r\n"
+    },
+    {
+        "sys-diagnostics",
+        "System Diagnostics",
+        "Inspect Win2K/XP services, ports, processes, WMI, and startup entries without XP+ CLI tools",
+        "---\r\n"
+        "name: sys-diagnostics\r\n"
+        "description: Inspect Win2K/XP services, ports, processes, WMI, and startup entries without XP+ CLI tools\r\n"
+        "---\r\n\r\n"
+        "# Stock Windows 2000 / XP Diagnostics Playbook\r\n\r\n"
+        "- Do NOT rely on XP/Vista+ CLI tools (`tasklist`, `taskkill`, `wmic`, `sc`, `reg`, `netstat -ano`, `timeout`, PowerShell) unless verified present.\r\n"
+        "- Use `sys_inspect(kind='services')`, `sys_inspect(kind='ports')`, `sys_inspect(kind='processes')`, and `sys_inspect(kind='wmi', query=...)` for structured snapshots.\r\n"
+        "- To map running services to host PIDs on Win2K, query `SELECT Name, DisplayName, State, StartMode, ProcessId FROM Win32_Service` via `sys_inspect(kind='wmi')` and cross-reference `sys_inspect(kind='processes')`.\r\n"
+        "- Check startup persistence in `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run`, `RunOnce`, and `HKCU\\...\\Run` via `reg_query`.\r\n"
+        "- For OS/memory/disk details, query `Win32_OperatingSystem` and `Win32_LogicalDisk` via `sys_inspect(kind='wmi')`.\r\n"
+    },
+    {
+        "retro-dev-workflow",
+        "Retro Dev Workflow",
+        "CRLF line endings, cmd.exe tricks, built-in rg/curl/jq shims, and safe /undo verification",
+        "---\r\n"
+        "name: retro-dev-workflow\r\n"
+        "description: CRLF line endings, cmd.exe tricks, built-in rg/curl/jq shims, and safe /undo verification\r\n"
+        "---\r\n\r\n"
+        "# Retro Windows Development Workflow Playbook\r\n\r\n"
+        "- Keep CRLF line endings for `.bat`, `.cmd`, `.vbs`, `.js`, `.ini`, and `.txt` files so Windows 2000 Notepad and `cmd.exe` handle them cleanly (`fs_write` defaults to `auto`/CRLF).\r\n"
+        "- For delays in batch files without `timeout.exe`, use `ping -n <seconds+1> 127.0.0.1 >nul` (or `WScript.Sleep` in `.vbs`/`.js`).\r\n"
+        "- Built-in `rg`, `curl` (modern TLS 1.2/1.3), and `jq` shims are automatically on `PATH` inside `proc_exec`.\r\n"
+        "- Test scripts via `cscript //nologo script.vbs` or `proc_exec` and check exit code + output; re-read edited files/registry keys when correctness matters.\r\n"
+        "- Use background jobs (`proc_exec(background=true, notify_on_exit=true)`) for long builds/checks and `is_daemon=true` for servers or watchers.\r\n"
+    }
+};
+
+const NtBuiltinPlaybook *nt_skills_builtin_playbooks(size_t *count_out) {
+    if (count_out) *count_out = sizeof(BUILTIN_PLAYBOOKS) / sizeof(BUILTIN_PLAYBOOKS[0]);
+    return BUILTIN_PLAYBOOKS;
+}
+
 #ifdef _WIN32
 
 static void skill_list_upsert(NtSkillList *list, NtSkill *sk) {
@@ -320,6 +389,48 @@ int nt_skills_create_workspace_starter(const char *cwd, const char *skill_name,
         return -1;
     }
     if (path_out && path_len) snprintf(path_out, path_len, "%s", full);
+    return 0;
+}
+
+int nt_skills_install_playbook(const char *cwd, const char *name_or_all, int global_scope,
+                               int *installed_count_out, char *errbuf, size_t errlen) {
+    if (installed_count_out) *installed_count_out = 0;
+    char dir[700] = {0};
+    if (global_scope) {
+        char gdir[512] = {0};
+        if (nt_install_get_global_dir(gdir, sizeof(gdir)) != 0 || !gdir[0]) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "cannot resolve global Documents\\NTcode folder");
+            return -1;
+        }
+        snprintf(dir, sizeof(dir), "%s\\skills", gdir);
+    } else {
+        if (!cwd || !cwd[0]) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "missing workspace directory");
+            return -1;
+        }
+        snprintf(dir, sizeof(dir), "%s\\.ntcode\\skills", cwd);
+    }
+    nt_fs_mkdirs(dir);
+
+    int install_all = (!name_or_all || !name_or_all[0] || nt_stricmp(name_or_all, "all") == 0);
+    int installed = 0;
+    size_t count = sizeof(BUILTIN_PLAYBOOKS) / sizeof(BUILTIN_PLAYBOOKS[0]);
+    for (size_t i = 0; i < count; ++i) {
+        const NtBuiltinPlaybook *pb = &BUILTIN_PLAYBOOKS[i];
+        if (!install_all && nt_stricmp(pb->name, name_or_all) != 0) continue;
+        char full[780];
+        snprintf(full, sizeof(full), "%s\\%s.md", dir, pb->name);
+        if (nt_fs_write_raw(full, pb->markdown, strlen(pb->markdown)) != 0) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "failed to write %s", full);
+            return -1;
+        }
+        installed++;
+    }
+    if (installed == 0) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "unknown playbook '%s' (use all, win2k-hardening, hta-and-scripting, sys-diagnostics, or retro-dev-workflow)", name_or_all ? name_or_all : "");
+        return -1;
+    }
+    if (installed_count_out) *installed_count_out = installed;
     return 0;
 }
 

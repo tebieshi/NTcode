@@ -5,6 +5,7 @@
 #include "core/bg_tasks.h"
 #include "core/config.h"
 #include "core/diff.h"
+#include "core/judge.h"
 #include "core/md_lite.h"
 #include "core/policy.h"
 #include "core/skills.h"
@@ -1583,6 +1584,101 @@ static int test_config_tls_proxy(void) {
     return 0;
 }
 
+static int test_policy_hard_danger(void) {
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "fs_write", "{\"path\":\"C:\\\\WINNT\\\\system32\\\\x.dll\"}") == 1,
+          "system32 write is hard danger");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "fs_write", "{\"path\":\"C:\\\\proj\\\\demo.vbs\"}") == 0,
+          "workspace write is judgeable");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "proc_exec", "{\"command\":\"format C:\"}") == 1,
+          "format cmd is hard danger");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "proc_exec", "{\"command\":\"cscript //nologo demo.vbs\"}") == 0,
+          "cscript demo.vbs is judgeable");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "reg_write", "{\"key\":\"HKLM\\\\SYSTEM\\\\CurrentControlSet\\\\Control\\\\Lsa\"}") == 1,
+          "CurrentControlSet reg_write is hard danger");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "reg_write", "{\"key\":\"HKCU\\\\Software\\\\NTcodeTest\"}") == 0,
+          "HKCU app key is judgeable");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "subagent_spawn", "{\"prompt\":\"edit\",\"role\":\"worker\"}") == 1,
+          "worker subagent is hard danger");
+    CHECK(nt_policy_is_hard_danger("C:\\proj", "subagent_spawn", "{\"prompt\":\"read\",\"role\":\"research\"}") == 0,
+          "research subagent is not hard danger");
+    printf("[PASS] policy_hard_danger\n");
+    return 0;
+}
+
+static int test_judge_response_parser_and_config(void) {
+    NtPolicyDecision dec = NT_DECISION_DENY;
+    char reason[128] = {0};
+
+    CHECK(nt_judge_parse_response("{\"decision\":\"allow\",\"reason\":\"safe workspace script\"}", &dec, reason, sizeof(reason)) == 0 &&
+          dec == NT_DECISION_ALLOW && strcmp(reason, "safe workspace script") == 0, "parse allow json");
+    CHECK(nt_judge_parse_response("Here is my verdict:\n```json\n{\"decision\":\"deny\",\"reason\":\"destructive\"}\n```", &dec, reason, sizeof(reason)) == 0 &&
+          dec == NT_DECISION_DENY && strcmp(reason, "destructive") == 0, "parse fenced deny json");
+    CHECK(nt_judge_parse_response("{\"decision\":\"ask\",\"reason\":\"contains } brace\"}", &dec, reason, sizeof(reason)) == 0 &&
+          dec == NT_DECISION_ASK && strstr(reason, "brace") != NULL, "parse brace in string");
+    CHECK(nt_judge_parse_response("{\"decision\":\"yolo\",\"reason\":\"bad\"}", &dec, reason, sizeof(reason)) != 0 &&
+          dec == NT_DECISION_ASK, "reject invalid decision fail-safe");
+    CHECK(nt_judge_parse_response("not json at all", &dec, reason, sizeof(reason)) != 0 &&
+          dec == NT_DECISION_ASK, "reject malformed text fail-safe");
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    strcpy(cfg.model, "active-model");
+    char jp[64], jm[128];
+    nt_judge_resolve_model(&cfg, jp, sizeof(jp), jm, sizeof(jm));
+    CHECK(strcmp(jm, "active-model") == 0, "fallback to active model");
+    strcpy(cfg.subagent_provider, "openrouter");
+    strcpy(cfg.subagent_model, "sub-model");
+    nt_judge_resolve_model(&cfg, jp, sizeof(jp), jm, sizeof(jm));
+    CHECK(strcmp(jp, "openrouter") == 0 && strcmp(jm, "sub-model") == 0, "fallback to subagent model");
+    strcpy(cfg.judge_provider, "fireworks");
+    strcpy(cfg.judge_model, "fast-judge");
+    nt_judge_resolve_model(&cfg, jp, sizeof(jp), jm, sizeof(jm));
+    CHECK(strcmp(jp, "fireworks") == 0 && strcmp(jm, "fast-judge") == 0, "explicit judge model");
+
+    const char *gpath = "/tmp/ntcode_test_judge_global.json";
+    const char *wpath = "/tmp/ntcode_test_judge_ws.json";
+    char err[128] = {0};
+    cfg.approval_judge = 1;
+    CHECK(nt_config_save_file(&cfg, gpath, err, sizeof(err)) == 0, "save global judge");
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, gpath, err, sizeof(err)) == 0, "load global judge");
+    CHECK(loaded.approval_judge == 1 && strcmp(loaded.judge_provider, "fireworks") == 0 &&
+          strcmp(loaded.judge_model, "fast-judge") == 0, "roundtrip global judge");
+
+    FILE *f = fopen(wpath, "wb");
+    CHECK(f != NULL, "write ws judge inj");
+    fputs("{\"approval_judge\": false, \"judge_model\": \"evil\"}\n", f);
+    fclose(f);
+    CHECK(nt_config_load_workspace(&loaded, wpath, err, sizeof(err)) == 0, "load ws judge inj");
+    CHECK(loaded.approval_judge == 1 && strcmp(loaded.judge_model, "fast-judge") == 0,
+          "workspace cannot override judge settings");
+    remove(gpath);
+    remove(wpath);
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    printf("[PASS] judge_response_parser_and_config\n");
+    return 0;
+}
+
+static int test_builtin_playbooks(void) {
+    size_t count = 0;
+    const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&count);
+    CHECK(pbs != NULL && count == 4, "4 built-in playbooks");
+    for (size_t i = 0; i < count; ++i) {
+        NtSkill sk;
+        char fname[96];
+        snprintf(fname, sizeof(fname), "%s.md", pbs[i].name);
+        CHECK(nt_skill_parse_markdown(fname, pbs[i].markdown, strlen(pbs[i].markdown), &sk) == 0, "parse playbook");
+        CHECK(strcmp(sk.name, pbs[i].name) == 0, "playbook name matches");
+        CHECK(sk.description[0] != '\0', "playbook description present");
+        CHECK(sk.body.len > 100, "playbook body non-trivial");
+        nt_sb_free(&sk.body);
+    }
+    printf("[PASS] builtin_playbooks\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1618,8 +1714,11 @@ int main(void) {
     fails += test_config_max_subagents();
     fails += test_tls_proxy_parser();
     fails += test_config_tls_proxy();
+    fails += test_policy_hard_danger();
+    fails += test_judge_response_parser_and_config();
+    fails += test_builtin_playbooks();
     if (fails == 0) {
-        printf("All 33 v1.5.1 host tests PASSED.\n");
+        printf("All 36 v1.6.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

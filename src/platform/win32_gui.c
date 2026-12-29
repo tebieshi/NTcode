@@ -146,6 +146,7 @@ enum {
     IDM_MODE_CONFIRM,
     IDM_MODE_YOLO,
     IDM_MODE_TRUST_CWD,
+    IDM_MODE_JUDGE,
 
     IDM_VIEW_FIND,
     IDM_VIEW_FIND_NEXT,
@@ -1420,6 +1421,8 @@ static void sync_mode_ui(GuiState *g) {
                            IDM_MODE_AUDIT + idx, MF_BYCOMMAND);
         CheckMenuItem(g->hmenu, IDM_MODE_TRUST_CWD,
                       MF_BYCOMMAND | (g->cfg->trust_cwd ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(g->hmenu, IDM_MODE_JUDGE,
+                      MF_BYCOMMAND | (g->cfg->approval_judge ? MF_CHECKED : MF_UNCHECKED));
         int th = g->session ? nt_session_get_thinking(g->session) : 1;
         CheckMenuItem(g->hmenu, IDM_TOOLS_THINKING,
                       MF_BYCOMMAND | (th ? MF_CHECKED : MF_UNCHECKED));
@@ -1462,6 +1465,7 @@ static void set_busy_ui(GuiState *g, int busy) {
         EnableMenuItem(g->hmenu, IDM_MODE_CONFIRM, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_YOLO, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_TRUST_CWD, mf);
+        EnableMenuItem(g->hmenu, IDM_MODE_JUDGE, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_UNDO, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_INSPECTOR, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_COMPACT, mf);
@@ -4112,11 +4116,15 @@ static void refresh_capabilities_tree(GuiState *g) {
                                     nt_stricmp(g->cfg->model, mid) == 0);
                     int is_sub = (nt_stricmp(g->cfg->subagent_provider, p->name) == 0 &&
                                   nt_stricmp(g->cfg->subagent_model, mid) == 0);
-                    if (is_agent || is_sub) any_active = 1;
-                    char ml[200];
-                    if (is_agent && is_sub) snprintf(ml, sizeof(ml), "%s [Agent, Sub]", mid);
-                    else if (is_agent) snprintf(ml, sizeof(ml), "%s [Agent]", mid);
-                    else if (is_sub) snprintf(ml, sizeof(ml), "%s [Sub]", mid);
+                    int is_jdg = (nt_stricmp(g->cfg->judge_provider, p->name) == 0 &&
+                                  nt_stricmp(g->cfg->judge_model, mid) == 0);
+                    if (is_agent || is_sub || is_jdg) any_active = 1;
+                    char ml[220];
+                    char tags[64] = {0};
+                    if (is_agent) strcat(tags, "Agent");
+                    if (is_sub) { if (tags[0]) strcat(tags, ", "); strcat(tags, "Sub"); }
+                    if (is_jdg) { if (tags[0]) strcat(tags, ", "); strcat(tags, "Judge"); }
+                    if (tags[0]) snprintf(ml, sizeof(ml), "%s [%s]", mid, tags);
                     else snprintf(ml, sizeof(ml), "%s", mid);
                     int ic = is_agent ? IC_MODEL_AGENT : (is_sub ? IC_MODEL_SUB : IC_MODEL);
                     CapNodeData *dm = (CapNodeData *)calloc(1, sizeof(CapNodeData));
@@ -4327,6 +4335,7 @@ static void on_cap_tree_rclick(GuiState *g) {
             AppendMenuW(pm, MF_STRING, 1, L"Use for &Agent");
             if (nd.parent[0]) {
                 AppendMenuW(pm, MF_STRING, 2, L"Use for &Sub-agent(s)");
+                AppendMenuW(pm, MF_STRING, 4, L"Use for Approval &Judge");
                 AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(pm, MF_STRING, 3, L"&Remove Model");
             }
@@ -4345,10 +4354,24 @@ static void on_cap_tree_rclick(GuiState *g) {
             AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
             AppendMenuW(pm, MF_STRING, 3, L"&Remove Server");
             break;
-        case CAP_CAT_SKILLS:
+        case CAP_CAT_SKILLS: {
             AppendMenuW(pm, MF_STRING, 1, L"&New Workspace Skill...");
+            HMENU pbm = CreatePopupMenu();
+            AppendMenuW(pbm, MF_STRING, 10, L"Install &All 4 Playbooks (Workspace)");
+            AppendMenuW(pbm, MF_STRING, 11, L"Install All 4 Playbooks (&Global)");
+            AppendMenuW(pbm, MF_SEPARATOR, 0, NULL);
+            size_t pb_count = 0;
+            const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&pb_count);
+            for (size_t i = 0; i < pb_count && i < 16; ++i) {
+                wchar_t *wt = nt_utf8_to_utf16(pbs[i].title);
+                AppendMenuW(pbm, MF_STRING, (UINT_PTR)(20 + i), wt ? wt : L"Playbook");
+                free(wt);
+            }
+            AppendMenuW(pm, MF_POPUP, (UINT_PTR)pbm, L"Install Built-in &Playbooks");
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
             AppendMenuW(pm, MF_STRING, 2, L"&Reload Skills");
             break;
+        }
         case CAP_SKILL:
             AppendMenuW(pm, MF_STRING, 1, L"&Open in Notepad");
             AppendMenuW(pm, MF_STRING, 2, L"&Reload Skills");
@@ -4403,6 +4426,15 @@ static void on_cap_tree_rclick(GuiState *g) {
             refresh_capabilities_tree(g);
             char msg[220];
             snprintf(msg, sizeof(msg), "Sub-agent model: %s / %s", nd.parent, nd.name);
+            append_transcript_line(g, NT_COL_GREEN, msg);
+        } else if (cmd == 4) {
+            snprintf(g->cfg->judge_provider, sizeof(g->cfg->judge_provider), "%s", nd.parent);
+            snprintf(g->cfg->judge_model, sizeof(g->cfg->judge_model), "%s", nd.name);
+            save_global_config_quiet(g);
+            if (g->session) nt_session_sync_base_cfg(g->session);
+            refresh_capabilities_tree(g);
+            char msg[220];
+            snprintf(msg, sizeof(msg), "Approval judge model: %s / %s", nd.parent, nd.name);
             append_transcript_line(g, NT_COL_GREEN, msg);
         } else if (cmd == 3) {
             nt_config_provider_remove_model(g->cfg, nd.parent, nd.name);
@@ -4477,6 +4509,29 @@ static void on_cap_tree_rclick(GuiState *g) {
         } else if (cmd == 2) {
             if (g->session) nt_session_reload_skills(g->session);
             refresh_capabilities_tree(g);
+        } else if (cmd == 10 || cmd == 11 || (cmd >= 20 && cmd < 36)) {
+            int global_scope = (cmd == 11) ? 1 : 0;
+            const char *pb_name = "all";
+            if (cmd >= 20) {
+                size_t pb_count = 0;
+                const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&pb_count);
+                size_t idx = (size_t)(cmd - 20);
+                if (idx < pb_count) pb_name = pbs[idx].name;
+            }
+            int installed = 0;
+            char perr[256] = {0};
+            if (nt_skills_install_playbook(nt_session_cwd(g->session), pb_name, global_scope,
+                                           &installed, perr, sizeof(perr)) == 0) {
+                if (g->session) nt_session_reload_skills(g->session);
+                refresh_capabilities_tree(g);
+                refresh_workspace_tree(g);
+                char msg[160];
+                snprintf(msg, sizeof(msg), "[skills] Installed %d built-in playbook(s) (%s).",
+                         installed, global_scope ? "global" : "workspace");
+                append_transcript_line(g, NT_COL_GREEN, msg);
+            } else {
+                append_transcript_line(g, NT_COL_RED, perr[0] ? perr : "[ERROR] failed to install playbook");
+            }
         }
     } else if (nd.kind == CAP_SKILL) {
         if (cmd == 1) {
@@ -5158,6 +5213,7 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_YOLO, L"&YOLO (auto-approve + /undo)");
     AppendMenuW(m_mode, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_TRUST_CWD, L"&Trust Current Directory");
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_JUDGE, L"Stage-2 LLM Approval &Judge (Confirm)");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_mode, L"&Mode");
 
     HMENU m_view = CreatePopupMenu();
@@ -6165,6 +6221,18 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         sync_mode_ui(g);
                         append_transcript_line(g, NT_COL_GREEN,
                             g->cfg->trust_cwd ? "trust_cwd: enabled" : "trust_cwd: disabled");
+                    }
+                    return 0;
+                case IDM_MODE_JUDGE:
+                    if (!g->is_busy) {
+                        g->cfg->approval_judge = !g->cfg->approval_judge;
+                        save_global_config_quiet(g);
+                        if (g->session) nt_session_sync_base_cfg(g->session);
+                        sync_mode_ui(g);
+                        append_transcript_line(g, g->cfg->approval_judge ? NT_COL_GREEN : NT_COL_DIM,
+                            g->cfg->approval_judge
+                                ? "[judge] Stage-2 LLM Approval Judge enabled (confirm mode; hard-danger calls always ask)."
+                                : "[judge] Stage-2 LLM Approval Judge disabled.");
                     }
                     return 0;
                 case IDM_VIEW_FIND:

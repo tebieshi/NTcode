@@ -21,7 +21,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.5.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.6.0 (i686-nt5.0)"
 
 #ifdef _WIN32
 static volatile LONG g_proxy_only_stop = 0;

@@ -352,3 +352,38 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
     set_reason(reason_out, reason_len, "tool call requires confirmation");
     return NT_DECISION_ASK;
 }
+
+int nt_policy_is_hard_danger(const char *cwd, const char *tool_name, const char *args_json) {
+    if (!tool_name) return 1;
+    yyjson_doc *doc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    int danger = 0;
+
+    if (strcmp(tool_name, "fs_edit") == 0 || strcmp(tool_name, "fs_write") == 0 ||
+        strcmp(tool_name, "screen_capture") == 0) {
+        const char *field = (strcmp(tool_name, "screen_capture") == 0) ? "save_path" : "path";
+        yyjson_val *pv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, field) : NULL;
+        const char *path = yyjson_is_str(pv) ? yyjson_get_str(pv) : "";
+        if (is_danger_path(path, cwd)) danger = 1;
+    } else if (strcmp(tool_name, "proc_exec") == 0) {
+        yyjson_val *cv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "command") : NULL;
+        const char *cmd = yyjson_is_str(cv) ? yyjson_get_str(cv) : "";
+        if (is_danger_command(cmd)) danger = 1;
+    } else if (strcmp(tool_name, "reg_write") == 0) {
+        yyjson_val *kv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "key") : NULL;
+        const char *key = yyjson_is_str(kv) ? yyjson_get_str(kv) : "";
+        char norm[512];
+        normalize_lower_slashes(key, norm, sizeof(norm));
+        if (strstr(norm, "currentcontrolset") || strstr(norm, "\\sam") ||
+            strstr(norm, "\\security") || strstr(norm, "winlogon")) {
+            danger = 1;
+        }
+    } else if (strcmp(tool_name, "subagent_spawn") == 0) {
+        yyjson_val *rv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "role") : NULL;
+        const char *role = (yyjson_is_str(rv) && yyjson_get_str(rv)[0]) ? yyjson_get_str(rv) : "research";
+        if (strcmp(role, "worker") == 0) danger = 1;
+    }
+
+    if (doc) yyjson_doc_free(doc);
+    return danger;
+}

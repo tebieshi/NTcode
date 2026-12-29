@@ -82,6 +82,9 @@ typedef struct NtConfig {
     size_t provider_count;
     char subagent_provider[64];
     char subagent_model[128];
+    int approval_judge;
+    char judge_provider[64];
+    char judge_model[128];
     NtMcpServerConfig *mcp_servers;
     size_t mcp_server_count;
 

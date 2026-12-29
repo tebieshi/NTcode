@@ -624,6 +624,12 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
         copy_str(cfg->subagent_provider, sizeof(cfg->subagent_provider), yyjson_get_str(v));
     if ((v = yyjson_obj_get(root, "subagent_model")) && yyjson_is_str(v))
         copy_str(cfg->subagent_model, sizeof(cfg->subagent_model), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "approval_judge")) && yyjson_is_bool(v))
+        cfg->approval_judge = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "judge_provider")) && yyjson_is_str(v))
+        copy_str(cfg->judge_provider, sizeof(cfg->judge_provider), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "judge_model")) && yyjson_is_str(v))
+        copy_str(cfg->judge_model, sizeof(cfg->judge_model), yyjson_get_str(v));
 
     if ((v = yyjson_obj_get(root, "providers")) && yyjson_is_arr(v)) {
         clear_providers(cfg);
@@ -893,6 +899,7 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         "  \"include_usage\": true,\r\n"
         "  \"prompt_cache_key\": \"auto\",\r\n"
         "  \"approval_mode\": \"confirm\",\r\n"
+        "  \"approval_judge\": false,\r\n"
         "  \"trust_cwd\": false,\r\n"
         "  \"verify_tls\": true,\r\n"
         "  \"tls_proxy_enabled\": false,\r\n"
@@ -1117,6 +1124,13 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     }
     if (cfg->subagent_model[0]) {
         yyjson_mut_obj_add_str(doc, root, "subagent_model", cfg->subagent_model);
+    }
+    yyjson_mut_obj_add_bool(doc, root, "approval_judge", cfg->approval_judge ? true : false);
+    if (cfg->judge_provider[0]) {
+        yyjson_mut_obj_add_str(doc, root, "judge_provider", cfg->judge_provider);
+    }
+    if (cfg->judge_model[0]) {
+        yyjson_mut_obj_add_str(doc, root, "judge_model", cfg->judge_model);
     }
     if (cfg->providers && cfg->provider_count > 0) {
         yyjson_mut_val *pa = yyjson_mut_arr(doc);

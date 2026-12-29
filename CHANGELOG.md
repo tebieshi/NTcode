@@ -2,6 +2,16 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.6.0] - 2026-12-29
+
+### Added
+- **Upgraded Base Operating Prompt (`src/core/agent_loop.c`):** Added concise guidance for stock Win2K/XP missing binaries & `Microsoft.XMLHTTP` fallback, the Job Object / GUI launch rule (use `proc_exec(background=true, is_daemon=true)` or `WScript.Shell.Run` for persistent `.hta`/GUI apps), an explicit **Inspect → Act → Verify** workflow, and `research` subagent / `subagent_wait` vs. `notify_on_done` etiquette.
+- **Stage-2 LLM Approval Judge (`src/core/judge.h/.c`, `src/core/policy.h/.c`):** Optional fail-safe safety evaluator for gray-area `confirm`-mode tool calls. Hard-danger boundaries (`nt_policy_is_hard_danger`: system paths, destructive commands, sensitive Registry keys, `worker` subagents) always escalate directly to human confirmation. Supports global-only `approval_judge`, `judge_provider`, and `judge_model` (falling back to `subagent_model` → active model), **Mode → Stage-2 LLM Approval Judge**, **Capabilities → Model → Use for Approval Judge** (`[Judge]` badge), and `/judge [on|off|status]`.
+- **4 Built-in Legacy Playbooks (`src/core/skills.h/.c`):** Embedded CRLF-ready skills (`win2k-hardening`, `hta-and-scripting`, `sys-diagnostics`, `retro-dev-workflow`), installable into workspace or global skills via **Capabilities → Skills → Install Built-in Playbooks** or `/skills install [all|<name>] [global]`.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.6.0`.
+
 ## [1.5.1] - 2026-12-29
 
 ### Fixed

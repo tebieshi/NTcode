@@ -8,6 +8,7 @@
 
 #include "yyjson.h"
 
+#include "core/judge.h"
 #include "core/policy.h"
 #include "core/skills.h"
 #include "core/store.h"
@@ -21,7 +22,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.5.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.6.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -245,16 +246,16 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "Environment capabilities (OsCaps):\n%s\n\n"
         "Guidelines:\n"
         "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect, com_inspect, com_eval, win32_ui) over cmd.exe one-liners.\n"
-        "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo.\n"
-        "- fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
-        "- Use sys_inspect(kind='services'|'ports'|'processes'|'wmi') to inspect OS state and harden services/registry safely.\n"
-        "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
-        "- When using proc_exec, remember this is stock Windows (do NOT assume PowerShell if has_powershell is false).\n"
+        "- Legacy OS realities: stock Windows 2000/XP may lack timeout.exe, tasklist.exe, taskkill.exe, wmic.exe, reg.exe, sc.exe, and PowerShell (check has_powershell in OsCaps). Native Win2K HTTP stacks lack TLS 1.2/1.3, and stock Win2K often lacks MSXML2.XMLHTTP (fall back to Microsoft.XMLHTTP). Use ping -n <sec+1> 127.0.0.1 >nul or WScript.Sleep for delays.\n"
+        "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo. fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
-        "- For long-running commands, pass proc_exec(background=true, label=..., notify_on_exit=true) to get a task_id immediately; use is_daemon=true for servers/watchers that should stay running without timeout or completion wakeup. Inspect with task_list / task_output / task_stop.\n"
-        "- To delegate focused research or parallel subtasks, use subagent_spawn(prompt=..., role='research'|'worker', label=..., notify_on_done=true), subagent_list, subagent_output, subagent_wait, and subagent_stop. Research subagents run locked in read-only audit mode.\n"
+        "- Job Object / GUI launch rule: foreground proc_exec terminates its Job Object on exit, closing any child windows it started. To launch persistent GUI apps (.hta, notepad.exe) or servers, use proc_exec(background=true, is_daemon=true) or com_eval WScript.Shell.Run.\n"
+        "- Inspect -> Act -> Verify: inspect current state before changing it; run scripts (cscript //nologo or proc_exec) and check exit code and output; re-query Registry/services (reg_query / sys_inspect) after changes; verify live GUI/HTA windows with win32_ui / a11y_tree and a cropped screen_capture(hwnd=...) when layout matters. Never report unmeasured values as observed facts.\n"
+        "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
+        "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Inspect with task_list / task_output / task_stop.\n"
+        "- Subagents: delegate broad read-only surveys to subagent_spawn(role='research', ...) to keep main context focused (research runs locked in audit mode). Set notify_on_done=true only when finishing your turn to be woken later; omit it if calling subagent_wait in the same turn.\n"
         "- If remote MCP tools (mcp_*) are available, use them for up-to-date external docs, code search, or web search.\n"
-        "- Be concise, verify your changes, and avoid destructive actions unless explicitly requested.\n",
+        "- Be concise and avoid destructive actions unless explicitly requested.\n",
         s->caps->os_name,
         s->cwd,
         nt_config_mode_name(s->cfg->approval_mode),
@@ -1438,6 +1439,23 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
             if (dec == NT_DECISION_ASK && allow_turn) {
                 dec = NT_DECISION_ALLOW;
             }
+            if (dec == NT_DECISION_ASK && s->cfg->approval_judge && !s->is_subagent &&
+                !nt_policy_is_hard_danger(s->cwd, names[i], args[i])) {
+                emit_status(s, "Judging tool call...");
+                NtPolicyDecision jdec = NT_DECISION_ASK;
+                char jreason[160] = {0};
+                nt_judge_evaluate(s->cfg, s->caps, s->cwd, prompt, names[i], args[i], reason,
+                                  s->cbs.should_cancel, s->cbs.ctx,
+                                  &jdec, jreason, sizeof(jreason));
+                const char *jlbl = (jdec == NT_DECISION_ALLOW) ? "allow" : (jdec == NT_DECISION_DENY ? "deny" : "ask");
+                NtColor jcol = (jdec == NT_DECISION_ALLOW) ? NT_COL_GREEN : (jdec == NT_DECISION_DENY ? NT_COL_RED : NT_COL_CYAN);
+                char jline[220];
+                snprintf(jline, sizeof(jline), "  [judge -> %s] %s", jlbl, jreason[0] ? jreason : "");
+                emit_println(s, jcol, jline);
+                dec = jdec;
+                if (jreason[0]) snprintf(reason, sizeof(reason), "%s", jreason);
+                emit_status(s, stbuf);
+            }
             if (dec == NT_DECISION_ASK) {
                 if (!interactive || !s->cbs.on_ask_approval) {
                     dec = NT_DECISION_DENY;
@@ -1544,7 +1562,8 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "  /resume [id]           Resume a saved session (default: latest)\n"
             "  /compact               Summarize older turns to shrink context\n"
             "  /mcp [refresh [name]]  List or connect remote hosted MCP servers\n"
-            "  /skills [reload]       List or reload workspace/global agent skills\n"
+            "  /skills [reload|install [all|<name>] [global]]\n"
+            "  /judge [on|off|status] Toggle Stage-2 LLM approval judge (confirm mode)\n"
             "  /tasks                 List background tasks\n"
             "  /subagents             List subagents\n"
             "  /proxy [start [port]|stop|status]\n"
@@ -1672,6 +1691,56 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
         char msg[96];
         snprintf(msg, sizeof(msg), "Reloaded %lu skill(s).", (unsigned long)s->skills.count);
         emit_println(s, NT_COL_GREEN, msg);
+        return 0;
+    }
+    if (strncmp(line, "/skills install", 15) == 0) {
+        const char *rest = line + 15;
+        while (*rest == ' ' || *rest == '\t') ++rest;
+        char target[64] = "all";
+        int global_scope = 0;
+        if (*rest) {
+            const char *sp = strpbrk(rest, " \t");
+            size_t tl = sp ? (size_t)(sp - rest) : strlen(rest);
+            if (tl > 0 && tl < sizeof(target)) {
+                memcpy(target, rest, tl);
+                target[tl] = '\0';
+            }
+            if (sp) {
+                while (*sp == ' ' || *sp == '\t') ++sp;
+                if (nt_stricmp(sp, "global") == 0) global_scope = 1;
+            }
+        }
+        int installed = 0;
+        char perr[256] = {0};
+        if (nt_skills_install_playbook(s->cwd, target, global_scope, &installed, perr, sizeof(perr)) == 0) {
+            nt_session_reload_skills(s);
+            char msg[160];
+            snprintf(msg, sizeof(msg), "Installed %d built-in playbook(s) to %s skills folder.",
+                     installed, global_scope ? "global" : "workspace");
+            emit_println(s, NT_COL_GREEN, msg);
+        } else {
+            emit_println(s, NT_COL_RED, perr[0] ? perr : "Failed to install playbook.");
+        }
+        return 0;
+    }
+    if (strcmp(line, "/judge") == 0 || strncmp(line, "/judge ", 7) == 0) {
+        const char *arg = (strncmp(line, "/judge ", 7) == 0) ? (line + 7) : "status";
+        while (*arg == ' ' || *arg == '\t') ++arg;
+        if (nt_stricmp(arg, "on") == 0) {
+            s->cfg->approval_judge = 1;
+            nt_session_sync_base_cfg(s);
+        } else if (nt_stricmp(arg, "off") == 0) {
+            s->cfg->approval_judge = 0;
+            nt_session_sync_base_cfg(s);
+        }
+        char jp[64] = {0}, jm[128] = {0};
+        nt_judge_resolve_model(s->cfg, jp, sizeof(jp), jm, sizeof(jm));
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "Stage-2 LLM Approval Judge: %s (model=%s%s%s; hard-danger calls always ask)",
+                 s->cfg->approval_judge ? "ON" : "OFF",
+                 jp[0] ? jp : "", jp[0] ? "/" : "", jm[0] ? jm : s->cfg->model);
+        emit_println(s, s->cfg->approval_judge ? NT_COL_GREEN : NT_COL_DIM, msg);
         return 0;
     }
     if (strcmp(line, "/tasks") == 0) {

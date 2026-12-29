@@ -26,6 +26,9 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
                                  char *reason_out,
                                  size_t reason_len);
 
+/* Returns 1 if the call crosses a hard danger boundary that Stage-2 LLM Judge must never auto-approve. */
+int nt_policy_is_hard_danger(const char *cwd, const char *tool_name, const char *args_json);
+
 #ifdef __cplusplus
 }
 #endif
