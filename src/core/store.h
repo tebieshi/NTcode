@@ -27,6 +27,16 @@ void nt_store_close(NtStore *s);
 int nt_store_create_session(NtStore *s, const char *session_id, const char *model,
                             const char *cwd, char *errbuf, size_t errlen);
 
+/* Reuse the most recent unused blank session (0 messages and 0 mutations) and prune any
+ * older duplicate blank rows; otherwise create a new session with candidate_id.
+ * Writes the active session ID into active_id_out. */
+int nt_store_reuse_or_create_session(NtStore *s, const char *candidate_id, const char *model,
+                                     const char *cwd, char *active_id_out, size_t active_id_len,
+                                     char *errbuf, size_t errlen);
+
+/* Delete session_id if and only if it has 0 messages and 0 mutations. */
+int nt_store_delete_session_if_empty(NtStore *s, const char *session_id);
+
 typedef struct NtSessionSummary {
     char id[48];
     char model[128];

@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.2.4] - 2026-12-28
+
+### Fixed
+- **Blank 0-message session accumulation:** Opening NTcode fresh, switching workspaces, or clicking **New Session** now reuses the most recent unused blank session (0 messages and 0 mutations) and refreshes its model/CWD/timestamp instead of inserting a new empty row into `.ntcode\ntcode.db`.
+- **Automatic cleanup of duplicate empty sessions:** Older duplicate 0-message/0-mutation rows are pruned automatically when reusing a blank session, and an unused current session is deleted when switching workspaces (`/cd` / Open Workspace) or resuming another session. Sessions with recorded mutations are always preserved.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.2.4`.
+
 ## [1.2.3] - 2026-12-28
 
 ### Fixed

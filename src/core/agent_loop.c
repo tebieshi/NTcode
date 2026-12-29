@@ -21,7 +21,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.2.3 (i686-nt5.0)"
+#define AGENT_VERSION "1.2.4 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -422,7 +422,10 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     char dberr[256] = {0};
     s->store = nt_store_open(cfg->db_path, dberr, sizeof(dberr));
     if (s->store) {
-        nt_store_create_session(s->store, s->session_id, cfg->model, s->cwd, NULL, 0);
+        char cand_id[48];
+        snprintf(cand_id, sizeof(cand_id), "%s", s->session_id);
+        nt_store_reuse_or_create_session(s->store, cand_id, cfg->model, s->cwd,
+                                         s->session_id, sizeof(s->session_id), NULL, 0);
     } else if (dberr[0]) {
         char warn[300];
         snprintf(warn, sizeof(warn), "[warn] SQLite store disabled: %s", dberr);
@@ -592,6 +595,7 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
 
     /* Rebind SQLite store to the new workspace's .ntcode\ntcode.db. */
     if (s->store) {
+        nt_store_delete_session_if_empty(s->store, s->session_id);
         nt_store_close(s->store);
         s->store = NULL;
     }
@@ -602,7 +606,10 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
     char dberr[256] = {0};
     s->store = nt_store_open(s->cfg->db_path, dberr, sizeof(dberr));
     if (s->store) {
-        nt_store_create_session(s->store, s->session_id, s->cfg->model, s->cwd, NULL, 0);
+        char cand_id[48];
+        snprintf(cand_id, sizeof(cand_id), "%s", s->session_id);
+        nt_store_reuse_or_create_session(s->store, cand_id, s->cfg->model, s->cwd,
+                                         s->session_id, sizeof(s->session_id), NULL, 0);
     } else if (dberr[0]) {
         char warn[300];
         snprintf(warn, sizeof(warn), "[warn] SQLite store disabled: %s", dberr);
@@ -712,11 +719,14 @@ static size_t calc_history_bytes(const NtChatHistory *h, size_t from_idx) {
 
 int nt_session_new(NtAgentSession *s) {
     if (!s) return -1;
-    make_session_id(s->session_id);
+    char cand_id[48];
+    make_session_id(cand_id);
+    snprintf(s->session_id, sizeof(s->session_id), "%s", cand_id);
     s->user_turn = 0;
     memset(&s->total_usage, 0, sizeof(s->total_usage));
     if (s->store) {
-        nt_store_create_session(s->store, s->session_id, s->cfg->model, s->cwd, NULL, 0);
+        nt_store_reuse_or_create_session(s->store, cand_id, s->cfg->model, s->cwd,
+                                         s->session_id, sizeof(s->session_id), NULL, 0);
     }
     nt_history_clear(&s->hist);
     add_system_prompt(s);
@@ -762,6 +772,9 @@ int nt_session_resume(NtAgentSession *s, const char *session_id, char *errbuf, s
     }
     nt_history_free(&loaded);
 
+    if (s->session_id[0] && strcmp(s->session_id, resolved) != 0) {
+        nt_store_delete_session_if_empty(s->store, s->session_id);
+    }
     snprintf(s->session_id, sizeof(s->session_id), "%s", resolved);
     s->user_turn = max_turn;
 

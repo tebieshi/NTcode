@@ -1030,6 +1030,84 @@ static int test_policy_mcp(void) {
     return 0;
 }
 
+static int test_store_reuse_blank_session(void) {
+    char err[128] = {0};
+    NtStore *st = nt_store_open(":memory:", err, sizeof(err));
+    CHECK(st != NULL, err);
+
+    char active[48] = {0};
+    CHECK(nt_store_reuse_or_create_session(st, "blank_1", "m1", "C:\\ws1", active, sizeof(active), err, sizeof(err)) == 0,
+          "create blank_1");
+    CHECK(strcmp(active, "blank_1") == 0, "active == blank_1");
+
+    NtSessionSummary *list = NULL;
+    size_t scount = 0;
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 1, "count == 1 after blank_1");
+    free(list);
+
+    /* Re-opening while blank_1 is unused must reuse blank_1 and refresh model/cwd. */
+    CHECK(nt_store_reuse_or_create_session(st, "blank_2", "m2", "C:\\ws2", active, sizeof(active), err, sizeof(err)) == 0,
+          "reuse blank_1");
+    CHECK(strcmp(active, "blank_1") == 0, "reused blank_1");
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 1, "count still 1");
+    CHECK(strcmp(list[0].model, "m2") == 0 && strcmp(list[0].cwd, "C:\\ws2") == 0, "metadata updated on reuse");
+    free(list);
+
+    /* Once blank_1 has a message, next open creates blank_3. */
+    CHECK(nt_store_log_message(st, "blank_1", 1, "user", "hi", NULL) == 0, "log msg to blank_1");
+    CHECK(nt_store_reuse_or_create_session(st, "blank_3", "m2", "C:\\ws2", active, sizeof(active), err, sizeof(err)) == 0,
+          "create blank_3");
+    CHECK(strcmp(active, "blank_3") == 0, "active == blank_3");
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 2, "count == 2");
+    free(list);
+
+    /* Re-opening while blank_3 is unused reuses blank_3. */
+    CHECK(nt_store_reuse_or_create_session(st, "blank_4", "m2", "C:\\ws2", active, sizeof(active), err, sizeof(err)) == 0,
+          "reuse blank_3");
+    CHECK(strcmp(active, "blank_3") == 0, "reused blank_3");
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 2, "count still 2");
+    free(list);
+
+    /* Extra legacy blank rows must be pruned, leaving blank_1 + 1 reused blank. */
+    CHECK(nt_store_create_session(st, "legacy_blank_a", "old", "C:\\ws2", err, sizeof(err)) == 0, "legacy_blank_a");
+    CHECK(nt_store_create_session(st, "legacy_blank_b", "old", "C:\\ws2", err, sizeof(err)) == 0, "legacy_blank_b");
+    CHECK(nt_store_reuse_or_create_session(st, "blank_5", "m3", "C:\\ws2", active, sizeof(active), err, sizeof(err)) == 0,
+          "reuse & prune legacy blanks");
+    CHECK(strcmp(active, "blank_1") != 0, "did not reuse non-empty blank_1");
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 2, "pruned duplicate blanks");
+    free(list);
+
+    char reused_blank[48];
+    snprintf(reused_blank, sizeof(reused_blank), "%s", active);
+
+    /* Session with 0 messages but >= 1 mutation must NOT be deleted or reused as blank. */
+    CHECK(nt_store_create_session(st, "mut_only", "m3", "C:\\ws2", err, sizeof(err)) == 0, "create mut_only");
+    CHECK(nt_store_record_file_mutation(st, "mut_only", 1, 1, "fs_write", "C:\\ws2\\a.txt",
+                                        0, NULL, 0, "hi", 2, NULL) == 0, "record mut_only mutation");
+    CHECK(nt_store_delete_session_if_empty(st, "mut_only") == 0, "delete_if_empty call ok");
+    CHECK(nt_store_reuse_or_create_session(st, "blank_6", "m3", "C:\\ws2", active, sizeof(active), err, sizeof(err)) == 0,
+          "reuse skips mut_only");
+    CHECK(strcmp(active, reused_blank) == 0, "reused actual blank, not mut_only");
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 3, "mut_only preserved (count == 3)");
+    free(list);
+
+    /* delete_if_empty removes the blank session, preserves non-empty blank_1 and mut_only. */
+    CHECK(nt_store_delete_session_if_empty(st, reused_blank) == 0, "delete blank");
+    CHECK(nt_store_delete_session_if_empty(st, "blank_1") == 0, "noop delete non-empty blank_1");
+    CHECK(nt_store_list_sessions(st, &list, &scount, 10) == 0 && scount == 2, "count == 2 after delete_if_empty");
+    int has_b1 = 0, has_mu = 0;
+    for (size_t i = 0; i < scount; ++i) {
+        if (strcmp(list[i].id, "blank_1") == 0) has_b1 = 1;
+        if (strcmp(list[i].id, "mut_only") == 0) has_mu = 1;
+    }
+    CHECK(has_b1 && has_mu, "blank_1 and mut_only intact");
+    free(list);
+
+    nt_store_close(st);
+    printf("[PASS] store_reuse_blank_session\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1055,8 +1133,9 @@ int main(void) {
     fails += test_mcp_jsonrpc_and_sse();
     fails += test_mcp_tools_merge_and_call();
     fails += test_policy_mcp();
+    fails += test_store_reuse_blank_session();
     if (fails == 0) {
-        printf("All 23 v1.2.0 host tests PASSED.\n");
+        printf("All 24 v1.2.4 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

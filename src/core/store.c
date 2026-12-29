@@ -124,6 +124,93 @@ int nt_store_create_session(NtStore *s, const char *session_id, const char *mode
     return 0;
 }
 
+int nt_store_reuse_or_create_session(NtStore *s, const char *candidate_id, const char *model,
+                                     const char *cwd, char *active_id_out, size_t active_id_len,
+                                     char *errbuf, size_t errlen) {
+    if (!s || !s->db || !candidate_id || !candidate_id[0] || !active_id_out || active_id_len == 0) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid session arguments");
+        return -1;
+    }
+
+    char cand_copy[48];
+    snprintf(cand_copy, sizeof(cand_copy), "%s", candidate_id);
+
+    const char *find_sql =
+        "SELECT s.id FROM sessions s "
+        "WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id) "
+        "  AND NOT EXISTS (SELECT 1 FROM mutations mu WHERE mu.session_id = s.id) "
+        "ORDER BY s.created_at DESC, s.rowid DESC "
+        "LIMIT 1;";
+
+    char reused_id[48] = {0};
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(s->db, find_sql, -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *id = sqlite3_column_text(st, 0);
+            if (id && id[0]) {
+                snprintf(reused_id, sizeof(reused_id), "%s", (const char *)id);
+            }
+        }
+        sqlite3_finalize(st);
+    }
+
+    if (reused_id[0]) {
+        const char *upd_sql =
+            "UPDATE sessions SET model = ?, cwd = ?, created_at = ? WHERE id = ?;";
+        st = NULL;
+        if (sqlite3_prepare_v2(s->db, upd_sql, -1, &st, NULL) != SQLITE_OK) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "sqlite prepare update session: %s", sqlite3_errmsg(s->db));
+            return -1;
+        }
+        sqlite3_bind_text(st, 1, model ? model : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, cwd ? cwd : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)now_epoch());
+        sqlite3_bind_text(st, 4, reused_id, -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "sqlite update session: %s", sqlite3_errmsg(s->db));
+            return -1;
+        }
+
+        const char *prune_sql =
+            "DELETE FROM sessions "
+            "WHERE id != ? "
+            "  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id) "
+            "  AND NOT EXISTS (SELECT 1 FROM mutations mu WHERE mu.session_id = sessions.id);";
+        st = NULL;
+        if (sqlite3_prepare_v2(s->db, prune_sql, -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, reused_id, -1, SQLITE_TRANSIENT);
+            sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+
+        snprintf(active_id_out, active_id_len, "%s", reused_id);
+        return 0;
+    }
+
+    if (nt_store_create_session(s, cand_copy, model, cwd, errbuf, errlen) != 0) {
+        return -1;
+    }
+    snprintf(active_id_out, active_id_len, "%s", cand_copy);
+    return 0;
+}
+
+int nt_store_delete_session_if_empty(NtStore *s, const char *session_id) {
+    if (!s || !s->db || !session_id || !session_id[0]) return -1;
+    const char *sql =
+        "DELETE FROM sessions "
+        "WHERE id = ? "
+        "  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id) "
+        "  AND NOT EXISTS (SELECT 1 FROM mutations mu WHERE mu.session_id = sessions.id);";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return (rc == SQLITE_DONE) ? 0 : -1;
+}
+
 int nt_store_log_message_ex(NtStore *s, const char *session_id, int turn_id,
                             const char *role, const char *content,
                             const char *reasoning_content,
