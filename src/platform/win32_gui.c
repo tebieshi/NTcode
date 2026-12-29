@@ -163,6 +163,7 @@ enum {
     IDM_TOOLS_CAPS,
     IDM_TOOLS_REFRESH,
     IDM_TOOLS_ACTIVITY,
+    IDM_TOOLS_TLS_PROXY,
 
     IDM_HELP_COMMANDS,
     IDM_HELP_ABOUT,
@@ -191,6 +192,8 @@ enum {
     ID_SET_MCP_TIMEOUT,
     ID_SET_LLM_TIMEOUT,
     ID_SET_VERIFY_TLS,
+    ID_SET_PROXY_EN,
+    ID_SET_PROXY_PORT,
     ID_SET_REASON_HIST,
     ID_SET_CACHE_KEY,
     ID_SET_THEME,
@@ -311,6 +314,8 @@ typedef struct SettingsState {
     HWND h_mcp_timeout;
     HWND h_llm_timeout;
     HWND h_verify_tls;
+    HWND h_proxy_en;
+    HWND h_proxy_port;
     HWND h_theme;
     HWND h_global_path;
     HWND h_ws_path;
@@ -1363,21 +1368,26 @@ static void update_status_bar(GuiState *g) {
     if (g->session) nt_session_bg_running_counts(g->session, &nt, &ns);
     g->last_bg_tasks = nt;
     g->last_bg_subs = ns;
-    char bgbuf[48] = {0};
+    char bgbuf[64] = {0};
     if (nt > 0 && ns > 0) snprintf(bgbuf, sizeof(bgbuf), " | BG: %d task, %d sub", nt, ns);
     else if (nt > 0) snprintf(bgbuf, sizeof(bgbuf), " | BG: %d task%s", nt, nt == 1 ? "" : "s");
     else if (ns > 0) snprintf(bgbuf, sizeof(bgbuf), " | BG: %d sub%s", ns, ns == 1 ? "" : "s");
+    int prun = 0;
+    uint16_t pport = 0;
+    if (g->session) nt_session_proxy_status(g->session, &prun, &pport, NULL, NULL);
+    char pxbuf[32] = {0};
+    if (prun) snprintf(pxbuf, sizeof(pxbuf), " | TLS:%u", (unsigned)pport);
 
     if (g->last_total_usage.has_usage) {
-        snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)%s",
+        snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)%s%s",
                  g->status_text[0] ? g->status_text : "Ready",
                  (unsigned long)g->last_total_usage.total_tokens,
                  (unsigned long)g->last_total_usage.cached_tokens,
-                 bgbuf);
+                 bgbuf, pxbuf);
     } else {
-        snprintf(part3, sizeof(part3), "%s%s",
+        snprintf(part3, sizeof(part3), "%s%s%s",
                  g->status_text[0] ? g->status_text : "Ready",
-                 bgbuf);
+                 bgbuf, pxbuf);
     }
 
     const char *parts[4] = { part0, part1, part2, part3 };
@@ -1423,6 +1433,10 @@ static void sync_mode_ui(GuiState *g) {
                       MF_BYCOMMAND | (g->show_activity ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(g->hmenu, IDM_TOOLS_ACTIVITY,
                       MF_BYCOMMAND | (g->show_activity ? MF_CHECKED : MF_UNCHECKED));
+        int prun = 0;
+        if (g->session) nt_session_proxy_status(g->session, &prun, NULL, NULL, NULL);
+        CheckMenuItem(g->hmenu, IDM_TOOLS_TLS_PROXY,
+                      MF_BYCOMMAND | (prun ? MF_CHECKED : MF_UNCHECKED));
     }
     update_title(g);
     update_status_bar(g);
@@ -2336,6 +2350,7 @@ static void settings_apply_to_cfg(SettingsState *ss) {
     char *ck = get_window_utf8(ss->h_cache_key);
     char *mcpt = get_window_utf8(ss->h_mcp_timeout);
     char *llmt = get_window_utf8(ss->h_llm_timeout);
+    char *pxp = get_window_utf8(ss->h_proxy_port);
 
     if (bu) { snprintf(ss->cfg->base_url, sizeof(ss->cfg->base_url), "%s", bu); free(bu); }
     if (ak) {
@@ -2404,6 +2419,18 @@ static void settings_apply_to_cfg(SettingsState *ss) {
         free(llmt);
     }
     ss->cfg->verify_tls = (SendMessageW(ss->h_verify_tls, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_proxy_en) {
+        ss->cfg->tls_proxy_enabled = (SendMessageW(ss->h_proxy_en, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
+    if (pxp) {
+        if (pxp[0]) {
+            int pv = atoi(pxp);
+            if (pv < 1024) pv = 1024;
+            if (pv > 65535) pv = 65535;
+            ss->cfg->tls_proxy_port = (uint16_t)pv;
+        }
+        free(pxp);
+    }
     if (ss->h_theme) {
         int ts = (int)SendMessageW(ss->h_theme, CB_GETCURSEL, 0, 0);
         if (ts == 1) ss->cfg->ui_theme = NT_THEME_CRT_GREEN;
@@ -2494,7 +2521,7 @@ static void show_settings_dialog(GuiState *g) {
 
     DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD dlg_ex = WS_EX_DLGMODALFRAME;
-    RECT wr = { 0, 0, 472, 352 };
+    RECT wr = { 0, 0, 472, 380 };
     AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
     int win_w = wr.right - wr.left;
     int win_h = wr.bottom - wr.top;
@@ -2510,7 +2537,7 @@ static void show_settings_dialog(GuiState *g) {
 
     ss.h_tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
-                               10, 10, 452, 294, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
+                               10, 10, 452, 322, dlg, (HMENU)(intptr_t)ID_SET_TAB, g->hinst, NULL);
     SendMessageW(ss.h_tab, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     TCITEMW tci;
@@ -2523,7 +2550,7 @@ static void show_settings_dialog(GuiState *g) {
     tci.pszText = L"Appearance";
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 2, (LPARAM)&tci);
 
-    RECT trc = { 10, 10, 462, 304 };
+    RECT trc = { 10, 10, 462, 332 };
     SendMessageW(ss.h_tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
     int pw = trc.right - trc.left;
     int ph = trc.bottom - trc.top;
@@ -2665,7 +2692,7 @@ static void show_settings_dialog(GuiState *g) {
 
     HWND hg2 = CreateWindowExW(0, L"BUTTON", L"Network Timeouts && TLS (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 150, pw - 12, 108, p1, NULL, g->hinst, NULL);
+                               6, 150, pw - 12, 136, p1, NULL, g->hinst, NULL);
     SendMessageW(hg2, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     hl = CreateWindowExW(0, L"STATIC", L"MCP timeout (sec):", WS_CHILD | WS_VISIBLE,
@@ -2701,6 +2728,24 @@ static void show_settings_dialog(GuiState *g) {
                                       16, 228, pw - 32, 20, p1, (HMENU)(intptr_t)ID_SET_VERIFY_TLS, g->hinst, NULL);
     SendMessageW(ss.h_verify_tls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_verify_tls, BM_SETCHECK, g->cfg->verify_tls ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_proxy_en = CreateWindowExW(0, L"BUTTON", L"TLS 1.3 Proxy Bridge on 127.0.0.1:",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                    16, 256, 224, 20, p1, (HMENU)(intptr_t)ID_SET_PROXY_EN, g->hinst, NULL);
+    SendMessageW(ss.h_proxy_en, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_proxy_en, BM_SETCHECK, g->cfg->tls_proxy_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_proxy_port = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+                                      244, 255, 62, 22, p1, (HMENU)(intptr_t)ID_SET_PROXY_PORT, g->hinst, NULL);
+    SendMessageW(ss.h_proxy_port, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    snprintf(numbuf, sizeof(numbuf), "%u",
+             (unsigned)(g->cfg->tls_proxy_port >= 1024u ? g->cfg->tls_proxy_port : NT_PROXY_DEFAULT_PORT));
+    set_window_utf8(ss.h_proxy_port, numbuf);
+
+    hl = CreateWindowExW(0, L"STATIC", L"(1024-65535)", WS_CHILD | WS_VISIBLE,
+                         312, 258, pw - 324, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     /* --- Tab 2: Appearance & Paths --- */
     HWND p2 = ss.h_page[2];
@@ -2751,17 +2796,17 @@ static void show_settings_dialog(GuiState *g) {
     /* --- Bottom buttons --- */
     HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Global Config",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                   10, 314, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
+                                   10, 342, 142, 26, dlg, (HMENU)(intptr_t)ID_SET_SAVE, g->hinst, NULL);
     SendMessageW(hb_save, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_ok = CreateWindowExW(0, L"BUTTON", L"&OK",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                 294, 314, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
+                                 294, 342, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_OK, g->hinst, NULL);
     SendMessageW(hb_ok, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hb_cancel = CreateWindowExW(0, L"BUTTON", L"&Cancel",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     382, 314, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
+                                     382, 342, 80, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
     SendMessageW(hb_cancel, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     settings_select_tab(&ss, 0);
@@ -2803,7 +2848,21 @@ static void show_settings_dialog(GuiState *g) {
     DestroyWindow(dlg);
 
     if (ss.ok_pressed) {
-        if (g->session) nt_session_sync_base_cfg(g->session);
+        if (g->session) {
+            nt_session_sync_base_cfg(g->session);
+            if (g->cfg->tls_proxy_enabled) {
+                char perr[256] = {0};
+                if (nt_session_proxy_start(g->session, g->cfg->tls_proxy_port, perr, sizeof(perr)) != 0) {
+                    wchar_t *we = nt_utf8_to_utf16(perr[0] ? perr : "Failed to start TLS proxy.");
+                    MessageBoxW(g->hwnd, we ? we : L"Proxy failed.", L"NTcode TLS Proxy", MB_OK | MB_ICONWARNING);
+                    free(we);
+                    g->cfg->tls_proxy_enabled = 0;
+                }
+            } else {
+                nt_session_proxy_stop(g->session);
+            }
+            nt_session_proxy_sync_options(g->session);
+        }
         if (g->cfg->ui_theme != prev_theme) {
             apply_transcript_theme(g);
         }
@@ -5116,6 +5175,7 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_UNDO, L"&Undo Last Turn");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_INSPECTOR, L"Undo / &Mutations Inspector...");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_ACTIVITY, L"Tasks && Su&bagents Panel");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_TLS_PROXY, L"TLS 1.3 &Proxy Bridge (127.0.0.1)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_COMPACT, L"C&ompact Conversation (/compact)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CLEAR, L"&Clear Conversation");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_THINKING, L"Show &Thinking Tokens");
@@ -5962,6 +6022,32 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case IDM_VIEW_ACTIVITY:
                 case IDM_TOOLS_ACTIVITY:
                     toggle_activity_panel(g);
+                    return 0;
+                case IDM_TOOLS_TLS_PROXY:
+                    if (g->session) {
+                        int prun = 0;
+                        nt_session_proxy_status(g->session, &prun, NULL, NULL, NULL);
+                        if (prun) {
+                            nt_session_proxy_stop(g->session);
+                            append_transcript_line(g, NT_COL_CYAN, "[proxy] Stopped TLS 1.3 Proxy Bridge.");
+                        } else {
+                            uint16_t port = g->cfg->tls_proxy_port >= 1024u ? g->cfg->tls_proxy_port : (uint16_t)NT_PROXY_DEFAULT_PORT;
+                            char perr[256] = {0};
+                            if (nt_session_proxy_start(g->session, port, perr, sizeof(perr)) == 0) {
+                                char pmsg[220];
+                                snprintf(pmsg, sizeof(pmsg),
+                                         "[proxy] TLS 1.3 Proxy Bridge listening on http://127.0.0.1:%u/ "
+                                         "(usage: http://127.0.0.1:%u/https://example.com/)",
+                                         (unsigned)port, (unsigned)port);
+                                append_transcript_line(g, NT_COL_GREEN, pmsg);
+                            } else {
+                                char pmsg[320];
+                                snprintf(pmsg, sizeof(pmsg), "[proxy] Failed: %s", perr[0] ? perr : "port in use");
+                                append_transcript_line(g, NT_COL_RED, pmsg);
+                            }
+                        }
+                        sync_mode_ui(g);
+                    }
                     return 0;
                 case ID_BTN_UNDO:
                 case IDM_TOOLS_UNDO:

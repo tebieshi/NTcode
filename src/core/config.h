@@ -63,6 +63,8 @@ typedef struct NtConfig {
     uint32_t timeout_ms;
     uint32_t mcp_timeout_ms;
     int verify_tls;
+    int tls_proxy_enabled;
+    uint16_t tls_proxy_port;
     int max_turns;
     int max_subagents;
 

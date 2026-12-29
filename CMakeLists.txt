@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.4.1 LANGUAGES C CXX)
+project(ntcode VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -83,6 +83,7 @@ add_executable(ntcode
     src/platform/install_helper.cpp
     assets/ntcode.rc
     src/net/tls_sock.c
+    src/net/tls_proxy.c
     src/net/http_sse.c
     src/net/llm_client.c
     src/net/mcp_client.c

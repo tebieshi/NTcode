@@ -15,7 +15,7 @@ typedef struct NtUrl {
     int is_tls;
     char host[256];
     uint16_t port;
-    char path[512];
+    char path[1024];
 } NtUrl;
 
 /* Parse http:// or https:// URL into host, port, and path. Returns 0 on success. */

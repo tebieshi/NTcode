@@ -2,6 +2,16 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.5.0] - 2026-12-29
+
+### Added
+- **Local Modern-TLS 1.3 Proxy Bridge — Phase 1 (`src/net/tls_proxy.h/.c`):** Added a safe loopback-only (`127.0.0.1:<port>`, default `8088`, zero cert-store or Registry changes) HTTP→TLS 1.3 gateway powered by `mbedTLS 3.6.3`. Supports path-prefix (`/https://host/path`), `X-NTcode-Target` header (origin + path joining), forward-proxy absolute URIs, built-in `/_ntcode/status` JSON health endpoint, CORS headers (`Access-Control-Allow-Origin: *`), `X-NTcode-TLS-Protocol` / `X-NTcode-TLS-Cipher` response headers, self-loop blocking, hop-by-hop header stripping, `Accept-Encoding: identity` for legacy clients, and a 8-worker concurrency cap.
+- **CLI, Slash Command, GUI & Global Config:** Added `--tls-proxy [port]`, `--proxy-only [port]`, `/proxy [start [port]|stop|status]`, **Tools → TLS 1.3 Proxy Bridge (127.0.0.1)** menu toggle, live `TLS:<port>` status-bar badge, and global-only `tls_proxy_enabled` / `tls_proxy_port` controls in **Settings → Agent**.
+- **HTTP Parser Polish (`src/net/http_sse.c`, `src/net/tls_sock.h`):** Added `HEAD` / `204` / `304` bodyless-response completion so proxied `HEAD` and `204` requests never hang, and bumped `NtUrl.path` from `512` to `1024` bytes.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.5.0`.
+
 ## [1.4.1] - 2026-12-29
 
 ### Fixed

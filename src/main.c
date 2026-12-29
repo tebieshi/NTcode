@@ -13,6 +13,7 @@
 #include "applets/applets.h"
 #include "core/agent_loop.h"
 #include "core/config.h"
+#include "net/tls_proxy.h"
 #include "net/tls_sock.h"
 #include "platform/install_helper.h"
 #include "platform/os_caps.h"
@@ -20,7 +21,16 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.4.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.5.0 (i686-nt5.0)"
+
+#ifdef _WIN32
+static volatile LONG g_proxy_only_stop = 0;
+static BOOL WINAPI proxy_only_ctrl_handler(DWORD ctrl_type) {
+    (void)ctrl_type;
+    InterlockedExchange(&g_proxy_only_stop, 1);
+    return TRUE;
+}
+#endif
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -48,6 +58,8 @@ static void print_usage(FILE *out) {
             "  --trust-cwd                Auto-allow edits inside current directory\n"
             "  --plain                    Disable Win32 console colors\n"
             "  --keep-console             Keep console attached when using --gui\n"
+            "  --tls-proxy [port]         Enable loopback HTTP->TLS 1.3 proxy (default 8088)\n"
+            "  --proxy-only [port]        Run standalone loopback TLS 1.3 proxy until Ctrl+C\n"
             "  --no-verify-tls            Disable TLS certificate verification\n\n"
             "Environment variables (override config file):\n"
             "  NTCODE_BASE_URL, NTCODE_API_KEY, OPENAI_API_KEY (fallback),\n"
@@ -499,6 +511,9 @@ int main(int argc, char **argv) {
     int cli_gui = 0;
     int cli_keep_console = 0;
     int cli_setup = 0;
+    int cli_proxy = -1;
+    int cli_proxy_only = 0;
+    uint16_t cli_proxy_port = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
@@ -538,6 +553,18 @@ int main(int argc, char **argv) {
             cli_keep_console = 1;
         } else if (strcmp(argv[i], "--no-verify-tls") == 0) {
             cli_verify_tls = 0;
+        } else if (strcmp(argv[i], "--tls-proxy") == 0 || strcmp(argv[i], "--proxy-only") == 0) {
+            int is_only = (strcmp(argv[i], "--proxy-only") == 0);
+            cli_proxy = 1;
+            if (is_only) cli_proxy_only = 1;
+            if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') {
+                int pv = atoi(argv[++i]);
+                if (pv >= 1024 && pv <= 65535) cli_proxy_port = (uint16_t)pv;
+                else {
+                    fprintf(stderr, "Invalid proxy port: %d (must be 1024-65535)\n", pv);
+                    return 2;
+                }
+            }
         } else {
             fprintf(stderr, "Unknown argument: %s\n\n", argv[i]);
             print_usage(stderr);
@@ -586,6 +613,37 @@ int main(int argc, char **argv) {
     if (cli_trust_cwd >= 0)  cfg.trust_cwd = cli_trust_cwd;
     if (cli_plain >= 0)      cfg.plain_ui = cli_plain;
     if (cli_verify_tls >= 0) cfg.verify_tls = cli_verify_tls;
+    if (cli_proxy > 0)       cfg.tls_proxy_enabled = 1;
+    if (cli_proxy_port >= 1024u) cfg.tls_proxy_port = cli_proxy_port;
+
+    if (cli_proxy_only) {
+        uint16_t port = cfg.tls_proxy_port >= 1024u ? cfg.tls_proxy_port : (uint16_t)NT_PROXY_DEFAULT_PORT;
+        char perr[256] = {0};
+        NtTlsProxy *px = nt_tls_proxy_start(port, cfg.timeout_ms, cfg.verify_tls, perr, sizeof(perr));
+        if (!px) {
+            fprintf(stderr, "[ERROR] TLS 1.3 proxy failed: %s\n", perr[0] ? perr : "unknown error");
+            nt_net_cleanup();
+            nt_config_free(&cfg);
+            return 1;
+        }
+        printf("NTcode %s — Loopback TLS 1.3 Proxy Bridge\n", NTCODE_VERSION);
+        printf("Listening: http://127.0.0.1:%u/ (verify_tls=%d)\n", (unsigned)port, cfg.verify_tls);
+        printf("Usage:     http://127.0.0.1:%u/https://example.com/path\n", (unsigned)port);
+        printf("           or header X-NTcode-Target: https://example.com/path\n");
+        printf("Status:    http://127.0.0.1:%u/_ntcode/status\n", (unsigned)port);
+        printf("Press Ctrl+C to stop.\n");
+        fflush(stdout);
+#ifdef _WIN32
+        SetConsoleCtrlHandler(proxy_only_ctrl_handler, TRUE);
+        while (InterlockedCompareExchange(&g_proxy_only_stop, 0, 0) == 0) {
+            Sleep(200);
+        }
+#endif
+        nt_tls_proxy_stop(px);
+        nt_net_cleanup();
+        nt_config_free(&cfg);
+        return 0;
+    }
 
     NtOsCaps caps;
     nt_os_caps_probe(&caps);

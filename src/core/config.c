@@ -38,6 +38,8 @@ void nt_config_init(NtConfig *cfg) {
     cfg->timeout_ms = 120000;
     cfg->mcp_timeout_ms = 60000;
     cfg->verify_tls = 1;
+    cfg->tls_proxy_enabled = 0;
+    cfg->tls_proxy_port = 8088;
     cfg->max_turns = 25;
     cfg->max_subagents = 2;
     cfg->approval_mode = NT_APPROVAL_CONFIRM;
@@ -583,6 +585,12 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
     }
     if ((v = yyjson_obj_get(root, "verify_tls")) && yyjson_is_bool(v))
         cfg->verify_tls = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "tls_proxy_enabled")) && yyjson_is_bool(v))
+        cfg->tls_proxy_enabled = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "tls_proxy_port")) && yyjson_is_uint(v)) {
+        uint64_t pp = yyjson_get_uint(v);
+        if (pp >= 1024u && pp <= 65535u) cfg->tls_proxy_port = (uint16_t)pp;
+    }
     if ((v = yyjson_obj_get(root, "max_turns")) && yyjson_is_int(v)) {
         int mt = (int)yyjson_get_int(v);
         if (mt > 0 && mt <= 500) cfg->max_turns = mt;
@@ -887,6 +895,8 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         "  \"approval_mode\": \"confirm\",\r\n"
         "  \"trust_cwd\": false,\r\n"
         "  \"verify_tls\": true,\r\n"
+        "  \"tls_proxy_enabled\": false,\r\n"
+        "  \"tls_proxy_port\": 8088,\r\n"
         "  \"timeout_ms\": 120000,\r\n"
         "  \"mcp_timeout_ms\": 60000,\r\n"
         "  \"max_turns\": 25,\r\n"
@@ -1074,6 +1084,8 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_obj_add_str(doc, root, "ui_theme", nt_config_theme_name(cfg->ui_theme));
     yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "verify_tls", cfg->verify_tls ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "tls_proxy_enabled", cfg->tls_proxy_enabled ? true : false);
+    yyjson_mut_obj_add_uint(doc, root, "tls_proxy_port", (uint64_t)(cfg->tls_proxy_port >= 1024u ? cfg->tls_proxy_port : 8088u));
     yyjson_mut_obj_add_uint(doc, root, "timeout_ms", (uint64_t)cfg->timeout_ms);
     yyjson_mut_obj_add_uint(doc, root, "mcp_timeout_ms", (uint64_t)cfg->mcp_timeout_ms);
     yyjson_mut_obj_add_int(doc, root, "max_turns", (int64_t)cfg->max_turns);

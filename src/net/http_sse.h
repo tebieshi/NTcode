@@ -19,6 +19,7 @@ typedef struct NtHttpParser {
     int status_code;
     int is_chunked;
     int has_content_length;
+    int no_body;
     size_t content_length;
     size_t body_received;
     size_t chunk_remaining;

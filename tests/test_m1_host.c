@@ -13,6 +13,7 @@
 #include "net/http_sse.h"
 #include "net/llm_client.h"
 #include "net/mcp_client.h"
+#include "net/tls_proxy.h"
 #include "yyjson.h"
 
 #define CHECK(cond, msg) do { \
@@ -1481,6 +1482,98 @@ static int test_config_max_subagents(void) {
     return 0;
 }
 
+static int test_tls_proxy_parser(void) {
+    NtProxyReq req;
+    char err[160] = {0};
+
+    /* 1. Path-prefix style */
+    const char *r1 =
+        "GET /https://api.example.com/v1/items?a=1 HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8088\r\n"
+        "Authorization: Bearer tok123\r\n"
+        "Connection: keep-alive\r\n"
+        "Accept-Encoding: gzip\r\n"
+        "X-Custom: ok\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r1, strlen(r1), 8088, &req, err, sizeof(err)) == 0, "parse path-prefix");
+    CHECK(strcmp(req.method, "GET") == 0, "method GET");
+    CHECK(strcmp(req.target_url, "https://api.example.com/v1/items?a=1") == 0, "target path-prefix");
+    CHECK(req.header_count == 2, "hop-by-hop stripped (2 kept)");
+
+    /* 2. X-NTcode-Target header style (origin + request path) */
+    const char *r2 =
+        "POST /v1/chat HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8088\r\n"
+        "X-NTcode-Target: https://example.org\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 7\r\n\r\n"
+        "{\"a\":1}";
+    CHECK(nt_proxy_parse_request(r2, strlen(r2), 8088, &req, err, sizeof(err)) == 0, "parse X-NTcode-Target");
+    CHECK(strcmp(req.target_url, "https://example.org/v1/chat") == 0, "joined X-NTcode-Target origin + path");
+    CHECK(req.has_content_length == 1 && req.content_length == 7 && req.body_len == 7, "content length + body");
+
+    /* 3. Absolute URI forward-proxy style */
+    const char *r3 = "GET https://example.com/hello HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r3, strlen(r3), 8088, &req, err, sizeof(err)) == 0, "parse abs URI");
+    CHECK(strcmp(req.target_url, "https://example.com/hello") == 0, "target abs URI");
+
+    /* 4. Status endpoint */
+    const char *r4 = "GET /_ntcode/status HTTP/1.1\r\nHost: 127.0.0.1:8088\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r4, strlen(r4), 8088, &req, err, sizeof(err)) == 0 && req.is_status_req == 1,
+          "status endpoint");
+
+    /* 5. CONNECT flagged */
+    const char *r5 = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r5, strlen(r5), 8088, &req, err, sizeof(err)) == 0 && req.is_connect == 1,
+          "CONNECT flagged");
+
+    /* 6. Self-loop blocked */
+    const char *r6 = "GET /http://127.0.0.1:8088/_ntcode/status HTTP/1.1\r\nHost: 127.0.0.1:8088\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r6, strlen(r6), 8088, &req, err, sizeof(err)) < 0, "self-loop blocked");
+    const char *r7 = "GET /http://localhost:8088/foo HTTP/1.1\r\nHost: localhost:8088\r\n\r\n";
+    CHECK(nt_proxy_parse_request(r7, strlen(r7), 8088, &req, err, sizeof(err)) < 0, "localhost self-loop blocked");
+
+    /* 7. Incomplete headers */
+    const char *r8 = "GET /_ntcode/status HTTP/1.1\r\nHost: 127.0.0.1";
+    CHECK(nt_proxy_parse_request(r8, strlen(r8), 8088, &req, err, sizeof(err)) == 1, "incomplete headers");
+
+    printf("[PASS] tls_proxy_parser\n");
+    return 0;
+}
+
+static int test_config_tls_proxy(void) {
+    const char *gpath = "/tmp/ntcode_test_proxy_global.json";
+    const char *wpath = "/tmp/ntcode_test_proxy_ws.json";
+    char err[128] = {0};
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    CHECK(cfg.tls_proxy_enabled == 0 && cfg.tls_proxy_port == 8088, "default tls_proxy settings");
+    cfg.tls_proxy_enabled = 1;
+    cfg.tls_proxy_port = 9099;
+    CHECK(nt_config_save_file(&cfg, gpath, err, sizeof(err)) == 0, "save global proxy");
+    CHECK(nt_config_save_workspace(&cfg, wpath, err, sizeof(err)) == 0, "save ws");
+
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, gpath, err, sizeof(err)) == 0, "load global proxy");
+    CHECK(loaded.tls_proxy_enabled == 1 && loaded.tls_proxy_port == 9099, "roundtrip proxy");
+
+    /* Workspace must NOT override global proxy settings. */
+    FILE *f = fopen(wpath, "wb");
+    CHECK(f != NULL, "write ws proxy inj");
+    fputs("{\"tls_proxy_enabled\": false, \"tls_proxy_port\": 7777}\n", f);
+    fclose(f);
+    CHECK(nt_config_load_workspace(&loaded, wpath, err, sizeof(err)) == 0, "load ws inj");
+    CHECK(loaded.tls_proxy_enabled == 1 && loaded.tls_proxy_port == 9099, "ws cannot override proxy");
+
+    remove(gpath);
+    remove(wpath);
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    printf("[PASS] config_tls_proxy\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1514,8 +1607,10 @@ int main(void) {
     fails += test_bg_ring_buffer();
     fails += test_policy_tasks_and_subagents();
     fails += test_config_max_subagents();
+    fails += test_tls_proxy_parser();
+    fails += test_config_tls_proxy();
     if (fails == 0) {
-        printf("All 31 v1.4.1 host tests PASSED.\n");
+        printf("All 33 v1.5.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

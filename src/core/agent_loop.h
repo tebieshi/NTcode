@@ -11,6 +11,7 @@
 #include "core/subagent.h"
 #include "net/llm_client.h"
 #include "net/mcp_client.h"
+#include "net/tls_proxy.h"
 #include "platform/console_ui.h"
 #include "platform/os_caps.h"
 
@@ -79,6 +80,11 @@ NtStore *nt_session_store(NtAgentSession *s);
 NtBgTaskMgr *nt_session_bg_mgr(NtAgentSession *s);
 NtSubagentMgr *nt_session_sub_mgr(NtAgentSession *s);
 void nt_session_bg_running_counts(NtAgentSession *s, int *tasks_out, int *subs_out);
+int  nt_session_proxy_start(NtAgentSession *s, uint16_t port, char *errbuf, size_t errlen);
+void nt_session_proxy_stop(NtAgentSession *s);
+void nt_session_proxy_sync_options(NtAgentSession *s);
+void nt_session_proxy_status(const NtAgentSession *s, int *running_out, uint16_t *port_out,
+                             unsigned long *reqs_out, unsigned long *errs_out);
 const char *nt_session_last_assistant_text(const NtAgentSession *s);
 const NtUsage *nt_session_total_usage(const NtAgentSession *s);
 const char *nt_session_version(void);

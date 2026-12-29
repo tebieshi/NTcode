@@ -21,7 +21,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.4.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.5.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -55,6 +55,7 @@ struct NtAgentSession {
     const NtSkillList *skills_ptr;
     NtBgTaskMgr *bg_mgr;
     NtSubagentMgr *sub_mgr;
+    NtTlsProxy *tls_proxy;
     int owns_managers;
     int is_subagent;
     char subagent_role[16];
@@ -267,6 +268,14 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
             s->subagent_role[0] ? s->subagent_role : "research");
     }
     nt_skills_format_prompt_section(s->skills_ptr ? s->skills_ptr : &s->skills, s->cfg, out);
+    if (s->tls_proxy && nt_tls_proxy_is_running(s->tls_proxy)) {
+        uint16_t pp = nt_tls_proxy_port(s->tls_proxy);
+        nt_sb_appendf(out,
+            "\n[LOCAL TLS 1.3 PROXY ACTIVE]\n"
+            "Loopback HTTP->TLS 1.3 gateway is running on http://127.0.0.1:%u/ (legacy apps can call "
+            "http://127.0.0.1:%u/https://example.com/path or send X-NTcode-Target: https://example.com/path).\n",
+            (unsigned)pp, (unsigned)pp);
+    }
 }
 
 static void add_system_prompt(NtAgentSession *s) {
@@ -530,6 +539,21 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     s->bg_mgr = nt_bg_mgr_create(caps, s->cwd, session_bg_task_cb, s);
     s->sub_mgr = nt_sub_mgr_create(s, session_subagent_cb, s, session_subagent_ask_cb, s);
 
+    if (cfg->tls_proxy_enabled) {
+        char perr[256] = {0};
+        uint16_t pp = cfg->tls_proxy_port >= 1024u ? cfg->tls_proxy_port : (uint16_t)NT_PROXY_DEFAULT_PORT;
+        s->tls_proxy = nt_tls_proxy_start(pp, cfg->timeout_ms, cfg->verify_tls, perr, sizeof(perr));
+        if (s->tls_proxy) {
+            char pmsg[160];
+            snprintf(pmsg, sizeof(pmsg), "[proxy] TLS 1.3 bridge listening on http://127.0.0.1:%u/", (unsigned)pp);
+            emit_println(s, NT_COL_CYAN, pmsg);
+        } else {
+            char pmsg[320];
+            snprintf(pmsg, sizeof(pmsg), "[warn] TLS 1.3 proxy failed: %s", perr[0] ? perr : "error");
+            emit_println(s, NT_COL_YELLOW, pmsg);
+        }
+    }
+
     add_system_prompt(s);
     return s;
 }
@@ -568,6 +592,7 @@ void nt_session_destroy(NtAgentSession *s) {
     if (!s) return;
     /* Tear down child subagents and background tasks BEFORE closing shared SQLite / MCP. */
     if (s->owns_managers) {
+        if (s->tls_proxy) { nt_tls_proxy_stop(s->tls_proxy); s->tls_proxy = NULL; }
         if (s->sub_mgr) { nt_sub_mgr_destroy(s->sub_mgr); s->sub_mgr = NULL; }
         if (s->bg_mgr) { nt_bg_mgr_destroy(s->bg_mgr); s->bg_mgr = NULL; }
     }
@@ -594,6 +619,57 @@ NtSubagentMgr *nt_session_sub_mgr(NtAgentSession *s) {
 void nt_session_bg_running_counts(NtAgentSession *s, int *tasks_out, int *subs_out) {
     if (tasks_out) *tasks_out = (s && s->bg_mgr) ? nt_bg_task_running_count(s->bg_mgr) : 0;
     if (subs_out) *subs_out = (s && s->sub_mgr) ? nt_sub_running_count(s->sub_mgr) : 0;
+}
+
+int nt_session_proxy_start(NtAgentSession *s, uint16_t port, char *errbuf, size_t errlen) {
+    if (!s || !s->owns_managers) return -1;
+    if (port < 1024u) port = (uint16_t)NT_PROXY_DEFAULT_PORT;
+    if (s->tls_proxy) {
+        if (nt_tls_proxy_is_running(s->tls_proxy) && nt_tls_proxy_port(s->tls_proxy) == port) {
+            nt_tls_proxy_set_options(s->tls_proxy, s->cfg->timeout_ms, s->cfg->verify_tls);
+            s->cfg->tls_proxy_enabled = 1;
+            s->cfg->tls_proxy_port = port;
+            return 0;
+        }
+        nt_tls_proxy_stop(s->tls_proxy);
+        s->tls_proxy = NULL;
+    }
+    NtTlsProxy *p = nt_tls_proxy_start(port, s->cfg->timeout_ms, s->cfg->verify_tls, errbuf, errlen);
+    if (!p) return -1;
+    s->tls_proxy = p;
+    s->cfg->tls_proxy_enabled = 1;
+    s->cfg->tls_proxy_port = port;
+    nt_session_refresh_system_prompt(s);
+    return 0;
+}
+
+void nt_session_proxy_stop(NtAgentSession *s) {
+    if (!s || !s->owns_managers) return;
+    if (s->tls_proxy) {
+        nt_tls_proxy_stop(s->tls_proxy);
+        s->tls_proxy = NULL;
+    }
+    s->cfg->tls_proxy_enabled = 0;
+    nt_session_refresh_system_prompt(s);
+}
+
+void nt_session_proxy_sync_options(NtAgentSession *s) {
+    if (!s || !s->tls_proxy) return;
+    nt_tls_proxy_set_options(s->tls_proxy, s->cfg->timeout_ms, s->cfg->verify_tls);
+}
+
+void nt_session_proxy_status(const NtAgentSession *s, int *running_out, uint16_t *port_out,
+                             unsigned long *reqs_out, unsigned long *errs_out) {
+    int run = (s && s->tls_proxy && nt_tls_proxy_is_running(s->tls_proxy)) ? 1 : 0;
+    if (running_out) *running_out = run;
+    if (port_out) *port_out = run ? nt_tls_proxy_port(s->tls_proxy) : 0;
+    if (reqs_out || errs_out) {
+        if (run) nt_tls_proxy_stats(s->tls_proxy, reqs_out, errs_out);
+        else {
+            if (reqs_out) *reqs_out = 0;
+            if (errs_out) *errs_out = 0;
+        }
+    }
 }
 
 const char *nt_session_last_assistant_text(const NtAgentSession *s) {
@@ -1471,6 +1547,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "  /skills [reload]       List or reload workspace/global agent skills\n"
             "  /tasks                 List background tasks\n"
             "  /subagents             List subagents\n"
+            "  /proxy [start [port]|stop|status]\n"
             "  /caps                  Show detected OS capabilities\n"
             "  /mode <audit|confirm|yolo>\n"
             "  /model <name>          Switch active model\n"
@@ -1641,6 +1718,58 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
         emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
         nt_sb_free(&out);
         free(items);
+        return 0;
+    }
+    if (strcmp(line, "/proxy") == 0 || strncmp(line, "/proxy ", 7) == 0) {
+        const char *arg = (strncmp(line, "/proxy ", 7) == 0) ? (line + 7) : "status";
+        while (*arg == ' ' || *arg == '\t') ++arg;
+        if (strncmp(arg, "start", 5) == 0) {
+            uint16_t port = s->cfg->tls_proxy_port >= 1024u ? s->cfg->tls_proxy_port : (uint16_t)NT_PROXY_DEFAULT_PORT;
+            const char *pp = arg + 5;
+            while (*pp == ' ' || *pp == '\t') ++pp;
+            if (*pp) {
+                int pv = atoi(pp);
+                if (pv >= 1024 && pv <= 65535) port = (uint16_t)pv;
+                else {
+                    emit_println(s, NT_COL_RED, "Invalid port. Use 1024-65535.");
+                    return 0;
+                }
+            }
+            char perr[256] = {0};
+            if (nt_session_proxy_start(s, port, perr, sizeof(perr)) == 0) {
+                char msg[192];
+                snprintf(msg, sizeof(msg),
+                         "TLS 1.3 Proxy Bridge listening on http://127.0.0.1:%u/\n"
+                         "Usage: http://127.0.0.1:%u/https://example.com/path  or  X-NTcode-Target header",
+                         (unsigned)port, (unsigned)port);
+                emit_println(s, NT_COL_GREEN, msg);
+            } else {
+                emit_println(s, NT_COL_RED, perr[0] ? perr : "Failed to start TLS proxy.");
+            }
+            return 0;
+        }
+        if (strcmp(arg, "stop") == 0) {
+            nt_session_proxy_stop(s);
+            emit_println(s, NT_COL_GREEN, "TLS 1.3 Proxy Bridge stopped.");
+            return 0;
+        }
+        int run = 0;
+        uint16_t port = 0;
+        unsigned long reqs = 0, errs = 0;
+        nt_session_proxy_status(s, &run, &port, &reqs, &errs);
+        if (run) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "TLS 1.3 Proxy Bridge: RUNNING on http://127.0.0.1:%u/ (requests=%lu, errors=%lu)",
+                     (unsigned)port, reqs, errs);
+            emit_println(s, NT_COL_CYAN, msg);
+        } else {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "TLS 1.3 Proxy Bridge: stopped (default port %u). Use /proxy start [port].",
+                     (unsigned)(s->cfg->tls_proxy_port >= 1024u ? s->cfg->tls_proxy_port : NT_PROXY_DEFAULT_PORT));
+            emit_println(s, NT_COL_DIM, msg);
+        }
         return 0;
     }
     if (strcmp(line, "/caps") == 0) {

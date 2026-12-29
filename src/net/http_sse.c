@@ -203,7 +203,9 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len) {
                         nt_sb_clear(&p->line_buf);
                         continue;
                     }
-                    if (p->is_chunked) {
+                    if (p->no_body || p->status_code == 204 || p->status_code == 304) {
+                        p->state = HP_DONE;
+                    } else if (p->is_chunked) {
                         p->state = HP_CHUNK_SIZE;
                     } else if (p->has_content_length && p->content_length == 0) {
                         p->state = HP_DONE;
@@ -358,6 +360,7 @@ static int run_http_exchange(const char *method, const char *url_str,
                              char *tls_cipher_out, size_t tls_cipher_len,
                              char *errbuf, size_t errlen) {
     nt_http_parser_init(parser_out, sse_mode, on_sse, sse_ctx);
+    parser_out->no_body = (method && nt_stricmp(method, "HEAD") == 0) ? 1 : 0;
 
     NtUrl u;
     if (nt_url_parse(url_str, &u) != 0) {
@@ -389,7 +392,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.4.1\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.5.0\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }
