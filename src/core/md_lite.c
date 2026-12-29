@@ -25,10 +25,13 @@ void nt_md_line_free(NtMdParsedLine *pl) {
     pl->is_code_block = 0;
 }
 
-static int push_span(NtMdParsedLine *pl, NtMdSpanKind kind, const char *data, size_t len) {
+static int push_span_url(NtMdParsedLine *pl, NtMdSpanKind kind,
+                         const char *data, size_t len,
+                         const char *url, size_t url_len) {
     if (len == 0) return 0;
-    /* Coalesce adjacent plain text spans. */
-    if (kind == NT_MD_TEXT && pl->count > 0 && pl->spans[pl->count - 1].kind == NT_MD_TEXT) {
+    if (kind == NT_MD_TEXT && url_len == 0 &&
+        pl->count > 0 && pl->spans[pl->count - 1].kind == NT_MD_TEXT &&
+        pl->spans[pl->count - 1].url_len == 0) {
         if (nt_sb_append(&pl->arena, data, len) != 0) return -1;
         pl->spans[pl->count - 1].len += len;
         return 0;
@@ -42,11 +45,22 @@ static int push_span(NtMdParsedLine *pl, NtMdSpanKind kind, const char *data, si
     }
     size_t off = pl->arena.len;
     if (nt_sb_append(&pl->arena, data, len) != 0) return -1;
+    size_t uoff = 0;
+    if (url && url_len > 0) {
+        uoff = pl->arena.len;
+        if (nt_sb_append(&pl->arena, url, url_len) != 0) return -1;
+    }
     pl->spans[pl->count].kind = kind;
     pl->spans[pl->count].offset = off;
     pl->spans[pl->count].len = len;
+    pl->spans[pl->count].url_offset = uoff;
+    pl->spans[pl->count].url_len = (url && url_len > 0) ? url_len : 0;
     pl->count++;
     return 0;
+}
+
+static int push_span(NtMdParsedLine *pl, NtMdSpanKind kind, const char *data, size_t len) {
+    return push_span_url(pl, kind, data, len, NULL, 0);
 }
 
 static int is_hr_line(const char *s, size_t len) {
@@ -62,6 +76,16 @@ static int is_hr_line(const char *s, size_t len) {
         else return 0;
     }
     return (count >= 3) ? 1 : 0;
+}
+
+static int is_url_stop(char c) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == '<' || c == '>' || c == '"' || c == '\'' || c == '`');
+}
+
+static int is_url_trailing_punct(char c) {
+    return (c == '.' || c == ',' || c == ';' || c == ':' ||
+            c == '!' || c == '?' || c == ')' || c == ']');
 }
 
 static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
@@ -91,7 +115,7 @@ static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
             }
         }
 
-        /* Italic: *...* (not **, no space immediately after open or before close) */
+        /* Italic: *...* */
         if (c == '*' && i + 1 < len && s[i + 1] != '*' && s[i + 1] != ' ' && s[i + 1] != '\t') {
             size_t j = i + 1;
             while (j < len && s[j] != '*') ++j;
@@ -110,13 +134,30 @@ static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
                 size_t rp = rb + 2;
                 while (rp < len && s[rp] != ')') ++rp;
                 if (rp < len && rp > rb + 2) {
-                    if (push_span(out, NT_MD_LINK_TEXT, s + i + 1, rb - (i + 1)) != 0) return -1;
-                    if (push_span(out, NT_MD_LINK_URL, " (", 2) != 0) return -1;
-                    if (push_span(out, NT_MD_LINK_URL, s + rb + 2, rp - (rb + 2)) != 0) return -1;
-                    if (push_span(out, NT_MD_LINK_URL, ")", 1) != 0) return -1;
+                    const char *url = s + rb + 2;
+                    size_t ulen = rp - (rb + 2);
+                    if (push_span_url(out, NT_MD_LINK_TEXT, s + i + 1, rb - (i + 1), url, ulen) != 0) return -1;
+                    if (push_span(out, NT_MD_TEXT, " (", 2) != 0) return -1;
+                    if (push_span_url(out, NT_MD_LINK_URL, url, ulen, url, ulen) != 0) return -1;
+                    if (push_span(out, NT_MD_TEXT, ")", 1) != 0) return -1;
                     i = rp + 1;
                     continue;
                 }
+            }
+        }
+
+        /* Bare http:// or https:// URL */
+        if (c == 'h' &&
+            ((i + 8 < len && memcmp(s + i, "https://", 8) == 0) ||
+             (i + 7 < len && memcmp(s + i, "http://", 7) == 0))) {
+            size_t scheme_len = (s[i + 4] == 's') ? 8 : 7;
+            size_t j = i + scheme_len;
+            while (j < len && !is_url_stop(s[j])) ++j;
+            while (j > i + scheme_len && is_url_trailing_punct(s[j - 1])) --j;
+            if (j > i + scheme_len) {
+                if (push_span_url(out, NT_MD_LINK_URL, s + i, j - i, s + i, j - i) != 0) return -1;
+                i = j;
+                continue;
             }
         }
 
@@ -124,6 +165,31 @@ static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
         ++i;
     }
     return 0;
+}
+
+int nt_md_parse_inline(const char *line, size_t len, NtMdParsedLine *out) {
+    if (!out) return -1;
+    nt_sb_clear(&out->arena);
+    out->count = 0;
+    out->heading_level = 0;
+    out->is_code_block = 0;
+    if (!line) return 0;
+    while (len > 0 && line[len - 1] == '\r') --len;
+    if (len == 0) return 0;
+    return parse_inline(line, len, out);
+}
+
+size_t nt_md_inline_visible_len(const char *line, size_t len) {
+    if (!line || len == 0) return 0;
+    NtMdParsedLine pl;
+    nt_md_line_init(&pl);
+    nt_md_parse_inline(line, len, &pl);
+    size_t total = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        total += pl.spans[i].len;
+    }
+    nt_md_line_free(&pl);
+    return total;
 }
 
 int nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine *out) {
@@ -136,7 +202,6 @@ int nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine
     if (!line) return 0;
     while (len > 0 && line[len - 1] == '\r') --len;
 
-    /* Code fence check: up to 3 leading spaces followed by 3+ backticks */
     size_t sp = 0;
     while (sp < len && sp < 3 && line[sp] == ' ') ++sp;
     if (sp + 3 <= len && line[sp] == '`' && line[sp + 1] == '`' && line[sp + 2] == '`') {
@@ -173,7 +238,6 @@ int nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine
 
     if (len == 0) return 0;
 
-    /* ATX headings (# .. ####) */
     if (line[0] == '#') {
         size_t lvl = 0;
         while (lvl < len && lvl < 4 && line[lvl] == '#') ++lvl;
@@ -185,13 +249,11 @@ int nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine
         }
     }
 
-    /* Horizontal rule */
     if (is_hr_line(line, len)) {
         const char *hr = "----------------------------------------";
         return push_span(out, NT_MD_FENCE, hr, strlen(hr));
     }
 
-    /* Unordered bullet: <indent>-  or <indent>*  */
     size_t bi = 0;
     while (bi < len && (line[bi] == ' ' || line[bi] == '\t')) ++bi;
     if (bi + 2 <= len && (line[bi] == '-' || line[bi] == '*') && line[bi + 1] == ' ') {
@@ -201,4 +263,126 @@ int nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine
     }
 
     return parse_inline(line, len, out);
+}
+
+/* --- Markdown pipe-table helpers --- */
+
+static void trim_bounds(const char *line, size_t len, size_t *s_out, size_t *e_out) {
+    size_t s = 0, e = len;
+    while (e > s && (line[e - 1] == '\r' || line[e - 1] == '\n' || line[e - 1] == ' ' || line[e - 1] == '\t')) --e;
+    while (s < e && (line[s] == ' ' || line[s] == '\t')) ++s;
+    *s_out = s;
+    *e_out = e;
+}
+
+void nt_md_free_cells(char **cells, size_t count) {
+    if (!cells) return;
+    for (size_t i = 0; i < count; ++i) free(cells[i]);
+    free(cells);
+}
+
+int nt_md_split_table_row(const char *line, size_t len, char ***cells_out, size_t *count_out) {
+    if (cells_out) *cells_out = NULL;
+    if (count_out) *count_out = 0;
+    if (!line || !cells_out || !count_out) return -1;
+
+    size_t s = 0, e = 0;
+    trim_bounds(line, len, &s, &e);
+    if (s >= e) return -1;
+
+    if (line[s] == '|') ++s;
+    if (e > s && line[e - 1] == '|' && (e - s == 1 || line[e - 2] != '\\')) --e;
+
+    char **cells = NULL;
+    size_t count = 0;
+    size_t seg_start = s;
+    int in_tick = 0;
+
+    for (size_t i = s; i <= e; ++i) {
+        int at_end = (i == e);
+        int is_sep = (!at_end && !in_tick && line[i] == '|' && (i == s || line[i - 1] != '\\'));
+        if (!at_end && line[i] == '`') in_tick = !in_tick;
+        if (at_end || is_sep) {
+            size_t cs = seg_start, ce = i;
+            while (ce > cs && (line[ce - 1] == ' ' || line[ce - 1] == '\t')) --ce;
+            while (cs < ce && (line[cs] == ' ' || line[cs] == '\t')) ++cs;
+            char *cell = (char *)malloc((ce - cs) + 1);
+            if (!cell) { nt_md_free_cells(cells, count); return -1; }
+            size_t w = 0;
+            for (size_t k = cs; k < ce; ++k) {
+                if (line[k] == '\\' && k + 1 < ce && line[k + 1] == '|') {
+                    cell[w++] = '|';
+                    ++k;
+                } else {
+                    cell[w++] = line[k];
+                }
+            }
+            cell[w] = '\0';
+            char **nc = (char **)realloc(cells, (count + 1) * sizeof(char *));
+            if (!nc) { free(cell); nt_md_free_cells(cells, count); return -1; }
+            cells = nc;
+            cells[count++] = cell;
+            seg_start = i + 1;
+        }
+    }
+
+    *cells_out = cells;
+    *count_out = count;
+    return 0;
+}
+
+int nt_md_is_table_row(const char *line, size_t len) {
+    if (!line || len == 0) return 0;
+    size_t s = 0, e = 0;
+    trim_bounds(line, len, &s, &e);
+    if (s >= e) return 0;
+    int pipes = 0, in_tick = 0;
+    for (size_t i = s; i < e; ++i) {
+        if (line[i] == '`') in_tick = !in_tick;
+        else if (!in_tick && line[i] == '|' && (i == s || line[i - 1] != '\\')) ++pipes;
+    }
+    if (line[s] == '|') {
+        if (pipes < 2) return 0;
+    } else {
+        if (pipes < 1) return 0;
+    }
+    char **cells = NULL;
+    size_t count = 0;
+    if (nt_md_split_table_row(line, len, &cells, &count) != 0) return 0;
+    int ok = (count >= 2);
+    nt_md_free_cells(cells, count);
+    return ok;
+}
+
+int nt_md_is_table_sep(const char *line, size_t len) {
+    if (!line || len == 0) return 0;
+    size_t s = 0, e = 0;
+    trim_bounds(line, len, &s, &e);
+    if (s >= e) return 0;
+    int has_pipe = 0, has_dash = 0;
+    for (size_t i = s; i < e; ++i) {
+        char c = line[i];
+        if (c == '|') has_pipe = 1;
+        else if (c == '-') has_dash = 1;
+        else if (c != ':' && c != ' ' && c != '\t') return 0;
+    }
+    if (!has_pipe || !has_dash) return 0;
+    char **cells = NULL;
+    size_t count = 0;
+    if (nt_md_split_table_row(line, len, &cells, &count) != 0) return 0;
+    int ok = (count >= 2);
+    for (size_t i = 0; i < count && ok; ++i) {
+        const char *c = cells[i];
+        size_t cl = strlen(c);
+        if (cl == 0) { ok = 0; break; }
+        size_t ds = 0, de = cl;
+        if (c[ds] == ':') ++ds;
+        if (de > ds && c[de - 1] == ':') --de;
+        if (ds >= de) { ok = 0; break; }
+        for (size_t k = ds; k < de; ++k) {
+            if (c[k] != '-') { ok = 0; break; }
+        }
+    }
+    nt_md_free_cells(cells, count);
+    return ok;
 }

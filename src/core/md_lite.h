@@ -24,6 +24,8 @@ typedef struct NtMdSpan {
     NtMdSpanKind kind;
     size_t offset;
     size_t len;
+    size_t url_offset;
+    size_t url_len;
 } NtMdSpan;
 
 typedef struct NtMdParsedLine {
@@ -39,10 +41,18 @@ typedef struct NtMdState {
     int in_code_fence;
 } NtMdState;
 
-void nt_md_state_init(NtMdState *st);
-void nt_md_line_init(NtMdParsedLine *pl);
-void nt_md_line_free(NtMdParsedLine *pl);
-int  nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine *out);
+void   nt_md_state_init(NtMdState *st);
+void   nt_md_line_init(NtMdParsedLine *pl);
+void   nt_md_line_free(NtMdParsedLine *pl);
+int    nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine *out);
+int    nt_md_parse_inline(const char *line, size_t len, NtMdParsedLine *out);
+size_t nt_md_inline_visible_len(const char *line, size_t len);
+
+/* Markdown pipe-table helpers */
+int  nt_md_is_table_row(const char *line, size_t len);
+int  nt_md_is_table_sep(const char *line, size_t len);
+int  nt_md_split_table_row(const char *line, size_t len, char ***cells_out, size_t *count_out);
+void nt_md_free_cells(char **cells, size_t count);
 
 #ifdef __cplusplus
 }

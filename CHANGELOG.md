@@ -2,6 +2,16 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.3.1] - 2026-12-28
+
+### Added
+- **Smart Markdown pipe-table rendering:** Compact tables render as aligned monospace grids with shaded bold headers and rules; wide/prose tables render as clean indented cards with bold column labels, inline code pills, and clickable links so long text wraps cleanly without breaking columns.
+- **Click-to-copy URLs in transcript:** Theme-aware underlined links (both `[label](url)` and auto-detected bare `http://`/`https://` URLs) display a hand cursor on hover and copy the clean URL straight to the Windows clipboard on click (with status-bar confirmation) instead of launching IE5.
+- **Inline Markdown on `You>` prompts:** Backticked `` `code` ``, **bold**, *italic*, and URLs inside your own prompts now render with the same styling both live and on resumed sessions.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.3.1`.
+
 ## [1.3.0] - 2026-12-28
 
 ### Added

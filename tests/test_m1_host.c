@@ -1279,6 +1279,76 @@ static int test_ui_theme_config(void) {
     return 0;
 }
 
+static int test_md_lite_tables_and_links(void) {
+    NtMdState st;
+    NtMdParsedLine pl;
+    nt_md_state_init(&st);
+    nt_md_line_init(&pl);
+
+    /* Markdown link stores clean URL on both text and URL spans without parens. */
+    const char *lk = "[Docs](https://learn.microsoft.com/a)";
+    CHECK(nt_md_parse_line(&st, lk, strlen(lk), &pl) == 0, "parse md link");
+    int saw_lt = 0, saw_lu = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        const NtMdSpan *sp = &pl.spans[i];
+        if (sp->kind == NT_MD_LINK_TEXT) {
+            CHECK(sp->url_len == 29 &&
+                  memcmp(pl.arena.data + sp->url_offset, "https://learn.microsoft.com/a", 29) == 0,
+                  "link text url metadata");
+            saw_lt = 1;
+        }
+        if (sp->kind == NT_MD_LINK_URL) {
+            CHECK(sp->len == sp->url_len &&
+                  memcmp(pl.arena.data + sp->offset, "https://learn.microsoft.com/a", 29) == 0,
+                  "link url clean text");
+            saw_lu = 1;
+        }
+    }
+    CHECK(saw_lt && saw_lu, "saw link text and url");
+
+    /* Bare URL trims trailing punctuation. */
+    const char *bare = "See https://example.com/path.";
+    CHECK(nt_md_parse_line(&st, bare, strlen(bare), &pl) == 0, "parse bare url");
+    int saw_bare = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        if (pl.spans[i].kind == NT_MD_LINK_URL) {
+            CHECK(pl.spans[i].len == 24 &&
+                  memcmp(pl.arena.data + pl.spans[i].offset, "https://example.com/path", 24) == 0,
+                  "bare url trimmed");
+            saw_bare = 1;
+        }
+    }
+    CHECK(saw_bare, "saw bare url");
+
+    /* Inline-only parser keeps leading # and - literal while styling code & bold. */
+    const char *inl = "# keep - literal `code` **b**";
+    CHECK(nt_md_parse_inline(inl, strlen(inl), &pl) == 0, "parse inline only");
+    CHECK(pl.count == 4 && pl.spans[0].kind == NT_MD_TEXT &&
+          memcmp(pl.arena.data + pl.spans[0].offset, "# keep - literal ", 17) == 0,
+          "inline keeps # and - literal");
+    CHECK(pl.spans[1].kind == NT_MD_CODE_INLINE && pl.spans[3].kind == NT_MD_BOLD, "inline code & bold");
+
+    /* Pipe-table detection, separator check, backticked pipe preservation, and visible width. */
+    CHECK(nt_md_is_table_row("| Col A | Col B |", 17) == 1, "table row");
+    CHECK(nt_md_is_table_row("just text", 9) == 0, "non-table row");
+    CHECK(nt_md_is_table_sep("|---|---|", 9) == 1, "table sep basic");
+    CHECK(nt_md_is_table_sep("| :--- | ---: |", 15) == 1, "table sep aligned");
+    CHECK(nt_md_is_table_sep("| not | sep |", 13) == 0, "non-sep row");
+
+    char **cells = NULL;
+    size_t cc = 0;
+    const char *tr = "| `a|b` | **Hello** |";
+    CHECK(nt_md_split_table_row(tr, strlen(tr), &cells, &cc) == 0 && cc == 2, "split 2 cells");
+    CHECK(strcmp(cells[0], "`a|b`") == 0, "backtick pipe kept intact");
+    CHECK(strcmp(cells[1], "**Hello**") == 0, "bold cell kept");
+    CHECK(nt_md_inline_visible_len(cells[1], strlen(cells[1])) == 5, "visible len strips **");
+    nt_md_free_cells(cells, cc);
+
+    nt_md_line_free(&pl);
+    printf("[PASS] md_lite_tables_and_links\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1308,8 +1378,9 @@ int main(void) {
     fails += test_global_timeouts_and_limits();
     fails += test_md_lite_parser();
     fails += test_ui_theme_config();
+    fails += test_md_lite_tables_and_links();
     if (fails == 0) {
-        printf("All 27 v1.3.0 host tests PASSED.\n");
+        printf("All 28 v1.3.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

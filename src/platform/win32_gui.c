@@ -53,6 +53,9 @@
 #ifndef NOTIFYICONDATAW_V1_SIZE
 #define NOTIFYICONDATAW_V1_SIZE FIELD_OFFSET(NOTIFYICONDATAW, szTip[64])
 #endif
+#ifndef IDC_HAND
+#define IDC_HAND MAKEINTRESOURCE(32649)
+#endif
 
 /* Window class names */
 #define NTCODE_MAIN_CLASS      L"NTcodeMainWnd"
@@ -276,6 +279,12 @@ typedef struct NtTranscriptChunk {
     size_t len;
 } NtTranscriptChunk;
 
+typedef struct NtTranscriptLink {
+    long cp_min;
+    long cp_max;
+    char *url;
+} NtTranscriptLink;
+
 typedef struct WorkerTask {
     struct GuiState *g;
     int is_slash;
@@ -300,6 +309,7 @@ typedef struct GuiState {
     int icon_sm_owned;
     HCURSOR cur_split;
     HCURSOR cur_hsplit;
+    HCURSOR cur_hand;
     HIMAGELIST h_cap_iml;
 
     int side_w;
@@ -332,6 +342,7 @@ typedef struct GuiState {
     HWND h_status;
 
     WNDPROC orig_input_proc;
+    WNDPROC orig_transcript_proc;
 
     NtConfig *cfg;
     const NtOsCaps *caps;
@@ -344,6 +355,13 @@ typedef struct GuiState {
     NtStrBuf md_line_buf;
     int md_line_active;
     long md_line_start;
+    char **md_tbl_rows;
+    size_t md_tbl_count;
+    size_t md_tbl_cap;
+    int md_tbl_confirmed;
+    NtTranscriptLink *links;
+    size_t link_count;
+    size_t link_cap;
     HWND h_find_dlg;
     HWND h_find_edit;
     HWND h_find_case;
@@ -363,6 +381,7 @@ typedef struct GuiState {
 
 static GuiState *g_state = NULL;
 static void print_welcome_banner(GuiState *g);
+static void set_status_text(GuiState *g, const char *text);
 
 /* --- Utility helpers --- */
 
@@ -483,10 +502,140 @@ static void color_to_style_themed(const GuiState *g, NtColor col, COLORREF *fg, 
     }
 }
 
-static void riched_append_fmt(GuiState *g, const char *utf8, size_t len,
-                              COLORREF fg, int has_bg, COLORREF bg,
-                              int bold, int italic, int underline,
-                              int mono, int y_height) {
+static void free_transcript_links(GuiState *g) {
+    if (!g) return;
+    for (size_t i = 0; i < g->link_count; ++i) free(g->links[i].url);
+    free(g->links);
+    g->links = NULL;
+    g->link_count = 0;
+    g->link_cap = 0;
+}
+
+static void prune_transcript_links_from(GuiState *g, long cp_start) {
+    if (!g) return;
+    while (g->link_count > 0 && g->links[g->link_count - 1].cp_max > cp_start) {
+        free(g->links[g->link_count - 1].url);
+        g->link_count--;
+    }
+}
+
+static void record_transcript_link(GuiState *g, long cp_min, long cp_max,
+                                   const char *url, size_t url_len) {
+    if (!g || !url || url_len == 0 || cp_max <= cp_min) return;
+    if (g->link_count >= g->link_cap) {
+        size_t nc = g->link_cap ? g->link_cap * 2 : 32;
+        NtTranscriptLink *nl = (NtTranscriptLink *)realloc(g->links, nc * sizeof(NtTranscriptLink));
+        if (!nl) return;
+        g->links = nl;
+        g->link_cap = nc;
+    }
+    char *copy = (char *)malloc(url_len + 1);
+    if (!copy) return;
+    memcpy(copy, url, url_len);
+    copy[url_len] = '\0';
+    g->links[g->link_count].cp_min = cp_min;
+    g->links[g->link_count].cp_max = cp_max;
+    g->links[g->link_count].url = copy;
+    g->link_count++;
+}
+
+static int copy_utf8_to_clipboard(HWND owner, const char *utf8) {
+    if (!utf8 || !utf8[0]) return -1;
+    wchar_t *w = nt_utf8_to_utf16(utf8);
+    if (!w) return -1;
+    size_t bytes = (wcslen(w) + 1) * sizeof(wchar_t);
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hmem) {
+        free(w);
+        return -1;
+    }
+    void *dst = GlobalLock(hmem);
+    if (!dst) {
+        GlobalFree(hmem);
+        free(w);
+        return -1;
+    }
+    memcpy(dst, w, bytes);
+    GlobalUnlock(hmem);
+    free(w);
+
+    if (!OpenClipboard(owner)) {
+        GlobalFree(hmem);
+        return -1;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return -1;
+    }
+    CloseClipboard();
+    return 0;
+}
+
+static const char *find_link_at_point(GuiState *g, int x, int y) {
+    if (!g || !g->h_transcript || !g->use_riched || g->link_count == 0) return NULL;
+    POINTL ptl = { x, y };
+    LRESULT idx = SendMessageW(g->h_transcript, EM_CHARFROMPOS, 0, (LPARAM)&ptl);
+    if (idx < 0) return NULL;
+    long cp = (long)idx;
+    const char *found = NULL;
+    for (size_t i = 0; i < g->link_count; ++i) {
+        if (cp >= g->links[i].cp_min && cp < g->links[i].cp_max) {
+            found = g->links[i].url;
+            break;
+        }
+    }
+    if (!found) return NULL;
+    /* Guard against clicks on trailing empty whitespace past the end of a line. */
+    POINTL chpt = { 0, 0 };
+    SendMessageW(g->h_transcript, EM_POSFROMCHAR, (WPARAM)&chpt, (LPARAM)cp);
+    int dy = (int)(ptl.y - chpt.y);
+    if (dy < -4 || dy > 22) return NULL;
+    if (ptl.x < chpt.x - 4 || ptl.x > chpt.x + 28) return NULL;
+    return found;
+}
+
+static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    GuiState *g = g_state;
+    if (!g) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && g->cur_hand) {
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        if (find_link_at_point(g, pt.x, pt.y)) {
+            SetCursor(g->cur_hand);
+            return TRUE;
+        }
+    } else if (msg == WM_LBUTTONUP) {
+        LRESULT res = CallWindowProcW(g->orig_transcript_proc, hwnd, msg, wp, lp);
+        CHARRANGE cr = { 0, 0 };
+        SendMessageW(hwnd, EM_EXGETSEL, 0, (LPARAM)&cr);
+        if (cr.cpMin == cr.cpMax) {
+            int mx = (int)(short)LOWORD(lp);
+            int my = (int)(short)HIWORD(lp);
+            const char *url = find_link_at_point(g, mx, my);
+            if (url && url[0]) {
+                if (copy_utf8_to_clipboard(g->hwnd, url) == 0) {
+                    char msgbuf[128];
+                    snprintf(msgbuf, sizeof(msgbuf), "Copied URL: %.100s", url);
+                    set_status_text(g, msgbuf);
+                } else {
+                    set_status_text(g, "Failed to copy URL to clipboard");
+                }
+            }
+        }
+        return res;
+    }
+    return CallWindowProcW(g->orig_transcript_proc, hwnd, msg, wp, lp);
+}
+
+static void riched_append_fmt_link(GuiState *g, const char *utf8, size_t len,
+                                   COLORREF fg, int has_bg, COLORREF bg,
+                                   int bold, int italic, int underline,
+                                   int mono, int y_height,
+                                   const char *link_url, size_t link_url_len) {
     if (!g || !g->h_transcript || !utf8 || len == 0) return;
     char *tmp = (char *)malloc(len + 1);
     if (!tmp) return;
@@ -498,6 +647,11 @@ static void riched_append_fmt(GuiState *g, const char *utf8, size_t len,
 
     CHARRANGE cr = { -1, -1 };
     SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+    long cp_start = 0;
+    if (link_url && link_url_len > 0) {
+        SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cr);
+        cp_start = cr.cpMax;
+    }
 
     CHARFORMAT2W cf;
     memset(&cf, 0, sizeof(cf));
@@ -514,31 +668,43 @@ static void riched_append_fmt(GuiState *g, const char *utf8, size_t len,
     SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
     SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
     free(w);
+
+    if (link_url && link_url_len > 0) {
+        CHARRANGE cr_end = { -1, -1 };
+        SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cr_end);
+        record_transcript_link(g, cp_start, cr_end.cpMax, link_url, link_url_len);
+    }
 }
 
-static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int add_newline) {
-    const GuiThemePalette *p = get_theme_palette(g);
-    NtMdParsedLine pl;
-    nt_md_line_init(&pl);
-    nt_md_parse_line(&g->md_state, line ? line : "", len, &pl);
+static void riched_append_fmt(GuiState *g, const char *utf8, size_t len,
+                              COLORREF fg, int has_bg, COLORREF bg,
+                              int bold, int italic, int underline,
+                              int mono, int y_height) {
+    riched_append_fmt_link(g, utf8, len, fg, has_bg, bg, bold, italic, underline, mono, y_height, NULL, 0);
+}
 
-    for (size_t i = 0; i < pl.count; ++i) {
-        const NtMdSpan *sp = &pl.spans[i];
-        const char *txt = pl.arena.data + sp->offset;
+static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int mono_base,
+                                     int has_row_bg, COLORREF row_bg, int bold_base) {
+    const GuiThemePalette *p = get_theme_palette(g);
+    int base_yh = mono_base ? 175 : 185;
+    for (size_t i = 0; i < pl->count; ++i) {
+        const NtMdSpan *sp = &pl->spans[i];
+        const char *txt = pl->arena.data + sp->offset;
+        const char *url = sp->url_len > 0 ? (pl->arena.data + sp->url_offset) : NULL;
         switch (sp->kind) {
             case NT_MD_HEADING: {
-                int yh = (pl.heading_level == 1) ? 220 : (pl.heading_level == 2 ? 205 : 190);
+                int yh = (pl->heading_level == 1) ? 220 : (pl->heading_level == 2 ? 205 : 190);
                 riched_append_fmt(g, txt, sp->len, p->heading_fg, 0, 0, 1, 0, 0, 0, yh);
                 break;
             }
             case NT_MD_BOLD:
-                riched_append_fmt(g, txt, sp->len, p->bright_fg, 0, 0, 1, 0, 0, 0, 185);
+                riched_append_fmt(g, txt, sp->len, p->bright_fg, has_row_bg, row_bg, 1, 0, 0, mono_base, base_yh);
                 break;
             case NT_MD_ITALIC:
-                riched_append_fmt(g, txt, sp->len, p->def_fg, 0, 0, 0, 1, 0, 0, 185);
+                riched_append_fmt(g, txt, sp->len, p->def_fg, has_row_bg, row_bg, bold_base, 1, 0, mono_base, base_yh);
                 break;
             case NT_MD_CODE_INLINE:
-                riched_append_fmt(g, txt, sp->len, p->code_fg, 1, p->code_bg, 0, 0, 0, 1, 175);
+                riched_append_fmt(g, txt, sp->len, p->code_fg, 1, p->code_bg, bold_base, 0, 0, 1, 175);
                 break;
             case NT_MD_CODE_BLOCK:
                 riched_append_fmt(g, txt, sp->len, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
@@ -547,16 +713,27 @@ static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int a
                 riched_append_fmt(g, txt, sp->len, p->dim_fg, 0, 0, 0, 0, 0, 1, 165);
                 break;
             case NT_MD_LINK_TEXT:
-                riched_append_fmt(g, txt, sp->len, p->link_fg, 0, 0, 0, 0, 1, 0, 185);
+                riched_append_fmt_link(g, txt, sp->len, p->link_fg, has_row_bg, row_bg,
+                                       bold_base, 0, 1, mono_base, base_yh, url, sp->url_len);
                 break;
             case NT_MD_LINK_URL:
-                riched_append_fmt(g, txt, sp->len, p->dim_fg, 0, 0, 0, 0, 0, 0, 170);
+                riched_append_fmt_link(g, txt, sp->len, p->link_fg, has_row_bg, row_bg,
+                                       0, 0, 1, mono_base, mono_base ? 170 : 170, url, sp->url_len);
                 break;
             default:
-                riched_append_fmt(g, txt, sp->len, p->def_fg, 0, 0, 0, 0, 0, 0, 185);
+                riched_append_fmt(g, txt, sp->len, bold_base ? p->bright_fg : p->def_fg,
+                                  has_row_bg, row_bg, bold_base, 0, 0, mono_base, base_yh);
                 break;
         }
     }
+}
+
+static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int add_newline) {
+    const GuiThemePalette *p = get_theme_palette(g);
+    NtMdParsedLine pl;
+    nt_md_line_init(&pl);
+    nt_md_parse_line(&g->md_state, line ? line : "", len, &pl);
+    riched_emit_inline_spans(g, &pl, 0, 0, 0, 0);
     if (add_newline) {
         if (pl.is_code_block) {
             riched_append_fmt(g, "\r\n", 2, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
@@ -567,19 +744,198 @@ static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int a
     nt_md_line_free(&pl);
 }
 
+static void free_md_table(GuiState *g) {
+    if (!g) return;
+    for (size_t i = 0; i < g->md_tbl_count; ++i) free(g->md_tbl_rows[i]);
+    free(g->md_tbl_rows);
+    g->md_tbl_rows = NULL;
+    g->md_tbl_count = 0;
+    g->md_tbl_cap = 0;
+    g->md_tbl_confirmed = 0;
+}
+
+static void md_table_push_row(GuiState *g, const char *line, size_t len) {
+    if (!g || !line) return;
+    if (g->md_tbl_count >= g->md_tbl_cap) {
+        size_t nc = g->md_tbl_cap ? g->md_tbl_cap * 2 : 8;
+        char **na = (char **)realloc(g->md_tbl_rows, nc * sizeof(char *));
+        if (!na) return;
+        g->md_tbl_rows = na;
+        g->md_tbl_cap = nc;
+    }
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return;
+    memcpy(copy, line, len);
+    copy[len] = '\0';
+    g->md_tbl_rows[g->md_tbl_count++] = copy;
+}
+
+static void append_repeat_char(GuiState *g, char ch, size_t n, COLORREF fg, int has_bg, COLORREF bg, int yh) {
+    if (n == 0) return;
+    char buf[128];
+    if (n > sizeof(buf)) n = sizeof(buf);
+    memset(buf, ch, n);
+    riched_append_fmt(g, buf, n, fg, has_bg, bg, 0, 0, 0, 1, yh);
+}
+
+static void riched_emit_md_table(GuiState *g) {
+    if (!g || g->md_tbl_count == 0) return;
+    const GuiThemePalette *p = get_theme_palette(g);
+    size_t nrows = g->md_tbl_count;
+    char ***grid = (char ***)calloc(nrows, sizeof(char **));
+    size_t *ccount = (size_t *)calloc(nrows, sizeof(size_t));
+    if (!grid || !ccount) {
+        free(grid);
+        free(ccount);
+        return;
+    }
+
+    size_t max_cols = 0;
+    for (size_t r = 0; r < nrows; ++r) {
+        if (nt_md_split_table_row(g->md_tbl_rows[r], strlen(g->md_tbl_rows[r]), &grid[r], &ccount[r]) == 0) {
+            if (ccount[r] > max_cols) max_cols = ccount[r];
+        }
+    }
+    if (max_cols == 0) goto done;
+    if (max_cols > 12) max_cols = 12;
+
+    size_t col_w[12] = {0};
+    size_t max_cell = 0;
+    for (size_t r = 0; r < nrows; ++r) {
+        for (size_t c = 0; c < ccount[r] && c < max_cols; ++c) {
+            size_t vw = nt_md_inline_visible_len(grid[r][c], strlen(grid[r][c]));
+            if (vw > col_w[c]) col_w[c] = vw;
+            if (vw > max_cell) max_cell = vw;
+        }
+    }
+    size_t total_w = (max_cols > 1) ? ((max_cols - 1) * 3) : 0;
+    for (size_t c = 0; c < max_cols; ++c) total_w += col_w[c];
+
+    NtMdParsedLine pl;
+    nt_md_line_init(&pl);
+
+    if (total_w <= 74 && max_cell <= 44) {
+        /* Compact aligned monospace grid */
+        for (size_t r = 0; r < nrows; ++r) {
+            int is_hdr = (r == 0);
+            int has_bg = is_hdr ? 1 : 0;
+            COLORREF rbg = p->block_bg;
+            for (size_t c = 0; c < max_cols; ++c) {
+                if (c > 0) riched_append_fmt(g, " | ", 3, p->dim_fg, has_bg, rbg, 0, 0, 0, 1, 175);
+                const char *cell = (c < ccount[r]) ? grid[r][c] : "";
+                size_t clen = strlen(cell);
+                size_t vw = 0;
+                if (clen > 0) {
+                    nt_md_parse_inline(cell, clen, &pl);
+                    for (size_t s = 0; s < pl.count; ++s) vw += pl.spans[s].len;
+                    riched_emit_inline_spans(g, &pl, 1, has_bg, rbg, is_hdr);
+                }
+                if (vw < col_w[c]) append_repeat_char(g, ' ', col_w[c] - vw, p->def_fg, has_bg, rbg, 175);
+            }
+            riched_append_fmt(g, "\r\n", 2, p->def_fg, has_bg, rbg, 0, 0, 0, 1, 175);
+            if (is_hdr) {
+                for (size_t c = 0; c < max_cols; ++c) {
+                    if (c > 0) riched_append_fmt(g, "-+-", 3, p->dim_fg, 0, 0, 0, 0, 0, 1, 165);
+                    append_repeat_char(g, '-', col_w[c] > 0 ? col_w[c] : 1, p->dim_fg, 0, 0, 165);
+                }
+                riched_append_fmt(g, "\r\n", 2, p->dim_fg, 0, 0, 0, 0, 0, 1, 165);
+            }
+        }
+    } else {
+        /* Wide / prose-heavy card layout */
+        riched_append_fmt(g, "----------------------------------------\r\n", 42, p->dim_fg, 0, 0, 0, 0, 0, 1, 155);
+        for (size_t r = 1; r < nrows; ++r) {
+            if (ccount[r] > 0 && grid[r][0][0]) {
+                riched_append_fmt(g, "  \xE2\x80\xA2 ", 6, p->heading_fg, 0, 0, 1, 0, 0, 0, 185);
+                nt_md_parse_inline(grid[r][0], strlen(grid[r][0]), &pl);
+                riched_emit_inline_spans(g, &pl, 0, 0, 0, 1);
+                riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 185);
+            }
+            for (size_t c = 1; c < ccount[r] && c < max_cols; ++c) {
+                if (!grid[r][c][0]) continue;
+                const char *hdr = (c < ccount[0] && grid[0][c][0]) ? grid[0][c] : "Value";
+                riched_append_fmt(g, "    ", 4, p->def_fg, 0, 0, 0, 0, 0, 0, 180);
+                riched_append_fmt(g, hdr, strlen(hdr), p->dim_fg, 0, 0, 1, 0, 0, 0, 175);
+                riched_append_fmt(g, ": ", 2, p->dim_fg, 0, 0, 1, 0, 0, 0, 175);
+                nt_md_parse_inline(grid[r][c], strlen(grid[r][c]), &pl);
+                riched_emit_inline_spans(g, &pl, 0, 0, 0, 0);
+                riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 180);
+            }
+            riched_append_fmt(g, "----------------------------------------\r\n", 42, p->dim_fg, 0, 0, 0, 0, 0, 1, 155);
+        }
+    }
+    nt_md_line_free(&pl);
+
+done:
+    for (size_t r = 0; r < nrows; ++r) nt_md_free_cells(grid[r], ccount[r]);
+    free(grid);
+    free(ccount);
+}
+
+static void flush_md_table(GuiState *g) {
+    if (!g || g->md_tbl_count == 0) return;
+    if (g->md_tbl_confirmed) {
+        riched_emit_md_table(g);
+    } else {
+        for (size_t i = 0; i < g->md_tbl_count; ++i) {
+            riched_emit_md_line(g, g->md_tbl_rows[i], strlen(g->md_tbl_rows[i]), 1);
+        }
+    }
+    free_md_table(g);
+}
+
+static void riched_process_bright_line(GuiState *g, const char *line, size_t len) {
+    if (!g->md_state.in_code_fence) {
+        if (g->md_tbl_count == 0) {
+            if (nt_md_is_table_row(line, len)) {
+                md_table_push_row(g, line, len);
+                return;
+            }
+        } else if (!g->md_tbl_confirmed) {
+            if (nt_md_is_table_sep(line, len)) {
+                g->md_tbl_confirmed = 1;
+                return;
+            }
+            flush_md_table(g);
+            if (nt_md_is_table_row(line, len)) {
+                md_table_push_row(g, line, len);
+                return;
+            }
+        } else {
+            if (nt_md_is_table_row(line, len)) {
+                md_table_push_row(g, line, len);
+                return;
+            }
+            flush_md_table(g);
+        }
+    } else if (g->md_tbl_count > 0) {
+        flush_md_table(g);
+    }
+    riched_emit_md_line(g, line, len, 1);
+}
+
 static void flush_md_pending_line(GuiState *g, int reset_fence) {
     if (!g || !g->use_riched) return;
     if (g->md_line_active) {
+        prune_transcript_links_from(g, g->md_line_start);
         CHARRANGE cr = { g->md_line_start, -1 };
         SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
         SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)L"");
         if (g->md_line_buf.len > 0) {
-            riched_emit_md_line(g, g->md_line_buf.data, g->md_line_buf.len, 0);
+            if (g->md_tbl_count > 0 && !g->md_state.in_code_fence &&
+                (g->md_tbl_confirmed ? nt_md_is_table_row(g->md_line_buf.data, g->md_line_buf.len)
+                                     : nt_md_is_table_sep(g->md_line_buf.data, g->md_line_buf.len))) {
+                riched_process_bright_line(g, g->md_line_buf.data, g->md_line_buf.len);
+            } else {
+                flush_md_table(g);
+                riched_emit_md_line(g, g->md_line_buf.data, g->md_line_buf.len, 0);
+            }
         }
         nt_sb_clear(&g->md_line_buf);
         g->md_line_active = 0;
         g->md_line_start = 0;
     }
+    flush_md_table(g);
     if (reset_fence) {
         nt_md_state_init(&g->md_state);
     }
@@ -607,14 +963,15 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
                 while (seg > 0 && data[pos + seg - 1] == '\r') --seg;
                 if (g->md_line_active) {
                     if (seg > 0) nt_sb_append(&g->md_line_buf, data + pos, seg);
+                    prune_transcript_links_from(g, g->md_line_start);
                     CHARRANGE cr = { g->md_line_start, -1 };
                     SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
                     SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)L"");
-                    riched_emit_md_line(g, g->md_line_buf.data, g->md_line_buf.len, 1);
+                    riched_process_bright_line(g, g->md_line_buf.data, g->md_line_buf.len);
                     nt_sb_clear(&g->md_line_buf);
                     g->md_line_active = 0;
                 } else {
-                    riched_emit_md_line(g, data + pos, seg, 1);
+                    riched_process_bright_line(g, data + pos, seg);
                 }
                 pos = (size_t)(nl - data) + 1;
             } else {
@@ -640,6 +997,30 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
     }
 
     flush_md_pending_line(g, 1);
+    if (col == NT_COL_DEFAULT) {
+        const GuiThemePalette *p = get_theme_palette(g);
+        NtMdParsedLine pl;
+        nt_md_line_init(&pl);
+        size_t pos = 0;
+        while (pos < len) {
+            const char *nl = (const char *)memchr(data + pos, '\n', len - pos);
+            size_t seg = nl ? (size_t)(nl - (data + pos)) : (len - pos);
+            size_t clean = seg;
+            while (clean > 0 && data[pos + clean - 1] == '\r') --clean;
+            if (clean > 0) {
+                nt_md_parse_inline(data + pos, clean, &pl);
+                riched_emit_inline_spans(g, &pl, 1, 0, 0, 0);
+            }
+            if (nl) {
+                riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 1, 180);
+                pos = (size_t)(nl - data) + 1;
+            } else {
+                break;
+            }
+        }
+        nt_md_line_free(&pl);
+        return;
+    }
     COLORREF fg = RGB(20, 20, 20);
     int bold = 0;
     color_to_style_themed(g, col, &fg, &bold);
@@ -661,6 +1042,8 @@ static void clear_transcript_ui(GuiState *g) {
     if (!g) return;
     nt_sb_clear(&g->transcript_log);
     free_transcript_chunks(g);
+    free_transcript_links(g);
+    free_md_table(g);
     nt_sb_clear(&g->md_line_buf);
     g->md_line_active = 0;
     g->md_line_start = 0;
@@ -708,6 +1091,8 @@ static void apply_transcript_theme(GuiState *g) {
         SendMessageW(g->h_transcript, EM_SETBKGNDCOLOR, 0, (LPARAM)p->bg);
     }
     SetWindowTextW(g->h_transcript, L"");
+    free_transcript_links(g);
+    free_md_table(g);
     nt_sb_clear(&g->md_line_buf);
     g->md_line_active = 0;
     g->md_line_start = 0;
@@ -4357,6 +4742,8 @@ static void create_main_controls(GuiState *g) {
     if (g->use_riched) {
         SendMessageW(g->h_transcript, EM_SETBKGNDCOLOR, 0, (LPARAM)get_theme_palette(g)->bg);
         SendMessageW(g->h_transcript, EM_EXLIMITTEXT, 0, (LPARAM)(4 * 1024 * 1024));
+        g->orig_transcript_proc = (WNDPROC)(intptr_t)SetWindowLongW(
+            g->h_transcript, GWL_WNDPROC, (LONG)(intptr_t)transcript_subclass_proc);
     } else {
         SendMessageW(g->h_transcript, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
         SendMessageW(g->h_transcript, EM_LIMITTEXT, (WPARAM)(4 * 1024 * 1024), 0);
@@ -4955,6 +5342,8 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     g.show_token_lines = 0;
     g.cur_split = LoadCursorW(NULL, (LPCWSTR)IDC_SIZEWE);
     g.cur_hsplit = LoadCursorW(NULL, (LPCWSTR)IDC_SIZENS);
+    g.cur_hand = LoadCursorW(NULL, (LPCWSTR)IDC_HAND);
+    if (!g.cur_hand) g.cur_hand = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     strcpy(g.status_text, "Ready");
     nt_sb_init(&g.transcript_log);
     nt_sb_init(&g.md_line_buf);
@@ -5252,6 +5641,8 @@ cleanup:
         g.h_find_dlg = NULL;
     }
     free_transcript_chunks(&g);
+    free_transcript_links(&g);
+    free_md_table(&g);
     nt_sb_free(&g.md_line_buf);
     nt_sb_free(&g.transcript_log);
     if (g.font_ui) DeleteObject(g.font_ui);
