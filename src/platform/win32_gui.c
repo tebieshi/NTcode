@@ -38,6 +38,9 @@
 #ifndef EM_FINDTEXTEXW
 #define EM_FINDTEXTEXW (WM_USER + 124)
 #endif
+#ifndef EM_GETTEXTRANGE
+#define EM_GETTEXTRANGE (WM_USER + 75)
+#endif
 #ifndef CFM_BACKCOLOR
 #define CFM_BACKCOLOR 0x04000000
 #endif
@@ -283,6 +286,7 @@ typedef struct NtTranscriptLink {
     long cp_min;
     long cp_max;
     char *url;
+    int is_titled;
 } NtTranscriptLink;
 
 typedef struct WorkerTask {
@@ -520,7 +524,7 @@ static void prune_transcript_links_from(GuiState *g, long cp_start) {
 }
 
 static void record_transcript_link(GuiState *g, long cp_min, long cp_max,
-                                   const char *url, size_t url_len) {
+                                   const char *url, size_t url_len, int is_titled) {
     if (!g || !url || url_len == 0 || cp_max <= cp_min) return;
     if (g->link_count >= g->link_cap) {
         size_t nc = g->link_cap ? g->link_cap * 2 : 32;
@@ -536,6 +540,7 @@ static void record_transcript_link(GuiState *g, long cp_min, long cp_max,
     g->links[g->link_count].cp_min = cp_min;
     g->links[g->link_count].cp_max = cp_max;
     g->links[g->link_count].url = copy;
+    g->links[g->link_count].is_titled = is_titled ? 1 : 0;
     g->link_count++;
 }
 
@@ -596,11 +601,82 @@ static const char *find_link_at_point(GuiState *g, int x, int y) {
     return found;
 }
 
+static int copy_transcript_selection_with_urls(GuiState *g) {
+    if (!g || !g->h_transcript || !g->use_riched) return -1;
+    CHARRANGE cr = { 0, 0 };
+    SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cr);
+    if (cr.cpMax <= cr.cpMin) return 0;
+
+    int has_titled = 0;
+    for (size_t i = 0; i < g->link_count; ++i) {
+        const NtTranscriptLink *lk = &g->links[i];
+        if (lk->is_titled && lk->cp_max > cr.cpMin && lk->cp_min < cr.cpMax) {
+            has_titled = 1;
+            break;
+        }
+    }
+    if (!has_titled) return -1; /* let RichEdit handle plain selection copy */
+
+    size_t span = (size_t)(cr.cpMax - cr.cpMin);
+    wchar_t *wbuf = (wchar_t *)calloc(span + 2, sizeof(wchar_t));
+    if (!wbuf) return -1;
+    TEXTRANGEW tr;
+    tr.chrg = cr;
+    tr.lpstrText = wbuf;
+    LRESULT got_l = SendMessageW(g->h_transcript, EM_GETTEXTRANGE, 0, (LPARAM)&tr);
+    if (got_l <= 0) {
+        free(wbuf);
+        return -1;
+    }
+    long got = (long)got_l;
+
+    NtStrBuf out;
+    nt_sb_init(&out);
+    long cursor = 0;
+    for (size_t i = 0; i < g->link_count; ++i) {
+        const NtTranscriptLink *lk = &g->links[i];
+        if (!lk->is_titled || !lk->url || !lk->url[0]) continue;
+        if (lk->cp_max <= cr.cpMin || lk->cp_min >= cr.cpMax) continue;
+        long e = (lk->cp_max < cr.cpMax) ? (lk->cp_max - cr.cpMin) : got;
+        if (e > cursor) {
+            wchar_t saved = wbuf[e];
+            wbuf[e] = L'\0';
+            char *u = nt_utf16_to_utf8(wbuf + cursor);
+            wbuf[e] = saved;
+            if (u) {
+                nt_normalize_line_endings(u, strlen(u), 1, &out);
+                free(u);
+            }
+            cursor = e;
+        }
+        nt_sb_append_str(&out, " (");
+        nt_sb_append_str(&out, lk->url);
+        nt_sb_append_char(&out, ')');
+    }
+    if (cursor < got) {
+        char *u = nt_utf16_to_utf8(wbuf + cursor);
+        if (u) {
+            nt_normalize_line_endings(u, strlen(u), 1, &out);
+            free(u);
+        }
+    }
+    free(wbuf);
+
+    int rc = copy_utf8_to_clipboard(g->hwnd, out.data ? out.data : "");
+    nt_sb_free(&out);
+    return (rc == 0) ? 0 : -1;
+}
+
 static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     GuiState *g = g_state;
     if (!g) return DefWindowProcW(hwnd, msg, wp, lp);
 
-    if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && g->cur_hand) {
+    if (msg == WM_COPY) {
+        if (copy_transcript_selection_with_urls(g) == 0) return 0;
+    } else if (msg == WM_KEYDOWN && (wp == 'C' || wp == VK_INSERT) &&
+               (GetKeyState(VK_CONTROL) & 0x8000)) {
+        if (copy_transcript_selection_with_urls(g) == 0) return 0;
+    } else if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && g->cur_hand) {
         POINT pt;
         GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
@@ -635,7 +711,8 @@ static void riched_append_fmt_link(GuiState *g, const char *utf8, size_t len,
                                    COLORREF fg, int has_bg, COLORREF bg,
                                    int bold, int italic, int underline,
                                    int mono, int y_height,
-                                   const char *link_url, size_t link_url_len) {
+                                   const char *link_url, size_t link_url_len,
+                                   int link_is_titled) {
     if (!g || !g->h_transcript || !utf8 || len == 0) return;
     char *tmp = (char *)malloc(len + 1);
     if (!tmp) return;
@@ -672,7 +749,7 @@ static void riched_append_fmt_link(GuiState *g, const char *utf8, size_t len,
     if (link_url && link_url_len > 0) {
         CHARRANGE cr_end = { -1, -1 };
         SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&cr_end);
-        record_transcript_link(g, cp_start, cr_end.cpMax, link_url, link_url_len);
+        record_transcript_link(g, cp_start, cr_end.cpMax, link_url, link_url_len, link_is_titled);
     }
 }
 
@@ -680,7 +757,7 @@ static void riched_append_fmt(GuiState *g, const char *utf8, size_t len,
                               COLORREF fg, int has_bg, COLORREF bg,
                               int bold, int italic, int underline,
                               int mono, int y_height) {
-    riched_append_fmt_link(g, utf8, len, fg, has_bg, bg, bold, italic, underline, mono, y_height, NULL, 0);
+    riched_append_fmt_link(g, utf8, len, fg, has_bg, bg, bold, italic, underline, mono, y_height, NULL, 0, 0);
 }
 
 static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int mono_base,
@@ -691,6 +768,9 @@ static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int 
         const NtMdSpan *sp = &pl->spans[i];
         const char *txt = pl->arena.data + sp->offset;
         const char *url = sp->url_len > 0 ? (pl->arena.data + sp->url_offset) : NULL;
+        int is_bold = bold_base || ((sp->flags & NT_MD_FLAG_BOLD) != 0);
+        int is_italic = ((sp->flags & NT_MD_FLAG_ITALIC) != 0);
+        int is_code = ((sp->flags & NT_MD_FLAG_CODE) != 0);
         switch (sp->kind) {
             case NT_MD_HEADING: {
                 int yh = (pl->heading_level == 1) ? 220 : (pl->heading_level == 2 ? 205 : 190);
@@ -698,13 +778,13 @@ static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int 
                 break;
             }
             case NT_MD_BOLD:
-                riched_append_fmt(g, txt, sp->len, p->bright_fg, has_row_bg, row_bg, 1, 0, 0, mono_base, base_yh);
+                riched_append_fmt(g, txt, sp->len, p->bright_fg, has_row_bg, row_bg, 1, is_italic, 0, mono_base, base_yh);
                 break;
             case NT_MD_ITALIC:
-                riched_append_fmt(g, txt, sp->len, p->def_fg, has_row_bg, row_bg, bold_base, 1, 0, mono_base, base_yh);
+                riched_append_fmt(g, txt, sp->len, is_bold ? p->bright_fg : p->def_fg, has_row_bg, row_bg, is_bold, 1, 0, mono_base, base_yh);
                 break;
             case NT_MD_CODE_INLINE:
-                riched_append_fmt(g, txt, sp->len, p->code_fg, 1, p->code_bg, bold_base, 0, 0, 1, 175);
+                riched_append_fmt(g, txt, sp->len, p->code_fg, 1, p->code_bg, is_bold, is_italic, 0, 1, 175);
                 break;
             case NT_MD_CODE_BLOCK:
                 riched_append_fmt(g, txt, sp->len, p->block_fg, 1, p->block_bg, 0, 0, 0, 1, 175);
@@ -713,16 +793,21 @@ static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int 
                 riched_append_fmt(g, txt, sp->len, p->dim_fg, 0, 0, 0, 0, 0, 1, 165);
                 break;
             case NT_MD_LINK_TEXT:
-                riched_append_fmt_link(g, txt, sp->len, p->link_fg, has_row_bg, row_bg,
-                                       bold_base, 0, 1, mono_base, base_yh, url, sp->url_len);
+                if (is_code) {
+                    riched_append_fmt_link(g, txt, sp->len, p->link_fg, 1, p->code_bg,
+                                           is_bold, is_italic, 1, 1, 175, url, sp->url_len, 1);
+                } else {
+                    riched_append_fmt_link(g, txt, sp->len, p->link_fg, has_row_bg, row_bg,
+                                           is_bold, is_italic, 1, mono_base, base_yh, url, sp->url_len, 1);
+                }
                 break;
             case NT_MD_LINK_URL:
                 riched_append_fmt_link(g, txt, sp->len, p->link_fg, has_row_bg, row_bg,
-                                       0, 0, 1, mono_base, mono_base ? 170 : 170, url, sp->url_len);
+                                       is_bold, is_italic, 1, mono_base, 170, url, sp->url_len, 0);
                 break;
             default:
-                riched_append_fmt(g, txt, sp->len, bold_base ? p->bright_fg : p->def_fg,
-                                  has_row_bg, row_bg, bold_base, 0, 0, mono_base, base_yh);
+                riched_append_fmt(g, txt, sp->len, is_bold ? p->bright_fg : p->def_fg,
+                                  has_row_bg, row_bg, is_bold, is_italic, 0, mono_base, base_yh);
                 break;
         }
     }

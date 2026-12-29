@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.3.2] - 2026-12-28
+
+### Fixed
+- **Nested inline Markdown parsing:** `**bold**` and `*italic*` now recursively parse nested inline `` `code` ``, `[label](url)` links (including backticked labels like `` [`repo`](url) ``), and bare URLs using composable `NT_MD_FLAG_BOLD` / `NT_MD_FLAG_ITALIC` / `NT_MD_FLAG_CODE` flags.
+
+### Changed
+- **Clean titled links with full-URL preservation:** Titled Markdown links (`[label](url)`) now display only the styled clickable link title in the transcript while still copying the clean URL on click, automatically expanding to `label (https://...)` with CRLF line endings when copying a selection (`Ctrl+C` / `Ctrl+Insert` / `WM_COPY`), and preserving the full raw Markdown URLs in **File → Save Transcript**.
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.3.2`.
+
 ## [1.3.1] - 2026-12-28
 
 ### Added

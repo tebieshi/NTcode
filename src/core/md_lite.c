@@ -27,11 +27,27 @@ void nt_md_line_free(NtMdParsedLine *pl) {
 
 static int push_span_url(NtMdParsedLine *pl, NtMdSpanKind kind,
                          const char *data, size_t len,
-                         const char *url, size_t url_len) {
+                         const char *url, size_t url_len,
+                         unsigned flags) {
     if (len == 0) return 0;
     if (kind == NT_MD_TEXT && url_len == 0 &&
         pl->count > 0 && pl->spans[pl->count - 1].kind == NT_MD_TEXT &&
-        pl->spans[pl->count - 1].url_len == 0) {
+        pl->spans[pl->count - 1].url_len == 0 &&
+        pl->spans[pl->count - 1].flags == flags) {
+        if (nt_sb_append(&pl->arena, data, len) != 0) return -1;
+        pl->spans[pl->count - 1].len += len;
+        return 0;
+    }
+    if (kind == NT_MD_BOLD && url_len == 0 &&
+        pl->count > 0 && pl->spans[pl->count - 1].kind == NT_MD_BOLD &&
+        pl->spans[pl->count - 1].flags == flags) {
+        if (nt_sb_append(&pl->arena, data, len) != 0) return -1;
+        pl->spans[pl->count - 1].len += len;
+        return 0;
+    }
+    if (kind == NT_MD_ITALIC && url_len == 0 &&
+        pl->count > 0 && pl->spans[pl->count - 1].kind == NT_MD_ITALIC &&
+        pl->spans[pl->count - 1].flags == flags) {
         if (nt_sb_append(&pl->arena, data, len) != 0) return -1;
         pl->spans[pl->count - 1].len += len;
         return 0;
@@ -55,12 +71,13 @@ static int push_span_url(NtMdParsedLine *pl, NtMdSpanKind kind,
     pl->spans[pl->count].len = len;
     pl->spans[pl->count].url_offset = uoff;
     pl->spans[pl->count].url_len = (url && url_len > 0) ? url_len : 0;
+    pl->spans[pl->count].flags = flags;
     pl->count++;
     return 0;
 }
 
 static int push_span(NtMdParsedLine *pl, NtMdSpanKind kind, const char *data, size_t len) {
-    return push_span_url(pl, kind, data, len, NULL, 0);
+    return push_span_url(pl, kind, data, len, NULL, 0, 0u);
 }
 
 static int is_hr_line(const char *s, size_t len) {
@@ -88,7 +105,7 @@ static int is_url_trailing_punct(char c) {
             c == '!' || c == '?' || c == ')' || c == ']');
 }
 
-static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
+static int parse_inline(const char *s, size_t len, unsigned flags, int depth, NtMdParsedLine *out) {
     size_t i = 0;
     while (i < len) {
         char c = s[i];
@@ -98,35 +115,48 @@ static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
             size_t j = i + 1;
             while (j < len && s[j] != '`') ++j;
             if (j < len && j > i + 1) {
-                if (push_span(out, NT_MD_CODE_INLINE, s + i + 1, j - i - 1) != 0) return -1;
+                if (push_span_url(out, NT_MD_CODE_INLINE, s + i + 1, j - i - 1,
+                                  NULL, 0, flags | NT_MD_FLAG_CODE) != 0) return -1;
                 i = j + 1;
                 continue;
             }
         }
 
-        /* Bold: **...** */
+        /* Bold: **...** (recursively parses nested code, links, italic, bare URLs) */
         if (c == '*' && i + 1 < len && s[i + 1] == '*') {
             size_t j = i + 2;
             while (j + 1 < len && !(s[j] == '*' && s[j + 1] == '*')) ++j;
             if (j + 1 < len && j > i + 2) {
-                if (push_span(out, NT_MD_BOLD, s + i + 2, j - (i + 2)) != 0) return -1;
+                if (depth < 4) {
+                    if (parse_inline(s + i + 2, j - (i + 2), flags | NT_MD_FLAG_BOLD, depth + 1, out) != 0)
+                        return -1;
+                } else {
+                    if (push_span_url(out, NT_MD_BOLD, s + i + 2, j - (i + 2),
+                                      NULL, 0, flags | NT_MD_FLAG_BOLD) != 0) return -1;
+                }
                 i = j + 2;
                 continue;
             }
         }
 
-        /* Italic: *...* */
+        /* Italic: *...* (recursively parses nested code, links, bold, bare URLs) */
         if (c == '*' && i + 1 < len && s[i + 1] != '*' && s[i + 1] != ' ' && s[i + 1] != '\t') {
             size_t j = i + 1;
             while (j < len && s[j] != '*') ++j;
             if (j < len && j > i + 1 && s[j - 1] != ' ' && s[j - 1] != '\t') {
-                if (push_span(out, NT_MD_ITALIC, s + i + 1, j - i - 1) != 0) return -1;
+                if (depth < 4) {
+                    if (parse_inline(s + i + 1, j - i - 1, flags | NT_MD_FLAG_ITALIC, depth + 1, out) != 0)
+                        return -1;
+                } else {
+                    if (push_span_url(out, NT_MD_ITALIC, s + i + 1, j - i - 1,
+                                      NULL, 0, flags | NT_MD_FLAG_ITALIC) != 0) return -1;
+                }
                 i = j + 1;
                 continue;
             }
         }
 
-        /* Link: [label](url) */
+        /* Titled link: [label](url) -> hide verbose URL visually, preserve in span metadata */
         if (c == '[') {
             size_t rb = i + 1;
             while (rb < len && s[rb] != ']' && s[rb] != '[') ++rb;
@@ -134,12 +164,17 @@ static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
                 size_t rp = rb + 2;
                 while (rp < len && s[rp] != ')') ++rp;
                 if (rp < len && rp > rb + 2) {
+                    const char *lbl = s + i + 1;
+                    size_t llen = rb - (i + 1);
                     const char *url = s + rb + 2;
                     size_t ulen = rp - (rb + 2);
-                    if (push_span_url(out, NT_MD_LINK_TEXT, s + i + 1, rb - (i + 1), url, ulen) != 0) return -1;
-                    if (push_span(out, NT_MD_TEXT, " (", 2) != 0) return -1;
-                    if (push_span_url(out, NT_MD_LINK_URL, url, ulen, url, ulen) != 0) return -1;
-                    if (push_span(out, NT_MD_TEXT, ")", 1) != 0) return -1;
+                    unsigned lflags = flags;
+                    if (llen >= 3 && lbl[0] == '`' && lbl[llen - 1] == '`') {
+                        lbl += 1;
+                        llen -= 2;
+                        lflags |= NT_MD_FLAG_CODE;
+                    }
+                    if (push_span_url(out, NT_MD_LINK_TEXT, lbl, llen, url, ulen, lflags) != 0) return -1;
                     i = rp + 1;
                     continue;
                 }
@@ -155,13 +190,16 @@ static int parse_inline(const char *s, size_t len, NtMdParsedLine *out) {
             while (j < len && !is_url_stop(s[j])) ++j;
             while (j > i + scheme_len && is_url_trailing_punct(s[j - 1])) --j;
             if (j > i + scheme_len) {
-                if (push_span_url(out, NT_MD_LINK_URL, s + i, j - i, s + i, j - i) != 0) return -1;
+                if (push_span_url(out, NT_MD_LINK_URL, s + i, j - i, s + i, j - i, flags) != 0) return -1;
                 i = j;
                 continue;
             }
         }
 
-        if (push_span(out, NT_MD_TEXT, &c, 1) != 0) return -1;
+        NtMdSpanKind tk = NT_MD_TEXT;
+        if ((flags & NT_MD_FLAG_BOLD) && !(flags & NT_MD_FLAG_ITALIC)) tk = NT_MD_BOLD;
+        else if ((flags & NT_MD_FLAG_ITALIC) && !(flags & NT_MD_FLAG_BOLD)) tk = NT_MD_ITALIC;
+        if (push_span_url(out, tk, &c, 1, NULL, 0, flags) != 0) return -1;
         ++i;
     }
     return 0;
@@ -176,7 +214,7 @@ int nt_md_parse_inline(const char *line, size_t len, NtMdParsedLine *out) {
     if (!line) return 0;
     while (len > 0 && line[len - 1] == '\r') --len;
     if (len == 0) return 0;
-    return parse_inline(line, len, out);
+    return parse_inline(line, len, 0u, 0, out);
 }
 
 size_t nt_md_inline_visible_len(const char *line, size_t len) {
@@ -259,10 +297,10 @@ int nt_md_parse_line(NtMdState *st, const char *line, size_t len, NtMdParsedLine
     if (bi + 2 <= len && (line[bi] == '-' || line[bi] == '*') && line[bi + 1] == ' ') {
         if (bi > 0 && push_span(out, NT_MD_TEXT, line, bi) != 0) return -1;
         if (push_span(out, NT_MD_TEXT, "  \xE2\x80\xA2 ", 6) != 0) return -1;
-        return parse_inline(line + bi + 2, len - (bi + 2), out);
+        return parse_inline(line + bi + 2, len - (bi + 2), 0u, 0, out);
     }
 
-    return parse_inline(line, len, out);
+    return parse_inline(line, len, 0u, 0, out);
 }
 
 /* --- Markdown pipe-table helpers --- */

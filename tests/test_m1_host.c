@@ -1192,18 +1192,20 @@ static int test_md_lite_parser(void) {
     CHECK(pl.heading_level == 2 && pl.count == 1 && pl.spans[0].kind == NT_MD_HEADING, "heading span");
     CHECK(pl.spans[0].len == 11 && memcmp(pl.arena.data + pl.spans[0].offset, "Win2K Notes", 11) == 0, "heading text");
 
-    /* Inline bold, italic, code, link */
+    /* Inline bold, italic, code, titled link (URL stored as metadata, hidden visually) */
     const char *inl = "Use **bold**, *em*, `cmd.exe`, and [Docs](https://learn.microsoft.com)!";
     CHECK(nt_md_parse_line(&st, inl, strlen(inl), &pl) == 0, "parse inline");
-    int saw_bold = 0, saw_it = 0, saw_code = 0, saw_lt = 0, saw_lu = 0;
+    int saw_bold = 0, saw_it = 0, saw_code = 0, saw_lt = 0;
     for (size_t i = 0; i < pl.count; ++i) {
         if (pl.spans[i].kind == NT_MD_BOLD) saw_bold = 1;
         if (pl.spans[i].kind == NT_MD_ITALIC) saw_it = 1;
         if (pl.spans[i].kind == NT_MD_CODE_INLINE) saw_code = 1;
-        if (pl.spans[i].kind == NT_MD_LINK_TEXT) saw_lt = 1;
-        if (pl.spans[i].kind == NT_MD_LINK_URL) saw_lu = 1;
+        if (pl.spans[i].kind == NT_MD_LINK_TEXT) {
+            CHECK(pl.spans[i].url_len == 27, "titled link url metadata len");
+            saw_lt = 1;
+        }
     }
-    CHECK(saw_bold && saw_it && saw_code && saw_lt && saw_lu, "all inline spans detected");
+    CHECK(saw_bold && saw_it && saw_code && saw_lt, "all inline spans detected");
 
     /* Bullet list */
     const char *bul = "- Item **one**";
@@ -1285,7 +1287,7 @@ static int test_md_lite_tables_and_links(void) {
     nt_md_state_init(&st);
     nt_md_line_init(&pl);
 
-    /* Markdown link stores clean URL on both text and URL spans without parens. */
+    /* Titled link hides raw URL visually (0 NT_MD_LINK_URL spans) and keeps clean URL metadata. */
     const char *lk = "[Docs](https://learn.microsoft.com/a)";
     CHECK(nt_md_parse_line(&st, lk, strlen(lk), &pl) == 0, "parse md link");
     int saw_lt = 0, saw_lu = 0;
@@ -1297,14 +1299,49 @@ static int test_md_lite_tables_and_links(void) {
                   "link text url metadata");
             saw_lt = 1;
         }
-        if (sp->kind == NT_MD_LINK_URL) {
-            CHECK(sp->len == sp->url_len &&
-                  memcmp(pl.arena.data + sp->offset, "https://learn.microsoft.com/a", 29) == 0,
-                  "link url clean text");
-            saw_lu = 1;
+        if (sp->kind == NT_MD_LINK_URL) saw_lu = 1;
+    }
+    CHECK(saw_lt && !saw_lu, "titled link hides raw url span");
+
+    /* Nested bold + backticked link (real grep.app output shape). */
+    const char *bl = "**1. Seed — [`mcmilk/7-Zip-zstd`](https://github.com/mcmilk/7-Zip-zstd/blob/master/a.c)**";
+    CHECK(nt_md_parse_line(&st, bl, strlen(bl), &pl) == 0, "parse bold backtick link");
+    int saw_bl = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        const NtMdSpan *sp = &pl.spans[i];
+        if (sp->kind == NT_MD_LINK_TEXT) {
+            CHECK(sp->len == 17 && memcmp(pl.arena.data + sp->offset, "mcmilk/7-Zip-zstd", 17) == 0, "unwrapped code link label");
+            CHECK((sp->flags & (NT_MD_FLAG_BOLD | NT_MD_FLAG_CODE)) == (NT_MD_FLAG_BOLD | NT_MD_FLAG_CODE), "bold+code link flags");
+            CHECK(sp->url_len == 52 && memcmp(pl.arena.data + sp->url_offset, "https://github.com/mcmilk/7-Zip-zstd/blob/master/a.c", 52) == 0, "bold link url");
+            saw_bl = 1;
         }
     }
-    CHECK(saw_lt && saw_lu, "saw link text and url");
+    CHECK(saw_bl, "saw nested bold backtick link");
+
+    /* Nested bold + inline code, italic + link, and bold + bare URL. */
+    const char *bc = "**run `reg_query` now**";
+    CHECK(nt_md_parse_line(&st, bc, strlen(bc), &pl) == 0, "parse bold code");
+    int saw_bc = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        if (pl.spans[i].kind == NT_MD_CODE_INLINE && (pl.spans[i].flags & NT_MD_FLAG_BOLD)) saw_bc = 1;
+    }
+    CHECK(saw_bc, "bold inline code");
+
+    const char *il = "*see [Win2K](https://example.com)*";
+    CHECK(nt_md_parse_line(&st, il, strlen(il), &pl) == 0, "parse italic link");
+    int saw_il = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        if (pl.spans[i].kind == NT_MD_LINK_TEXT && (pl.spans[i].flags & NT_MD_FLAG_ITALIC)) saw_il = 1;
+    }
+    CHECK(saw_il, "italic link");
+
+    const char *bu = "**visit https://example.com/ok**";
+    CHECK(nt_md_parse_line(&st, bu, strlen(bu), &pl) == 0, "parse bold bare url");
+    int saw_bu = 0;
+    for (size_t i = 0; i < pl.count; ++i) {
+        if (pl.spans[i].kind == NT_MD_LINK_URL && (pl.spans[i].flags & NT_MD_FLAG_BOLD)) saw_bu = 1;
+    }
+    CHECK(saw_bu, "bold bare url");
 
     /* Bare URL trims trailing punctuation. */
     const char *bare = "See https://example.com/path.";
@@ -1380,7 +1417,7 @@ int main(void) {
     fails += test_ui_theme_config();
     fails += test_md_lite_tables_and_links();
     if (fails == 0) {
-        printf("All 28 v1.3.1 host tests PASSED.\n");
+        printf("All 28 v1.3.2 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

@@ -20,7 +20,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.3.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.3.2 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,

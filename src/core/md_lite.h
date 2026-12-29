@@ -20,12 +20,17 @@ typedef enum NtMdSpanKind {
     NT_MD_LINK_URL
 } NtMdSpanKind;
 
+#define NT_MD_FLAG_BOLD   1u
+#define NT_MD_FLAG_ITALIC 2u
+#define NT_MD_FLAG_CODE   4u
+
 typedef struct NtMdSpan {
     NtMdSpanKind kind;
     size_t offset;
     size_t len;
     size_t url_offset;
     size_t url_len;
+    unsigned flags;
 } NtMdSpan;
 
 typedef struct NtMdParsedLine {
