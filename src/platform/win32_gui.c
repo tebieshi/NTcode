@@ -4,8 +4,10 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <objbase.h>
 #include <richedit.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +44,7 @@
 #define WM_APP_APPROVAL   (WM_APP + 5)
 #define WM_APP_TURN_DONE  (WM_APP + 6)
 #define WM_APP_TRAY       (WM_APP + 7)
+#define WM_APP_CWD        (WM_APP + 8)
 
 #define NTCODE_TRAY_ID    1
 #define IDI_NTCODE        101
@@ -64,8 +67,10 @@ enum {
     ID_LBL_TRANSCRIPT,
     ID_LBL_PROMPT,
     ID_SPLITTER,
+    ID_BTN_OPEN_WS,
 
     /* Menu commands */
+    IDM_FILE_OPEN_WORKSPACE = 2000,
     IDM_FILE_SETTINGS = 2001,
     IDM_FILE_SETUP,
     IDM_FILE_OPEN_CONFIG,
@@ -174,6 +179,7 @@ typedef struct GuiState {
     int show_token_lines;
 
     HWND h_lbl_ws;
+    HWND h_btn_open_ws;
     HWND h_tree;
     HWND h_lbl_mode;
     HWND h_mode_combo;
@@ -341,10 +347,25 @@ static void append_transcript_line(GuiState *g, NtColor col, const char *utf8) {
 
 static void update_title(GuiState *g) {
     if (!g || !g->hwnd) return;
-    char title[256];
-    snprintf(title, sizeof(title), "NTcode - %s [%s]",
-             g->cfg->model[0] ? g->cfg->model : "(no model)",
-             nt_config_mode_name(g->cfg->approval_mode));
+    const char *cwd = g->session ? nt_session_cwd(g->session) : NULL;
+    const char *leaf = NULL;
+    if (cwd && cwd[0]) {
+        const char *s1 = strrchr(cwd, '\\');
+        const char *s2 = strrchr(cwd, '/');
+        const char *sep = (s1 > s2) ? s1 : s2;
+        leaf = (sep && sep[1]) ? (sep + 1) : cwd;
+    }
+    char title[384];
+    if (leaf && leaf[0]) {
+        snprintf(title, sizeof(title), "NTcode - %s - %s [%s]",
+                 leaf,
+                 g->cfg->model[0] ? g->cfg->model : "(no model)",
+                 nt_config_mode_name(g->cfg->approval_mode));
+    } else {
+        snprintf(title, sizeof(title), "NTcode - %s [%s]",
+                 g->cfg->model[0] ? g->cfg->model : "(no model)",
+                 nt_config_mode_name(g->cfg->approval_mode));
+    }
     set_window_utf8(g->hwnd, title);
 }
 
@@ -459,9 +480,11 @@ static void set_busy_ui(GuiState *g, int busy) {
     EnableWindow(g->h_btn_undo, idle);
     EnableWindow(g->h_btn_clear, idle);
     EnableWindow(g->h_btn_caps, idle);
+    EnableWindow(g->h_btn_open_ws, idle);
     EnableWindow(g->h_mode_combo, idle);
     if (g->hmenu) {
         UINT mf = MF_BYCOMMAND | (idle ? MF_ENABLED : MF_GRAYED);
+        EnableMenuItem(g->hmenu, IDM_FILE_OPEN_WORKSPACE, mf);
         EnableMenuItem(g->hmenu, IDM_FILE_SETTINGS, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_AUDIT, mf);
         EnableMenuItem(g->hmenu, IDM_MODE_CONFIRM, mf);
@@ -709,6 +732,13 @@ static void gui_cb_mode_changed(NtApprovalMode mode, void *ctx) {
     GuiState *g = (GuiState *)ctx;
     if (!g || !g->hwnd) return;
     PostMessageW(g->hwnd, WM_APP_MODE, (WPARAM)mode, 0);
+}
+
+static void gui_cb_cwd_changed(const char *new_cwd, void *ctx) {
+    (void)new_cwd;
+    GuiState *g = (GuiState *)ctx;
+    if (!g || !g->hwnd) return;
+    PostMessageW(g->hwnd, WM_APP_CWD, 0, 0);
 }
 
 static void gui_cb_status(const char *status_text, void *ctx) {
@@ -1247,6 +1277,62 @@ static void do_undo_action(GuiState *g) {
     refresh_workspace_tree(g);
 }
 
+static int CALLBACK ws_browse_cb(HWND hwnd, UINT msg, LPARAM lp, LPARAM data) {
+    (void)lp;
+    if (msg == BFFM_INITIALIZED && data) {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, (WPARAM)TRUE, data);
+    }
+    return 0;
+}
+
+static void pick_and_switch_workspace(GuiState *g) {
+    if (!g || g->is_busy || !g->session) return;
+
+    const char *cur_cwd = nt_session_cwd(g->session);
+    wchar_t *wcur = nt_utf8_to_utf16(cur_cwd ? cur_cwd : "");
+
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int did_coinit = (hr_co == S_OK || hr_co == S_FALSE);
+
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.hwndOwner = g->hwnd;
+    bi.lpszTitle = L"Select workspace folder for NTcode:";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    bi.lpfn = ws_browse_cb;
+    bi.lParam = (LPARAM)wcur;
+
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    wchar_t wpicked[MAX_PATH];
+    memset(wpicked, 0, sizeof(wpicked));
+    BOOL got = FALSE;
+    if (pidl) {
+        got = SHGetPathFromIDListW(pidl, wpicked);
+        CoTaskMemFree(pidl);
+    }
+
+    if (did_coinit) CoUninitialize();
+    free(wcur);
+
+    if (!got || !wpicked[0]) return;
+
+    char *picked_u = nt_utf16_to_utf8(wpicked);
+    if (!picked_u) return;
+
+    char err[256] = {0};
+    if (nt_session_set_cwd(g->session, picked_u, err, sizeof(err)) == 0) {
+        char msg[MAX_PATH * 3 + 64];
+        snprintf(msg, sizeof(msg), "\n--- Workspace: %s (conversation reset) ---",
+                 nt_session_cwd(g->session));
+        append_transcript_line(g, NT_COL_CYAN, msg);
+        refresh_workspace_tree(g);
+        update_title(g);
+    } else {
+        append_transcript_line(g, NT_COL_RED, err[0] ? err : "[ERROR] failed to open workspace folder");
+    }
+    free(picked_u);
+}
+
 static void do_clear_action(GuiState *g) {
     if (!g || g->is_busy || !g->session) return;
     nt_session_clear(g->session);
@@ -1277,6 +1363,8 @@ static HMENU build_menu_bar(void) {
     HMENU mbar = CreateMenu();
 
     HMENU m_file = CreatePopupMenu();
+    AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN_WORKSPACE, L"Open &Workspace Folder...");
+    AppendMenuW(m_file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SETTINGS, L"&Settings / Connection...");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_SETUP, L"Run Setup &Wizard...");
     AppendMenuW(m_file, MF_STRING, IDM_FILE_OPEN_CONFIG, L"&Open Config in Notepad");
@@ -1338,14 +1426,15 @@ static void layout_controls(GuiState *g, int cw, int ch) {
     if (usable_h < 200) usable_h = 200;
 
     /* Left sidebar */
-    MoveWindow(g->h_lbl_ws, pad, pad, side_w, 16, TRUE);
+    MoveWindow(g->h_lbl_ws, pad, pad + 1, (side_w > 60) ? (side_w - 58) : side_w, 16, TRUE);
+    MoveWindow(g->h_btn_open_ws, pad + side_w - 54, pad - 2, 54, 20, TRUE);
 
     int btn_h = 24;
     int btn_w = (side_w - 6) / 2;
     int bottom_row2_y = usable_h - pad - btn_h;
     int bottom_row1_y = bottom_row2_y - 6 - btn_h;
     int mode_y = bottom_row1_y - 8 - 22;
-    int tree_y = pad + 18;
+    int tree_y = pad + 21;
     int tree_h = mode_y - 8 - tree_y;
     if (tree_h < 60) tree_h = 60;
 
@@ -1466,6 +1555,11 @@ static void create_main_controls(GuiState *g) {
                                   WS_CHILD | WS_VISIBLE,
                                   0, 0, 100, 16, g->hwnd, (HMENU)(intptr_t)ID_LBL_WORKSPACE, g->hinst, NULL);
     SendMessageW(g->h_lbl_ws, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
+
+    g->h_btn_open_ws = CreateWindowExW(0, L"BUTTON", L"Open...",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                       0, 0, 54, 20, g->hwnd, (HMENU)(intptr_t)ID_BTN_OPEN_WS, g->hinst, NULL);
+    SendMessageW(g->h_btn_open_ws, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     g->h_tree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP |
@@ -1726,6 +1820,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     free(wa);
                     return 0;
                 }
+                case IDM_FILE_OPEN_WORKSPACE:
+                case ID_BTN_OPEN_WS:
+                    pick_and_switch_workspace(g);
+                    return 0;
                 case IDM_FILE_SETTINGS:
                     show_settings_dialog(g);
                     return 0;
@@ -1843,6 +1941,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_APP_MODE:
             sync_mode_ui(g);
+            return 0;
+
+        case WM_APP_CWD:
+            refresh_workspace_tree(g);
+            update_title(g);
             return 0;
 
         case WM_APP_APPROVAL: {
@@ -2034,6 +2137,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     cbs.on_usage = gui_cb_usage;
     cbs.on_ask_approval = gui_cb_ask_approval;
     cbs.on_mode_changed = gui_cb_mode_changed;
+    cbs.on_cwd_changed = gui_cb_cwd_changed;
     cbs.on_status = gui_cb_status;
     cbs.should_cancel = gui_cb_should_cancel;
     cbs.ctx = &g;

@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.0.4] - 2026-12-28
+
+### Added
+- Workspace folder switcher in GUI (**File → Open Workspace Folder...** and sidebar **Open...** button via Win2K-native `SHBrowseForFolderW`), rebinding `.ntcode\ntcode.db`, resetting conversation/system prompt, refreshing the file tree, and showing the active folder name in the window title.
+- `/cd <dir>` slash command (works in both Console REPL and GUI, automatically refreshing the GUI workspace tree and title bar) and `--cwd <dir>` CLI flag.
+
+### Changed
+- Bumped version strings, `User-Agent`, and Win32 `VS_VERSION_INFO` to `1.0.4`.
+
 ## [1.0.3] - 2026-12-28
 
 Hardening, concurrency, Win2K reliability, and cross-platform build readiness update.

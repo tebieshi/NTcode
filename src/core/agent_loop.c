@@ -14,11 +14,12 @@
 #include "core/tools_dispatch.h"
 #include "net/llm_client.h"
 #include "platform/console_ui.h"
+#include "platform/utf.h"
 #include "tools/fs_tools.h"
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.0.3 (i686-nt5.0)"
+#define AGENT_VERSION "1.0.4 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -439,6 +440,60 @@ void nt_session_clear(NtAgentSession *s) {
     add_system_prompt(s);
 }
 
+int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, size_t errlen) {
+    if (!s || !new_dir || !new_dir[0]) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "missing directory path");
+        return -1;
+    }
+
+    wchar_t *wdir = nt_utf8_to_utf16(new_dir);
+    if (!wdir) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid UTF-8 path");
+        return -1;
+    }
+    BOOL ok = SetCurrentDirectoryW(wdir);
+    DWORD gle = ok ? 0 : GetLastError();
+    free(wdir);
+    if (!ok) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "cannot open directory '%s' (err %lu)",
+                     new_dir, (unsigned long)gle);
+        }
+        return -1;
+    }
+
+    if (nt_fs_get_cwd(s->cwd, sizeof(s->cwd)) != 0) {
+        snprintf(s->cwd, sizeof(s->cwd), "%s", new_dir);
+    }
+
+    /* Rebind SQLite store to the new workspace's .ntcode\ntcode.db. */
+    if (s->store) {
+        nt_store_close(s->store);
+        s->store = NULL;
+    }
+    make_session_id(s->session_id);
+    s->user_turn = 0;
+
+    ensure_db_parent_dir(s->cfg->db_path);
+    char dberr[256] = {0};
+    s->store = nt_store_open(s->cfg->db_path, dberr, sizeof(dberr));
+    if (s->store) {
+        nt_store_create_session(s->store, s->session_id, s->cfg->model, s->cwd, NULL, 0);
+    } else if (dberr[0]) {
+        char warn[300];
+        snprintf(warn, sizeof(warn), "[warn] SQLite store disabled: %s", dberr);
+        emit_println(s, NT_COL_YELLOW, warn);
+    }
+
+    nt_history_clear(&s->hist);
+    add_system_prompt(s);
+
+    if (s->cbs.on_cwd_changed) {
+        s->cbs.on_cwd_changed(s->cwd, s->cbs.ctx);
+    }
+    return 0;
+}
+
 int nt_session_undo(NtAgentSession *s, char *summary_out, size_t summary_len) {
     if (summary_out && summary_len) summary_out[0] = '\0';
     if (!s || !s->store) {
@@ -731,6 +786,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
         emit_println(s, NT_COL_CYAN,
             "Commands:\n"
             "  /help                  Show this help\n"
+            "  /cd <dir>              Switch workspace folder (resets conversation)\n"
             "  /caps                  Show detected OS capabilities\n"
             "  /mode <audit|confirm|yolo>\n"
             "  /model <name>          Switch active model\n"
@@ -740,6 +796,19 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "  /usage                 Show cumulative token usage\n"
             "  /clear                 Reset conversation history\n"
             "  /quit                  Exit NTcode");
+        return 0;
+    }
+    if (strncmp(line, "/cd ", 4) == 0) {
+        const char *dir = line + 4;
+        while (*dir == ' ' || *dir == '\t') ++dir;
+        char err[256] = {0};
+        if (nt_session_set_cwd(s, dir, err, sizeof(err)) == 0) {
+            char msg[MAX_PATH * 2 + 64];
+            snprintf(msg, sizeof(msg), "Workspace: %s (conversation reset)", s->cwd);
+            emit_println(s, NT_COL_CYAN, msg);
+        } else {
+            emit_println(s, NT_COL_RED, err[0] ? err : "Failed to switch workspace.");
+        }
         return 0;
     }
     if (strcmp(line, "/caps") == 0) {

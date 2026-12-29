@@ -20,7 +20,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.0.3 (i686-nt5.0)"
+#define NTCODE_VERSION "1.0.4 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -37,6 +37,7 @@ static void print_usage(FILE *out) {
             "  ntcode --version | --help\n\n"
             "Options:\n"
             "  --config <path>            Config JSON path (default: ./ntcode.json or Documents\\NTcode\\config.json)\n"
+            "  --cwd <dir>                Start in the specified workspace directory\n"
             "  --base-url <url>           OpenAI-compatible API base URL\n"
             "  --api-key <key>            API key (or NTCODE_API_KEY / OPENAI_API_KEY)\n"
             "  --model <name>             Model identifier\n"
@@ -483,6 +484,7 @@ int main(int argc, char **argv) {
 
     /* Parse agent session flags */
     const char *config_path = NULL;
+    const char *cli_cwd = NULL;
     const char *one_shot = NULL;
     const char *cli_base_url = NULL;
     const char *cli_api_key = NULL;
@@ -499,6 +501,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             config_path = argv[++i];
+        } else if (strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
+            cli_cwd = argv[++i];
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             one_shot = argv[++i];
         } else if (strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) {
@@ -531,6 +535,18 @@ int main(int argc, char **argv) {
             print_usage(stderr);
             return 2;
         }
+    }
+
+    if (cli_cwd && cli_cwd[0]) {
+#ifdef _WIN32
+        wchar_t *wcwd = nt_utf8_to_utf16(cli_cwd);
+        if (!wcwd || !SetCurrentDirectoryW(wcwd)) {
+            free(wcwd);
+            fprintf(stderr, "Cannot open --cwd directory: %s\n", cli_cwd);
+            return 2;
+        }
+        free(wcwd);
+#endif
     }
 
     char exe_dir[512] = {0};

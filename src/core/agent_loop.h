@@ -20,6 +20,7 @@ typedef struct NtAgentCallbacks {
                                        const char *reason,
                                        void *ctx);
     void (*on_mode_changed)(NtApprovalMode mode, void *ctx);
+    void (*on_cwd_changed)(const char *new_cwd, void *ctx);
     void (*on_status)(const char *status_text, void *ctx);
     int  (*should_cancel)(void *ctx);
     void *ctx;
@@ -40,6 +41,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line);
 int nt_session_undo(NtAgentSession *s, char *summary_out, size_t summary_len);
 
 void nt_session_clear(NtAgentSession *s);
+int  nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, size_t errlen);
 void nt_session_set_thinking(NtAgentSession *s, int show);
 int  nt_session_get_thinking(const NtAgentSession *s);
 const char *nt_session_cwd(const NtAgentSession *s);
