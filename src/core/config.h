@@ -23,6 +23,7 @@ typedef enum NtApprovalMode {
 typedef struct NtConfig {
     char base_url[256];
     char api_key[256];
+    int api_key_from_env;
     char model[128];
     char reasoning_effort[32];
     NtReasoningHistory reasoning_history;
@@ -44,8 +45,8 @@ typedef struct NtConfig {
     int trust_cwd;
     int plain_ui;
 
-    char db_path[260];
-    char config_path[260];
+    char db_path[780];
+    char config_path[780];
 } NtConfig;
 
 void nt_config_init(NtConfig *cfg);
@@ -54,7 +55,7 @@ void nt_config_free(NtConfig *cfg);
 /* Load JSON config file into cfg (fields absent from JSON are left unchanged). */
 int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t errlen);
 
-/* Load defaults -> config file (explicit or ./ntcode.json or exe-dir) -> env vars. */
+/* Load defaults -> config file (explicit, ./ntcode.json, Documents\NTcode\config.json, or exe-dir) -> env vars. */
 int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
                             const char *exe_dir, char *errbuf, size_t errlen);
 

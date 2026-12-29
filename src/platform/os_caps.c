@@ -21,9 +21,22 @@ typedef struct NtRtlOsVersionInfoExW {
     BYTE  wReserved;
 } NtRtlOsVersionInfoExW;
 
+typedef struct NT_MEMORYSTATUSEX {
+    DWORD     dwLength;
+    DWORD     dwMemoryLoad;
+    DWORDLONG ullTotalPhys;
+    DWORDLONG ullAvailPhys;
+    DWORDLONG ullTotalPageFile;
+    DWORDLONG ullAvailPageFile;
+    DWORDLONG ullTotalVirtual;
+    DWORDLONG ullAvailVirtual;
+    DWORDLONG ullAvailExtendedVirtual;
+} NT_MEMORYSTATUSEX;
+
 typedef LONG (WINAPI *PFN_RtlGetVersion)(NtRtlOsVersionInfoExW *);
 typedef BOOL (WINAPI *PFN_IsWow64Process)(HANDLE, PBOOL);
 typedef VOID (WINAPI *PFN_GetNativeSystemInfo)(LPSYSTEM_INFO);
+typedef BOOL (WINAPI *PFN_GlobalMemoryStatusEx)(NT_MEMORYSTATUSEX *);
 
 #ifndef PROCESSOR_ARCHITECTURE_AMD64
 #define PROCESSOR_ARCHITECTURE_AMD64 9
@@ -179,12 +192,23 @@ void nt_os_caps_probe(NtOsCaps *caps) {
         caps->cpu_count = si.dwNumberOfProcessors;
     }
 
-    MEMORYSTATUS ms;
-    memset(&ms, 0, sizeof(ms));
-    ms.dwLength = sizeof(ms);
-    GlobalMemoryStatus(&ms);
-    caps->ram_total_mb = (uint32_t)(ms.dwTotalPhys / (1024u * 1024u));
-    caps->ram_avail_mb = (uint32_t)(ms.dwAvailPhys / (1024u * 1024u));
+    PFN_GlobalMemoryStatusEx pGlobalMemoryStatusEx = k32
+        ? (PFN_GlobalMemoryStatusEx)(void *)GetProcAddress(k32, "GlobalMemoryStatusEx")
+        : NULL;
+    NT_MEMORYSTATUSEX mse;
+    memset(&mse, 0, sizeof(mse));
+    mse.dwLength = sizeof(mse);
+    if (pGlobalMemoryStatusEx && pGlobalMemoryStatusEx(&mse)) {
+        caps->ram_total_mb = (uint32_t)(mse.ullTotalPhys / (1024u * 1024u));
+        caps->ram_avail_mb = (uint32_t)(mse.ullAvailPhys / (1024u * 1024u));
+    } else {
+        MEMORYSTATUS ms;
+        memset(&ms, 0, sizeof(ms));
+        ms.dwLength = sizeof(ms);
+        GlobalMemoryStatus(&ms);
+        caps->ram_total_mb = (uint32_t)(ms.dwTotalPhys / (1024u * 1024u));
+        caps->ram_avail_mb = (uint32_t)(ms.dwAvailPhys / (1024u * 1024u));
+    }
 
     caps->has_uac = (caps->major >= 6) ? 1 : 0;
     caps->is_admin = probe_admin_membership();

@@ -24,9 +24,6 @@
 #ifndef EM_SETBKGNDCOLOR
 #define EM_SETBKGNDCOLOR (WM_USER + 67)
 #endif
-#ifndef EM_SETTEXTEX
-/* not needed */
-#endif
 #ifndef NOTIFYICONDATAW_V1_SIZE
 #define NOTIFYICONDATAW_V1_SIZE FIELD_OFFSET(NOTIFYICONDATAW, szTip[64])
 #endif
@@ -121,10 +118,15 @@ enum {
 };
 
 typedef struct ApprovalReq {
-    const char *tool_name;
-    const char *args_preview;
-    const char *reason;
+    char *tool_name;
+    char *args_preview;
+    char *reason;
 } ApprovalReq;
+
+typedef struct GuiUsageMsg {
+    NtUsage last;
+    NtUsage total;
+} GuiUsageMsg;
 
 typedef struct ApprovalState {
     NtApprovalReply reply;
@@ -163,7 +165,8 @@ typedef struct GuiState {
     HFONT font_mono;
     HICON icon_big;
     HICON icon_sm;
-    int icons_owned;
+    int icon_big_owned;
+    int icon_sm_owned;
     HCURSOR cur_split;
 
     int side_w;
@@ -196,9 +199,12 @@ typedef struct GuiState {
     NtUsage last_total_usage;
 
     HANDLE h_worker;
+    HANDLE cancel_event;
+    HANDLE appr_done_event;
+    NtApprovalReply appr_reply;
     volatile LONG cancel_flag;
     int is_busy;
-    int closing;
+    volatile LONG closing;
     char status_text[128];
 } GuiState;
 
@@ -297,8 +303,13 @@ static void append_transcript(GuiState *g, NtColor col, const char *utf8) {
     if (!w) return;
 
     /* Move selection to end without disturbing read-only protection */
-    int text_len = GetWindowTextLengthW(g->h_transcript);
-    SendMessageW(g->h_transcript, EM_SETSEL, (WPARAM)text_len, (LPARAM)text_len);
+    if (g->use_riched) {
+        CHARRANGE cr = { -1, -1 };
+        SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+    } else {
+        int text_len = GetWindowTextLengthW(g->h_transcript);
+        SendMessageW(g->h_transcript, EM_SETSEL, (WPARAM)text_len, (LPARAM)text_len);
+    }
 
     if (g->use_riched) {
         COLORREF fg = RGB(20, 20, 20);
@@ -458,6 +469,7 @@ static void set_busy_ui(GuiState *g, int busy) {
         EnableMenuItem(g->hmenu, IDM_MODE_TRUST_CWD, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_UNDO, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_CLEAR, mf);
+        EnableMenuItem(g->hmenu, IDM_TOOLS_THINKING, mf);
         EnableMenuItem(g->hmenu, IDM_TOOLS_CAPS, mf);
     }
 }
@@ -640,18 +652,22 @@ static void gui_cb_text(NtColor color, const char *text, size_t len, void *ctx) 
     GuiState *g = (GuiState *)ctx;
     if (!g || !g->hwnd || !text || len == 0) return;
     char *dup = nt_strndup(text, len);
-    if (dup) {
-        PostMessageW(g->hwnd, WM_APP_APPEND, (WPARAM)color, (LPARAM)dup);
+    if (dup && !PostMessageW(g->hwnd, WM_APP_APPEND, (WPARAM)color, (LPARAM)dup)) {
+        free(dup);
     }
 }
 
 static void gui_cb_usage(const NtUsage *u, void *ctx) {
     GuiState *g = (GuiState *)ctx;
     if (!g || !g->hwnd || !u) return;
-    NtUsage *copy = (NtUsage *)malloc(sizeof(NtUsage));
-    if (copy) {
-        *copy = *u;
-        PostMessageW(g->hwnd, WM_APP_USAGE, 0, (LPARAM)copy);
+    GuiUsageMsg *um = (GuiUsageMsg *)calloc(1, sizeof(GuiUsageMsg));
+    if (um) {
+        um->last = *u;
+        const NtUsage *tot = g->session ? nt_session_total_usage(g->session) : NULL;
+        if (tot) um->total = *tot;
+        if (!PostMessageW(g->hwnd, WM_APP_USAGE, 0, (LPARAM)um)) {
+            free(um);
+        }
     }
 }
 
@@ -660,14 +676,33 @@ static NtApprovalReply gui_cb_ask_approval(const char *tool_name,
                                            const char *reason,
                                            void *ctx) {
     GuiState *g = (GuiState *)ctx;
-    if (!g || !g->hwnd || g->closing || InterlockedCompareExchange(&g->cancel_flag, 0, 0) != 0) {
+    if (!g || !g->hwnd || !g->appr_done_event || !g->cancel_event ||
+        InterlockedCompareExchange(&g->closing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g->cancel_flag, 0, 0) != 0) {
         return NT_REPLY_NO;
     }
-    ApprovalReq req;
-    req.tool_name = tool_name ? tool_name : "";
-    req.args_preview = args_preview ? args_preview : "";
-    req.reason = reason ? reason : "";
-    return (NtApprovalReply)SendMessageW(g->hwnd, WM_APP_APPROVAL, 0, (LPARAM)&req);
+    ApprovalReq *req = (ApprovalReq *)calloc(1, sizeof(ApprovalReq));
+    if (!req) return NT_REPLY_NO;
+    req->tool_name = nt_strdup(tool_name ? tool_name : "");
+    req->args_preview = nt_strdup(args_preview ? args_preview : "");
+    req->reason = nt_strdup(reason ? reason : "");
+
+    ResetEvent(g->appr_done_event);
+    g->appr_reply = NT_REPLY_NO;
+    if (!PostMessageW(g->hwnd, WM_APP_APPROVAL, 0, (LPARAM)req)) {
+        free(req->tool_name);
+        free(req->args_preview);
+        free(req->reason);
+        free(req);
+        return NT_REPLY_NO;
+    }
+
+    HANDLE wait_handles[2] = { g->appr_done_event, g->cancel_event };
+    DWORD wr = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+    if (wr == WAIT_OBJECT_0) {
+        return g->appr_reply;
+    }
+    return NT_REPLY_NO;
 }
 
 static void gui_cb_mode_changed(NtApprovalMode mode, void *ctx) {
@@ -680,8 +715,8 @@ static void gui_cb_status(const char *status_text, void *ctx) {
     GuiState *g = (GuiState *)ctx;
     if (!g || !g->hwnd) return;
     char *dup = nt_strdup(status_text ? status_text : "Ready");
-    if (dup) {
-        PostMessageW(g->hwnd, WM_APP_STATUS, 0, (LPARAM)dup);
+    if (dup && !PostMessageW(g->hwnd, WM_APP_STATUS, 0, (LPARAM)dup)) {
+        free(dup);
     }
 }
 
@@ -724,6 +759,7 @@ static void start_worker(GuiState *g, const char *text, int is_slash) {
     }
 
     InterlockedExchange(&g->cancel_flag, 0);
+    if (g->cancel_event) ResetEvent(g->cancel_event);
     set_busy_ui(g, 1);
     set_status_text(g, is_slash ? "Running command..." : "Thinking...");
 
@@ -800,18 +836,29 @@ static LRESULT CALLBACK approval_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 }
 
 static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req) {
-    if (!g || !req || g->closing) return NT_REPLY_NO;
+    if (!g || !req ||
+        InterlockedCompareExchange(&g->closing, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g->cancel_flag, 0, 0) != 0) {
+        return NT_REPLY_NO;
+    }
 
     ApprovalState as;
     as.reply = NT_REPLY_NO;
     as.done = 0;
 
+    DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD dlg_ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 492, 264 };
+    AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        dlg_ex,
         NTCODE_APPROVAL_CLASS,
         L"NTcode - Approve Tool Call",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 500, 290,
+        dlg_style,
+        0, 0, win_w, win_h,
         g->hwnd, NULL, g->hinst, &as);
     if (!dlg) return NT_REPLY_NO;
 
@@ -857,14 +904,28 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
         bx += bw + 10;
     }
 
-    center_on_owner(dlg, g->hwnd, 500, 290);
+    center_on_owner(dlg, g->hwnd, win_w, win_h);
     EnableWindow(g->hwnd, FALSE);
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     SetFocus(GetDlgItem(dlg, ID_APPR_NO));
 
     MSG msg;
-    while (!as.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!as.done) {
+        if (InterlockedCompareExchange(&g->closing, 0, 0) != 0 ||
+            InterlockedCompareExchange(&g->cancel_flag, 0, 0) != 0) {
+            as.reply = NT_REPLY_NO;
+            as.done = 1;
+            break;
+        }
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        if (gm < 0) {
+            break;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             as.reply = NT_REPLY_NO;
             as.done = 1;
@@ -876,8 +937,10 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
         }
     }
 
-    EnableWindow(g->hwnd, TRUE);
-    SetActiveWindow(g->hwnd);
+    if (IsWindow(g->hwnd)) {
+        EnableWindow(g->hwnd, TRUE);
+        SetActiveWindow(g->hwnd);
+    }
     DestroyWindow(dlg);
     return as.reply;
 }
@@ -891,7 +954,13 @@ static void settings_apply_to_cfg(SettingsState *ss) {
     char *ef = get_window_utf8(ss->h_effort);
 
     if (bu) { snprintf(ss->cfg->base_url, sizeof(ss->cfg->base_url), "%s", bu); free(bu); }
-    if (ak) { snprintf(ss->cfg->api_key, sizeof(ss->cfg->api_key), "%s", ak); free(ak); }
+    if (ak) {
+        if (ak[0] != '\0' || strcmp(ak, ss->cfg->api_key) != 0) {
+            ss->cfg->api_key_from_env = 0;
+        }
+        snprintf(ss->cfg->api_key, sizeof(ss->cfg->api_key), "%s", ak);
+        free(ak);
+    }
     if (md) { snprintf(ss->cfg->model, sizeof(ss->cfg->model), "%s", md); free(md); }
     if (ef) {
         if (nt_stricmp(ef, "(none)") == 0 || nt_stricmp(ef, "none") == 0) {
@@ -923,7 +992,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             if (id == ID_SET_SAVE) {
                 settings_apply_to_cfg(ss);
-                char gpath[MAX_PATH];
+                char gpath[MAX_PATH * 3];
                 const char *path = "ntcode.json";
                 if (ss->cfg->config_path[0]) {
                     path = ss->cfg->config_path;
@@ -933,7 +1002,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 char err[256] = {0};
                 if (nt_config_save_file(ss->cfg, path, err, sizeof(err)) == 0) {
                     snprintf(ss->cfg->config_path, sizeof(ss->cfg->config_path), "%s", path);
-                    char okmsg[320];
+                    char okmsg[MAX_PATH * 3 + 32];
                     snprintf(okmsg, sizeof(okmsg), "Saved settings to %s", path);
                     wchar_t *wm = nt_utf8_to_utf16(okmsg);
                     MessageBoxW(hwnd, wm ? wm : L"Saved.", L"NTcode Settings", MB_OK | MB_ICONINFORMATION);
@@ -972,12 +1041,19 @@ static void show_settings_dialog(GuiState *g) {
     memset(&ss, 0, sizeof(ss));
     ss.cfg = g->cfg;
 
+    DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD dlg_ex = WS_EX_DLGMODALFRAME;
+    RECT wr = { 0, 0, 464, 222 };
+    AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
+    int win_w = wr.right - wr.left;
+    int win_h = wr.bottom - wr.top;
+
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        dlg_ex,
         NTCODE_SETTINGS_CLASS,
         L"NTcode - Settings / Connection",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 470, 260,
+        dlg_style,
+        0, 0, win_w, win_h,
         g->hwnd, NULL, g->hinst, &ss);
     if (!dlg) return;
 
@@ -1059,14 +1135,22 @@ static void show_settings_dialog(GuiState *g) {
                                      368, y, 82, 26, dlg, (HMENU)(intptr_t)ID_SET_CANCEL, g->hinst, NULL);
     SendMessageW(hb_cancel, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
-    center_on_owner(dlg, g->hwnd, 470, 260);
+    center_on_owner(dlg, g->hwnd, win_w, win_h);
     EnableWindow(g->hwnd, FALSE);
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     SetFocus(ss.h_base_url);
 
     MSG msg;
-    while (!ss.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!ss.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        if (gm < 0) {
+            break;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             ss.done = 1;
             break;
@@ -1115,10 +1199,24 @@ static void save_transcript(GuiState *g) {
 
 static void open_config_in_notepad(GuiState *g) {
     if (!g) return;
-    const char *path = g->cfg->config_path[0] ? g->cfg->config_path : "ntcode.json";
+    char gpath[MAX_PATH * 3];
+    const char *path = "ntcode.json";
+    if (g->cfg->config_path[0]) {
+        path = g->cfg->config_path;
+    } else if (nt_install_get_global_config_path(gpath, sizeof(gpath)) == 0) {
+        path = gpath;
+    }
     wchar_t *wp = nt_utf8_to_utf16(path);
     if (!wp) return;
     if (GetFileAttributesW(wp) == INVALID_FILE_ATTRIBUTES) {
+        const char *sep = strrchr(path, '\\');
+        if (sep && sep > path) {
+            char *pdir = nt_strndup(path, (size_t)(sep - path));
+            if (pdir) {
+                nt_fs_mkdirs(pdir);
+                free(pdir);
+            }
+        }
         char err[256] = {0};
         nt_config_write_starter(path, err, sizeof(err));
     }
@@ -1329,8 +1427,9 @@ static void restore_from_tray(GuiState *g) {
 static void request_exit(GuiState *g) {
     if (!g) return;
     if (g->is_busy) {
-        g->closing = 1;
+        InterlockedExchange(&g->closing, 1);
         InterlockedExchange(&g->cancel_flag, 1);
+        if (g->cancel_event) SetEvent(g->cancel_event);
         set_status_text(g, "Stopping...");
         EnableWindow(g->h_btn_stop, FALSE);
         return;
@@ -1355,7 +1454,7 @@ static void print_welcome_banner(GuiState *g) {
     if (!g->cfg->api_key[0]) {
         append_transcript_line(g, NT_COL_YELLOW,
             "\n[tip] No API key configured yet. Use File -> Settings / Connection... "
-            "or edit ntcode.json (for local Ollama/llama.cpp you can leave it blank).");
+            "or edit Documents\\NTcode\\config.json (for local Ollama/llama.cpp you can leave it blank).");
     }
     append_transcript_line(g, NT_COL_DEFAULT, "");
 }
@@ -1581,6 +1680,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case ID_BTN_STOP:
                     if (g->is_busy) {
                         InterlockedExchange(&g->cancel_flag, 1);
+                        if (g->cancel_event) SetEvent(g->cancel_event);
                         set_status_text(g, "Stopping...");
                     }
                     return 0;
@@ -1682,7 +1782,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     return 0;
                 case IDM_TOOLS_THINKING:
-                    if (g->session) {
+                    if (!g->is_busy && g->session) {
                         int next = !nt_session_get_thinking(g->session);
                         nt_session_set_thinking(g->session, next);
                         sync_mode_ui(g);
@@ -1710,25 +1810,24 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_APP_USAGE: {
-            NtUsage *u = (NtUsage *)lp;
-            if (u) {
-                const NtUsage *tot = g->session ? nt_session_total_usage(g->session) : NULL;
-                if (tot && tot->has_usage) {
-                    g->last_total_usage = *tot;
+            GuiUsageMsg *um = (GuiUsageMsg *)lp;
+            if (um) {
+                if (um->total.has_usage) {
+                    g->last_total_usage = um->total;
                 }
                 if (g->show_token_lines) {
                     char line[160];
                     snprintf(line, sizeof(line),
                              "[tokens: in=%lu (cached=%lu) out=%lu (reason=%lu) total=%lu]",
-                             (unsigned long)u->prompt_tokens,
-                             (unsigned long)u->cached_tokens,
-                             (unsigned long)u->completion_tokens,
-                             (unsigned long)u->reasoning_tokens,
-                             (unsigned long)u->total_tokens);
+                             (unsigned long)um->last.prompt_tokens,
+                             (unsigned long)um->last.cached_tokens,
+                             (unsigned long)um->last.completion_tokens,
+                             (unsigned long)um->last.reasoning_tokens,
+                             (unsigned long)um->last.total_tokens);
                     append_transcript_line(g, NT_COL_DIM, line);
                 }
                 update_status_bar(g);
-                free(u);
+                free(um);
             }
             return 0;
         }
@@ -1747,8 +1846,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_APP_APPROVAL: {
-            const ApprovalReq *req = (const ApprovalReq *)lp;
-            return (LRESULT)show_approval_dialog(g, req);
+            ApprovalReq *req = (ApprovalReq *)lp;
+            NtApprovalReply rep = NT_REPLY_NO;
+            if (req) {
+                if (InterlockedCompareExchange(&g->closing, 0, 0) == 0 &&
+                    InterlockedCompareExchange(&g->cancel_flag, 0, 0) == 0) {
+                    rep = show_approval_dialog(g, req);
+                }
+                free(req->tool_name);
+                free(req->args_preview);
+                free(req->reason);
+                free(req);
+            }
+            g->appr_reply = rep;
+            if (g->appr_done_event) SetEvent(g->appr_done_event);
+            return 0;
         }
 
         case WM_APP_TURN_DONE: {
@@ -1761,7 +1873,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             refresh_workspace_tree(g);
             sync_mode_ui(g);
             set_status_text(g, "Ready");
-            if (g->closing || wp != 0) {
+            if (InterlockedCompareExchange(&g->closing, 0, 0) != 0 || wp != 0) {
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -1815,13 +1927,22 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
 
     g.icon_big = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(IDI_NTCODE),
                                    IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
-    g.icon_sm  = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(IDI_NTCODE),
-                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
-    if (g.icon_big || g.icon_sm) {
-        g.icons_owned = 1;
+    if (g.icon_big) {
+        g.icon_big_owned = 1;
+    } else {
+        g.icon_big = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
     }
-    if (!g.icon_big) g.icon_big = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
-    if (!g.icon_sm)  g.icon_sm  = g.icon_big;
+    g.icon_sm = (HICON)LoadImageW(g.hinst, MAKEINTRESOURCEW(IDI_NTCODE),
+                                  IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    if (g.icon_sm) {
+        g.icon_sm_owned = 1;
+    } else {
+        g.icon_sm = g.icon_big;
+    }
+
+    g.cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g.appr_done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g.appr_reply = NT_REPLY_NO;
 
     g.h_riched = LoadLibraryW(L"riched20.dll");
     g.use_riched = g.h_riched ? 1 : 0;
@@ -1839,6 +1960,13 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     g.wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     g_state = &g;
 
+    int exit_code = 1;
+    int menu_owned = 0;
+
+    if (!g.cancel_event || !g.appr_done_event) {
+        goto cleanup;
+    }
+
     /* Register main, approval, and settings window classes */
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -1851,7 +1979,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
     wc.lpszClassName = NTCODE_MAIN_CLASS;
     if (!RegisterClassExW(&wc)) {
-        return 1;
+        goto cleanup;
     }
 
     WNDCLASSW wca;
@@ -1875,6 +2003,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
     RegisterClassW(&wcs);
 
     g.hmenu = build_menu_bar();
+    if (g.hmenu) menu_owned = 1;
 
     int win_w = 880;
     int win_h = 620;
@@ -1892,9 +2021,9 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
         CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
         NULL, g.hmenu, g.hinst, NULL);
     if (!hwnd) {
-        if (g.h_riched) FreeLibrary(g.h_riched);
-        return 1;
+        goto cleanup;
     }
+    menu_owned = 0; /* owned by hwnd from here on */
 
     center_on_owner(hwnd, NULL, win_w, win_h);
     add_tray_icon(&g);
@@ -1928,28 +2057,63 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    exit_code = (int)msg.wParam;
 
-    if (g.h_worker) {
-        InterlockedExchange(&g.cancel_flag, 1);
-        WaitForSingleObject(g.h_worker, 3000);
-        CloseHandle(g.h_worker);
-        g.h_worker = NULL;
+cleanup:
+    {
+        int worker_done = 1;
+        if (g.h_worker) {
+            worker_done = 0;
+            InterlockedExchange(&g.closing, 1);
+            InterlockedExchange(&g.cancel_flag, 1);
+            if (g.cancel_event) SetEvent(g.cancel_event);
+            DWORD deadline = GetTickCount() + 5000u;
+            for (;;) {
+                DWORD now = GetTickCount();
+                DWORD remain = ((int32_t)(deadline - now) > 0) ? (deadline - now) : 0;
+                DWORD wr = MsgWaitForMultipleObjects(1, &g.h_worker, FALSE, remain, QS_ALLINPUT);
+                if (wr == WAIT_OBJECT_0) {
+                    worker_done = 1;
+                    break;
+                }
+                if (wr == WAIT_OBJECT_0 + 1) {
+                    MSG pmsg;
+                    while (PeekMessageW(&pmsg, NULL, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&pmsg);
+                        DispatchMessageW(&pmsg);
+                    }
+                    if ((int32_t)(deadline - GetTickCount()) <= 0) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            CloseHandle(g.h_worker);
+            g.h_worker = NULL;
+        }
+        if (g.session && worker_done) {
+            nt_session_destroy(g.session);
+            g.session = NULL;
+        }
+        if (worker_done) {
+            if (g.cancel_event) { CloseHandle(g.cancel_event); g.cancel_event = NULL; }
+            if (g.appr_done_event) { CloseHandle(g.appr_done_event); g.appr_done_event = NULL; }
+        }
     }
-    if (g.session) {
-        nt_session_destroy(g.session);
-        g.session = NULL;
+    if (menu_owned && g.hmenu) {
+        DestroyMenu(g.hmenu);
+        g.hmenu = NULL;
     }
     nt_sb_free(&g.transcript_log);
     if (g.font_ui) DeleteObject(g.font_ui);
     if (g.font_bold) DeleteObject(g.font_bold);
     if (g.font_mono) DeleteObject(g.font_mono);
-    if (g.icons_owned) {
-        if (g.icon_sm && g.icon_sm != g.icon_big) DestroyIcon(g.icon_sm);
-        if (g.icon_big) DestroyIcon(g.icon_big);
-    }
+    if (g.icon_sm_owned && g.icon_sm) DestroyIcon(g.icon_sm);
+    if (g.icon_big_owned && g.icon_big) DestroyIcon(g.icon_big);
     if (g.h_riched) FreeLibrary(g.h_riched);
     g_state = NULL;
-    return (int)msg.wParam;
+    return exit_code;
 }
 
 /* --- Classic Windows 2000 Wizard97-style First-Run Setup Wizard --- */
@@ -1970,7 +2134,8 @@ typedef struct WizState {
     HFONT font_title;
     HICON icon_big;
     HICON icon_sm;
-    int icons_owned;
+    int icon_big_owned;
+    int icon_sm_owned;
 
     /* Shared bottom buttons */
     HWND h_back;
@@ -1999,8 +2164,8 @@ typedef struct WizState {
     HWND h_summary;
     HWND h_chk_launch;
 
-    char global_dir[MAX_PATH];
-    char global_cfg[MAX_PATH];
+    char global_dir[MAX_PATH * 3];
+    char global_cfg[MAX_PATH * 3];
 } WizState;
 
 static void wiz_show_arr(HWND *arr, int n, int show) {
@@ -2016,7 +2181,13 @@ static void wiz_apply_fields(WizState *ws) {
     char *md = get_window_utf8(ws->h_model);
     char *ef = get_window_utf8(ws->h_effort);
     if (bu) { snprintf(ws->cfg->base_url, sizeof(ws->cfg->base_url), "%s", bu); free(bu); }
-    if (ak) { snprintf(ws->cfg->api_key, sizeof(ws->cfg->api_key), "%s", ak); free(ak); }
+    if (ak) {
+        if (ak[0] != '\0' || strcmp(ak, ws->cfg->api_key) != 0) {
+            ws->cfg->api_key_from_env = 0;
+        }
+        snprintf(ws->cfg->api_key, sizeof(ws->cfg->api_key), "%s", ak);
+        free(ak);
+    }
     if (md) { snprintf(ws->cfg->model, sizeof(ws->cfg->model), "%s", md); free(md); }
     if (ef) {
         if (nt_stricmp(ef, "(none)") == 0 || nt_stricmp(ef, "none") == 0) {
@@ -2040,7 +2211,7 @@ static void wiz_update_summary(WizState *ws) {
     int do_lnk  = (SendMessageW(ws->h_chk_shortcut, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int do_path = (SendMessageW(ws->h_chk_path, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    char sum[1536];
+    char sum[3072];
     snprintf(sum, sizeof(sum),
              "Endpoint:  %s\r\n"
              "API Key:   %s\r\n"
@@ -2142,7 +2313,7 @@ static void wiz_finish(WizState *ws) {
     }
 
     if (do_path) {
-        char path_dir[MAX_PATH];
+        char path_dir[MAX_PATH * 3];
         path_dir[0] = '\0';
         if (do_copy && ws->global_dir[0]) {
             snprintf(path_dir, sizeof(path_dir), "%s", ws->global_dir);
@@ -2294,11 +2465,18 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
 
     ws.icon_big = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_NTCODE),
                                     IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
-    ws.icon_sm  = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_NTCODE),
-                                    IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
-    if (ws.icon_big || ws.icon_sm) ws.icons_owned = 1;
-    if (!ws.icon_big) ws.icon_big = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
-    if (!ws.icon_sm)  ws.icon_sm  = ws.icon_big;
+    if (ws.icon_big) {
+        ws.icon_big_owned = 1;
+    } else {
+        ws.icon_big = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    }
+    ws.icon_sm = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_NTCODE),
+                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    if (ws.icon_sm) {
+        ws.icon_sm_owned = 1;
+    } else {
+        ws.icon_sm = ws.icon_big;
+    }
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -2323,13 +2501,12 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
                                 style, 0, 0, win_w, win_h,
                                 owner, NULL, hinst, &ws);
     if (!hwnd) {
+        UnregisterClassW(NTCODE_WIZARD_CLASS, hinst);
         if (ws.font_ui) DeleteObject(ws.font_ui);
         if (ws.font_bold) DeleteObject(ws.font_bold);
         if (ws.font_title) DeleteObject(ws.font_title);
-        if (ws.icons_owned) {
-            if (ws.icon_sm && ws.icon_sm != ws.icon_big) DestroyIcon(ws.icon_sm);
-            if (ws.icon_big) DestroyIcon(ws.icon_big);
-        }
+        if (ws.icon_sm_owned && ws.icon_sm) DestroyIcon(ws.icon_sm);
+        if (ws.icon_big_owned && ws.icon_big) DestroyIcon(ws.icon_big);
         return -1;
     }
     ws.hwnd = hwnd;
@@ -2483,7 +2660,15 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
     UpdateWindow(hwnd);
 
     MSG msg;
-    while (!ws.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!ws.done) {
+        BOOL gm = GetMessageW(&msg, NULL, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        if (gm < 0) {
+            break;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             ws.canceled = 1;
             ws.done = 1;
@@ -2500,13 +2685,12 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
         SetActiveWindow(owner);
     }
     DestroyWindow(hwnd);
+    UnregisterClassW(NTCODE_WIZARD_CLASS, hinst);
     if (ws.font_ui) DeleteObject(ws.font_ui);
     if (ws.font_bold) DeleteObject(ws.font_bold);
     if (ws.font_title) DeleteObject(ws.font_title);
-    if (ws.icons_owned) {
-        if (ws.icon_sm && ws.icon_sm != ws.icon_big) DestroyIcon(ws.icon_sm);
-        if (ws.icon_big) DestroyIcon(ws.icon_big);
-    }
+    if (ws.icon_sm_owned && ws.icon_sm) DestroyIcon(ws.icon_sm);
+    if (ws.icon_big_owned && ws.icon_big) DestroyIcon(ws.icon_big);
 
     if (ws.canceled) return -1;
     return ws.launch_after ? 1 : 0;

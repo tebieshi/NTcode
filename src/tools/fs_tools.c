@@ -18,6 +18,10 @@
 #define FS_DEFAULT_MAX_GLOB   200
 #define FS_DEFAULT_MAX_GREP   100
 
+#ifndef FILE_ATTRIBUTE_REPARSE_POINT
+#define FILE_ATTRIBUTE_REPARSE_POINT 0x00000400
+#endif
+
 static char *make_error_json(const char *msg) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -510,14 +514,13 @@ char *nt_tool_fs_edit(const char *args_json, NtStore *store, const char *session
         break;
     }
 
+    int wrc = nt_fs_write_raw(abs_path, updated.data ? updated.data : "", updated.len);
     int backed_up = 0;
-    if (store && session_id) {
+    if (wrc == 0 && store && session_id) {
         int seq = seq_io ? (*seq_io)++ : 0;
         nt_store_record_file_mutation(store, session_id, turn_id, seq, "fs_edit", abs_path,
                                       1, raw, raw_len, updated.data, updated.len, &backed_up);
     }
-
-    int wrc = nt_fs_write_raw(abs_path, updated.data ? updated.data : "", updated.len);
     free(alt_old);
     free(alt_new);
     free(raw);
@@ -562,9 +565,19 @@ char *nt_tool_fs_write(const char *args_json, NtStore *store, const char *sessio
     char abs_path[MAX_PATH * 2];
     resolve_abs_path(path, abs_path, sizeof(abs_path));
 
+    wchar_t *wabs = nt_utf8_to_utf16(abs_path);
+    DWORD attr = wabs ? GetFileAttributesW(wabs) : INVALID_FILE_ATTRIBUTES;
+    free(wabs);
+    int before_existed = (attr != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+
     unsigned char *before = NULL;
     size_t before_len = 0;
-    int before_existed = (nt_fs_read_raw(abs_path, &before, &before_len) == 0) ? 1 : 0;
+    if (before_existed) {
+        if (nt_fs_read_raw(abs_path, &before, &before_len) != 0) {
+            before = NULL;
+            before_len = (16u * 1024u * 1024u) + 1u;
+        }
+    }
 
     int to_crlf = 1;
     if (nt_stricmp(le_mode, "lf") == 0) {
@@ -591,15 +604,14 @@ char *nt_tool_fs_write(const char *args_json, NtStore *store, const char *sessio
     const char *write_ptr = final_buf.data ? final_buf.data : "";
     size_t write_len = final_buf.len;
 
+    int wrc = nt_fs_write_raw(abs_path, write_ptr, write_len);
     int backed_up = 0;
-    if (store && session_id) {
+    if (wrc == 0 && store && session_id) {
         int seq = seq_io ? (*seq_io)++ : 0;
         nt_store_record_file_mutation(store, session_id, turn_id, seq, "fs_write", abs_path,
                                       before_existed, before, before_len, write_ptr, write_len, &backed_up);
     }
     free(before);
-
-    int wrc = nt_fs_write_raw(abs_path, write_ptr, write_len);
     nt_sb_free(&final_buf);
     yyjson_doc_free(doc);
     if (wrc != 0) {
@@ -634,8 +646,8 @@ typedef struct GlobCtx {
 typedef int (*WalkFileCb)(const char *full_path, const char *rel_path, const char *base_name, void *ctx);
 
 static void walk_dir_rec(const char *root_dir, const char *rel_prefix,
-                         WalkFileCb cb, void *ctx, int *stop_flag) {
-    if (*stop_flag) return;
+                         WalkFileCb cb, void *ctx, int *stop_flag, int depth) {
+    if (*stop_flag || depth > 64) return;
 
     char search[MAX_PATH * 4];
     if (rel_prefix[0]) {
@@ -673,8 +685,8 @@ static void walk_dir_rec(const char *root_dir, const char *rel_prefix,
         if (fn < 0 || (size_t)fn >= sizeof(full)) { free(name); continue; }
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!should_skip_dir(name)) {
-                walk_dir_rec(root_dir, rel, cb, ctx, stop_flag);
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !should_skip_dir(name)) {
+                walk_dir_rec(root_dir, rel, cb, ctx, stop_flag, depth + 1);
             }
         } else {
             if (cb(full, rel, name, ctx) != 0) {
@@ -738,7 +750,7 @@ char *nt_tool_fs_glob(const char *args_json) {
     gctx.arr = arr;
 
     int stop = 0;
-    walk_dir_rec(abs_root, "", glob_cb, &gctx, &stop);
+    walk_dir_rec(abs_root, "", glob_cb, &gctx, &stop, 0);
 
     yyjson_mut_obj_add_bool(mdoc, mroot, "ok", true);
     yyjson_mut_obj_add_str(mdoc, mroot, "root", abs_root);
@@ -871,7 +883,7 @@ int nt_fs_grep_walk(const char *root,
             abs_root[--rl] = '\0';
         }
         int stop = 0;
-        walk_dir_rec(abs_root, "", grep_file_cb, &gctx, &stop);
+        walk_dir_rec(abs_root, "", grep_file_cb, &gctx, &stop, 0);
     }
 
     pcre2_match_data_free(md);

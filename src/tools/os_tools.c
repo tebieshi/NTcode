@@ -380,6 +380,7 @@ char *nt_tool_reg_query(const char *args_json, const NtOsCaps *caps) {
             DWORD dlen = max_val_len;
             rc = RegEnumValueW(hkey, i, name_buf, &nlen, NULL, &type, vbuf, &dlen);
             if (rc == ERROR_MORE_DATA) {
+                nlen = 512;
                 dlen = 0;
                 rc = RegEnumValueW(hkey, i, name_buf, &nlen, NULL, &type, NULL, &dlen);
                 if (rc != ERROR_SUCCESS) break;
@@ -571,8 +572,15 @@ char *nt_tool_reg_write(const char *args_json, const NtOsCaps *caps,
         }
     }
 
+    if (do_delete) {
+        rc = RegDeleteValueW(hkey, (wval && wval[0]) ? wval : NULL);
+    } else {
+        rc = RegSetValueExW(hkey, (wval && wval[0]) ? wval : NULL, 0, new_type,
+                            new_buf ? new_buf : (const BYTE *)"", new_len);
+    }
+
     int backed_up = 0;
-    if (store && session_id) {
+    if (rc == ERROR_SUCCESS && store && session_id) {
         char target_label[512];
         snprintf(target_label, sizeof(target_label), "%s\\%s [%s]",
                  rname, subkey, vname[0] ? vname : "(Default)");
@@ -590,13 +598,6 @@ char *nt_tool_reg_write(const char *args_json, const NtOsCaps *caps,
         }
     }
     free(old_buf);
-
-    if (do_delete) {
-        rc = RegDeleteValueW(hkey, (wval && wval[0]) ? wval : NULL);
-    } else {
-        rc = RegSetValueExW(hkey, (wval && wval[0]) ? wval : NULL, 0, new_type,
-                            new_buf ? new_buf : (const BYTE *)"", new_len);
-    }
 
     RegCloseKey(hkey);
     free(new_buf);
@@ -849,12 +850,12 @@ char *nt_tool_svc_manage(const char *args_json) {
     const char *new_state = QueryServiceStatus(hs, &st) ? svc_state_name(st.dwCurrentState) : "unknown";
     CloseServiceHandle(hs);
     CloseServiceHandle(scm);
-    yyjson_doc_free(doc);
 
     if (!ok) {
         char ebuf[160];
         snprintf(ebuf, sizeof(ebuf), "svc_manage %s(%s) failed (err %lu)",
                  action, name, (unsigned long)err);
+        yyjson_doc_free(doc);
         return make_os_error(ebuf);
     }
 
@@ -872,6 +873,7 @@ char *nt_tool_svc_manage(const char *args_json) {
     }
     char *res = yyjson_mut_write(mdoc, 0, NULL);
     yyjson_mut_doc_free(mdoc);
+    yyjson_doc_free(doc);
     return res;
 }
 
@@ -960,7 +962,8 @@ static char *inspect_ports(int max_results) {
         DWORD sz = 0;
         pExtTcp(NULL, &sz, TRUE, AF_INET, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0);
         if (sz > 0) {
-            NtMibTcpTableOwnerPid *tbl = (NtMibTcpTableOwnerPid *)malloc(sz + 64);
+            sz += 64;
+            NtMibTcpTableOwnerPid *tbl = (NtMibTcpTableOwnerPid *)malloc(sz);
             if (tbl && pExtTcp(tbl, &sz, TRUE, AF_INET, 5, 0) == NO_ERROR) {
                 for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                     if (count >= max_results) { truncated = 1; break; }
@@ -984,7 +987,8 @@ static char *inspect_ports(int max_results) {
         DWORD sz = 0;
         pTcp(NULL, &sz, TRUE);
         if (sz > 0) {
-            PMIB_TCPTABLE tbl = (PMIB_TCPTABLE)malloc(sz + 64);
+            sz += 64;
+            PMIB_TCPTABLE tbl = (PMIB_TCPTABLE)malloc(sz);
             if (tbl && pTcp(tbl, &sz, TRUE) == NO_ERROR) {
                 for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                     if (count >= max_results) { truncated = 1; break; }
@@ -1011,7 +1015,8 @@ static char *inspect_ports(int max_results) {
         DWORD sz = 0;
         pExtUdp(NULL, &sz, TRUE, AF_INET, 1 /* UDP_TABLE_OWNER_PID */, 0);
         if (sz > 0) {
-            NtMibUdpTableOwnerPid *tbl = (NtMibUdpTableOwnerPid *)malloc(sz + 64);
+            sz += 64;
+            NtMibUdpTableOwnerPid *tbl = (NtMibUdpTableOwnerPid *)malloc(sz);
             if (tbl && pExtUdp(tbl, &sz, TRUE, AF_INET, 1, 0) == NO_ERROR) {
                 for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                     if (count >= max_results) { truncated = 1; break; }
@@ -1034,7 +1039,8 @@ static char *inspect_ports(int max_results) {
         DWORD sz = 0;
         pUdp(NULL, &sz, TRUE);
         if (sz > 0) {
-            PMIB_UDPTABLE tbl = (PMIB_UDPTABLE)malloc(sz + 64);
+            sz += 64;
+            PMIB_UDPTABLE tbl = (PMIB_UDPTABLE)malloc(sz);
             if (tbl && pUdp(tbl, &sz, TRUE) == NO_ERROR) {
                 for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                     if (count >= max_results) { truncated = 1; break; }

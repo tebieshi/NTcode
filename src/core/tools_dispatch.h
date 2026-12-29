@@ -19,7 +19,7 @@ typedef struct NtToolExecCtx {
     char attached_image_label[256];
 } NtToolExecCtx;
 
-/* OpenAI function-calling tools JSON array covering all 6 M1 built-in tools. */
+/* OpenAI function-calling tools JSON array covering all 16 built-in tools. */
 const char *nt_tools_schema_json(void);
 
 /* Execute a tool call by name and return heap-allocated JSON result string. */

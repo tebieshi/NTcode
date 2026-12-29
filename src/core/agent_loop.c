@@ -18,7 +18,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.0.2 (i686-nt5.0)"
+#define AGENT_VERSION "1.0.3 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -576,10 +576,26 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
         char **ids = (char **)calloc(ncalls, sizeof(char *));
         char **names = (char **)calloc(ncalls, sizeof(char *));
         char **args = (char **)calloc(ncalls, sizeof(char *));
-        for (size_t i = 0; i < ncalls; ++i) {
-            ids[i] = nt_strdup(slot->tool_calls[i].id);
-            names[i] = nt_strdup(slot->tool_calls[i].name);
-            args[i] = nt_strdup(slot->tool_calls[i].arguments.data ? slot->tool_calls[i].arguments.data : "{}");
+        int alloc_ok = (ids && names && args);
+        if (alloc_ok) {
+            for (size_t i = 0; i < ncalls; ++i) {
+                ids[i] = nt_strdup(slot->tool_calls[i].id);
+                names[i] = nt_strdup(slot->tool_calls[i].name);
+                args[i] = nt_strdup(slot->tool_calls[i].arguments.data ? slot->tool_calls[i].arguments.data : "{}");
+                if (!ids[i] || !names[i] || !args[i]) {
+                    alloc_ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!alloc_ok) {
+            if (ids) { for (size_t i = 0; i < ncalls; ++i) free(ids[i]); free(ids); }
+            if (names) { for (size_t i = 0; i < ncalls; ++i) free(names[i]); free(names); }
+            if (args) { for (size_t i = 0; i < ncalls; ++i) free(args[i]); free(args); }
+            emit_println(s, NT_COL_RED, "[ERROR] out of memory preparing tool calls");
+            nt_sb_free(&tctx.attached_image_url);
+            emit_status(s, "Error");
+            return -1;
         }
 
         for (size_t i = 0; i < ncalls; ++i) {
@@ -784,8 +800,14 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
     if (strcmp(line, "/usage") == 0) {
         if (!s->total_usage.has_usage) {
             emit_println(s, NT_COL_DIM, "No usage reported yet.");
-        } else if (s->cbs.on_usage) {
-            s->cbs.on_usage(&s->total_usage, s->cbs.ctx);
+        } else {
+            char uline[192];
+            snprintf(uline, sizeof(uline),
+                     "[usage: in=%u (cached=%u) out=%u (reason=%u) total=%u]",
+                     s->total_usage.prompt_tokens, s->total_usage.cached_tokens,
+                     s->total_usage.completion_tokens, s->total_usage.reasoning_tokens,
+                     s->total_usage.total_tokens);
+            emit_println(s, NT_COL_CYAN, uline);
         }
         return 0;
     }

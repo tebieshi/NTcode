@@ -4,10 +4,10 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation
 
 Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions, ~8.7 MiB RAM working set with the native GUI open).
 
-## Features in 1.0.2
+## Features in 1.0.3
 
-- **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os`, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
-- **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with 128 Mozilla root CAs (`TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
+- **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os` and `-no-pthread` when supported by the toolchain, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
+- **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with embedded system/Mozilla root CAs (128 in official macOS builds; `TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
 - **16 Built-in JSON Tools:**
   - *Filesystem & Shell:* `fs_read`, `fs_edit`, `fs_write` (auto-CRLF for Win2K Notepad), `fs_glob`, `fs_grep` (`PCRE2 10.45`), `proc_exec` (Job Object cleanup + auto-shimmed `rg`, `curl`, `jq`).
   - *OS Admin & Hardening:* `reg_query`, `reg_write` (WoW64-safe on 64-bit OS), `svc_manage` (SCM), `sys_inspect` (services, dynamic `iphlpapi.dll` ports, Toolhelp32 processes, WMI WQL).
@@ -16,16 +16,20 @@ Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB 
   - *Tier 3 Accessibility:* `a11y_tree` (dynamic `oleacc.dll` MSAA on Win2K/XP, `CUIAutomation` UIA on Win7+).
   - *Tier 4 Vision & Input:* `screen_capture` (`BitBlt` + `stb_image_write` PNG with base64 attachment) & `input_send` (`SendInput`).
 - **Safety & Undo:** Transactional `SQLite 3.49.1` SHA-256 content-addressed backup ledger covering both files and Registry mutations (`/undo`), plus Stage-1 `ApprovalPolicy` (`audit` / `confirm` / `yolo` + `--trust-cwd`).
-- **First-Run Setup Wizard (`--setup`):** Era-authentic Windows 2000 Wizard97 GUI setup (and CLI setup prompt) on first run when no config exists. Configures your OpenAI-compatible endpoint manually (no forced presets), saves CRLF config to `Documents\NTcode\config.json` (`My Documents\NTcode\config.json` on Win2K/XP via `SHGetSpecialFolderPathW`), optionally copies `ntcode.exe` there, creates a Desktop `NTcode.lnk` shortcut via `IShellLinkW` COM, and adds the folder to your user `PATH` (`HKCU\Environment\Path`).
-- **Native Windows 2000 GUI (`--gui`):** Classic `Tahoma 8pt` `COLOR_3DFACE` interface sharing the exact same `NtAgentSession` engine, featuring a lazy-expanding `SysTreeView32` workspace browser, draggable etched vertical splitter, colorized `RichEdit20W` transcript (with quiet-by-default token lines toggle), MSAA-accessible pane labels, `Ctrl+Enter` multiline prompt, worker-thread `Stop` cancellation, modal tool-approval & CRLF-safe settings dialogs, 4-part status bar, `Shell_NotifyIconW` system tray icon, and embedded retro pixel-art `.ico`.
+- **First-Run Setup Wizard (`--setup`):** Era-authentic Windows 2000 Wizard97 GUI setup (and CLI setup prompt) on first run when no config exists. Pre-fills the default OpenRouter base URL/model (`https://openrouter.ai/api/v1`, `qwen/qwen3-coder`) for manual editing, saves CRLF config to `Documents\NTcode\config.json` (`My Documents\NTcode\config.json` on Win2K/XP via `SHGetSpecialFolderPathW`), optionally copies `ntcode.exe` there, creates a Desktop `NTcode.lnk` shortcut via `IShellLinkW` COM, and adds the folder to your user `PATH` (`HKCU\Environment\Path`).
+- **Native Windows 2000 GUI (`--gui`):** Classic `Tahoma 8pt` `COLOR_3DFACE` interface sharing the exact same `NtAgentSession` engine, featuring a lazy-expanding `SysTreeView32` workspace browser, draggable etched vertical splitter, colorized `RichEdit20W` transcript (with quiet-by-default token lines toggle), MSAA-accessible pane labels, `Ctrl+Enter` multiline prompt, deadlock-free worker-thread `Stop` cancellation, modal tool-approval & CRLF-safe settings dialogs, 4-part status bar, `Shell_NotifyIconW` system tray icon, and embedded retro pixel-art `.ico`.
 
-## Building on macOS (Apple Silicon)
+## Building on macOS & Linux
 
-Requirements: `mingw-w64`, `cmake`, `make`, `python3`, `curl`, `unzip`, `tar`.
+Requirements: `mingw-w64` (`i686-w64-mingw32`), `cmake`, `make`, `python3`, `curl`, `unzip`, `tar`, `bzip2`.
+
+- **macOS:** `brew install mingw-w64 cmake python3` (`curl`, `unzip`, `tar`, `bzip2` are built in).
+- **Debian / Ubuntu:** `sudo apt-get install mingw-w64 cmake make python3 curl unzip tar bzip2 ca-certificates`. Make sure the **`win32`** thread model compiler is selected (e.g., `sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-win32` and the matching `g++`) so the output binary does not pull in `libwinpthread-1.dll`.
+- Override the MinGW sysroot with `MINGW_SYSROOT=/path/to/i686-w64-mingw32` if auto-detection misses your install.
 
 ```sh
 make deps        # Fetch pinned C dependencies into third_party/
-make ca-bundle   # Generate embedded CA bundle from /etc/ssl/cert.pem
+make ca-bundle   # Generate embedded CA bundle from host root CAs (or $CA_BUNDLE)
 make test-host   # Run host unit tests (HTTP/SSE, LLM wire format, SQLite undo, policy)
 make build       # Cross-compile build/ntcode.exe
 make check       # Verify PE subsystem 5.0 and Win2K SP4 import allowlist
@@ -39,14 +43,62 @@ ntcode.exe --gui
 
 On first run (or anytime with `ntcode.exe --setup --gui` / **File → Run Setup Wizard...**), the setup wizard walks through API endpoint setup, saving global config to `My Documents\NTcode\config.json` (or `Documents\NTcode\config.json` on Vista/Win7), copying `ntcode.exe`, creating a Desktop shortcut, and optionally adding it to your user `PATH`.
 
-Or launch the classic 16-color Win32 Console REPL (or one-shot `-p`):
+Or launch the classic 16-color Win32 Console REPL (or one-shot `-p`, pointing `<host-ip>` at your host bridge IP when running inside a VM):
 
 ```bat
 ntcode.exe
-ntcode.exe --base-url http://192.168.64.1:11434/v1 --model qwen3:8b --mode yolo -p "List files here"
+ntcode.exe --base-url http://<host-ip>:11434/v1 --model qwen3:8b --mode yolo -p "List files here"
 ```
 
 Pass `--keep-console` alongside `--gui` if you want to keep the launching console window attached.
+
+### CLI Options
+
+| Option | Description |
+| :--- | :--- |
+| `--gui` | Launch the native Windows 2000 GUI |
+| `--setup` | Run the first-time setup wizard (combine with `--gui` for Wizard97 UI) |
+| `-p "<prompt>"` | Run a single one-shot prompt and exit |
+| `--config <path>` | Explicit config JSON path |
+| `--base-url <url>` | OpenAI-compatible API base URL |
+| `--api-key <key>` | API key |
+| `--model <name>` | Model identifier |
+| `--reasoning-effort <lvl>` | Reasoning effort (`low`, `medium`, `high`, `xhigh`) |
+| `--mode <audit\|confirm\|yolo>` | Approval policy mode |
+| `--yolo` | Auto-approve tool calls (shorthand for `--mode yolo`; `/undo` remains active) |
+| `--trust-cwd` | Auto-allow edits inside the current working directory |
+| `--plain` | Disable Win32 console colors |
+| `--keep-console` | Keep launching console window attached when using `--gui` |
+| `--no-verify-tls` | Disable TLS certificate verification |
+| `--init-config [path]` | Write a starter `ntcode.json` (default: `./ntcode.json`) |
+| `--caps [--json]` | Print detected OS capabilities |
+| `--self-test [--tls-host H] [--skip-net]` | Run built-in runtime self-tests |
+| `--applet <rg\|curl\|jq> [args...]` | Run a built-in CLI applet |
+| `--version` / `--help` | Show version or usage help |
+
+### Configuration & Environment Variables
+
+**Precedence** (highest wins): CLI flags → Environment variables → Config file → Built-in defaults.
+
+Config file discovery order (unless `--config` is passed):
+1. `./ntcode.json`
+2. `%USERPROFILE%\My Documents\NTcode\config.json` (or `Documents\NTcode\config.json` on Vista/Win7 via `SHGetSpecialFolderPathW`)
+3. `<exe-dir>\ntcode.json`
+4. `<exe-dir>\config.json`
+
+**Environment variables:**
+
+| Variable | Description |
+| :--- | :--- |
+| `NTCODE_BASE_URL` | Overrides `base_url` |
+| `NTCODE_API_KEY` | Overrides `api_key` |
+| `OPENAI_API_KEY` | Fallback API key (used only if `api_key` is still empty and `NTCODE_API_KEY` is unset) |
+| `NTCODE_MODEL` | Overrides `model` |
+| `NTCODE_REASONING_EFFORT` | Overrides `reasoning_effort` |
+| `NTCODE_PROMPT_CACHE_KEY` | Overrides `prompt_cache_key` |
+| `NTCODE_MODE` | Overrides `approval_mode` (`audit`, `confirm`, `yolo`) |
+
+**Config JSON keys** (comments and trailing commas allowed): `base_url`, `api_key`, `model`, `reasoning_effort`, `reasoning_history` (`interleaved` / `always` / `drop`), `parallel_tool_calls`, `include_usage`, `prompt_cache_key`, `extra_body`, `max_tokens`, `temperature`, `timeout_ms`, `verify_tls`, `max_turns`, `approval_mode`, `trust_cwd`, `plain_ui`, `db_path`.
 
 ### Slash Commands
 
@@ -69,9 +121,15 @@ ntcode.exe --applet curl [-X METHOD] [-H "K: V"] [-d DATA] [-o FILE] [-f] [-s] [
 ntcode.exe --applet jq [-r] [-e] [query] [file]
 ```
 
+*(Note: `curl -L` is accepted as a compatibility no-op; redirects are not followed.)*
+
 ## Planned Release Track
 
 - **1.1.0** — Session resume (`--resume`), SQLite diff/mutations inspector, and `/compact` context compaction.
 - **1.2.0** — GUI power-ups: `RichEdit20W` Markdown styling, CRT Dark theme toggle, `Ctrl+F` find-in-transcript, drag-and-drop files, and `--install-shortcut`.
 - **1.3.0** — Stage-2 LLM approval judge for gray-area commands + built-in legacy playbooks/skills.
 - **1.4.0** — XP SP3 / Windows 7 SP1 64-bit matrix polish (UIA, WoW64, UAC, `AdvFirewall`, PID ports) + optional local `--serve` bridge.
+
+## Third-Party Licenses
+
+See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for licenses and notices of vendored dependencies and embedded CA certificates.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.0.2 LANGUAGES C CXX)
+project(ntcode VERSION 1.0.3 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ foreach(req
     "${TP_DIR}/sqlite3/sqlite3.c"
     "${TP_DIR}/pcre2/CMakeLists.txt"
     "${TP_DIR}/mbedtls/CMakeLists.txt"
+    "${TP_DIR}/stb/stb_image_write.h"
     "${CMAKE_SOURCE_DIR}/src/net/ca_bundle_data.c"
 )
     if(NOT EXISTS "${req}")
@@ -143,8 +144,6 @@ target_link_libraries(ntcode PRIVATE
 )
 
 target_link_options(ntcode PRIVATE
-    -mcrtdll=msvcrt-os
-    -no-pthread
     -static-libgcc
     -Wl,--subsystem,console:5.0
     -s

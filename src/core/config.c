@@ -90,6 +90,36 @@ const char *nt_config_reasoning_history_name(NtReasoningHistory rh) {
 }
 
 static char *read_text_file_small(const char *path, size_t *out_len) {
+    if (!path || !path[0]) return NULL;
+#ifdef _WIN32
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) return NULL;
+    HANDLE h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD hi = 0;
+    DWORD lo = GetFileSize(h, &hi);
+    if ((lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) || hi != 0 || lo > 262144u) {
+        CloseHandle(h);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)lo + 1);
+    if (!buf) {
+        CloseHandle(h);
+        return NULL;
+    }
+    DWORD got = 0;
+    if (lo > 0 && !ReadFile(h, buf, lo, &got, NULL)) {
+        free(buf);
+        CloseHandle(h);
+        return NULL;
+    }
+    CloseHandle(h);
+    buf[got] = '\0';
+    if (out_len) *out_len = (size_t)got;
+    return buf;
+#else
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
@@ -103,6 +133,7 @@ static char *read_text_file_small(const char *path, size_t *out_len) {
     buf[got] = '\0';
     if (out_len) *out_len = got;
     return buf;
+#endif
 }
 
 int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t errlen) {
@@ -136,8 +167,11 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
     yyjson_val *v;
     if ((v = yyjson_obj_get(root, "base_url")) && yyjson_is_str(v))
         copy_str(cfg->base_url, sizeof(cfg->base_url), yyjson_get_str(v));
-    if ((v = yyjson_obj_get(root, "api_key")) && yyjson_is_str(v))
-        copy_str(cfg->api_key, sizeof(cfg->api_key), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "api_key")) && yyjson_is_str(v)) {
+        const char *k = yyjson_get_str(v);
+        copy_str(cfg->api_key, sizeof(cfg->api_key), k);
+        if (k && k[0]) cfg->api_key_from_env = 0;
+    }
     if ((v = yyjson_obj_get(root, "model")) && yyjson_is_str(v))
         copy_str(cfg->model, sizeof(cfg->model), yyjson_get_str(v));
     if ((v = yyjson_obj_get(root, "reasoning_effort")) && yyjson_is_str(v))
@@ -193,20 +227,32 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
 }
 
 static int file_exists_simple(const char *path) {
+    if (!path || !path[0]) return 0;
+#ifdef _WIN32
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) return 0;
+    DWORD attr = GetFileAttributesW(wp);
+    free(wp);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+#else
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     fclose(f);
     return 1;
+#endif
 }
 
 static void apply_env_overrides(NtConfig *cfg) {
     const char *e;
     if ((e = getenv("NTCODE_BASE_URL")) && *e)
         copy_str(cfg->base_url, sizeof(cfg->base_url), e);
-    if ((e = getenv("NTCODE_API_KEY")) && *e)
+    if ((e = getenv("NTCODE_API_KEY")) && *e) {
         copy_str(cfg->api_key, sizeof(cfg->api_key), e);
-    else if (!cfg->api_key[0] && (e = getenv("OPENAI_API_KEY")) && *e)
+        cfg->api_key_from_env = 1;
+    } else if (!cfg->api_key[0] && (e = getenv("OPENAI_API_KEY")) && *e) {
         copy_str(cfg->api_key, sizeof(cfg->api_key), e);
+        cfg->api_key_from_env = 1;
+    }
     if ((e = getenv("NTCODE_MODEL")) && *e)
         copy_str(cfg->model, sizeof(cfg->model), e);
     if ((e = getenv("NTCODE_REASONING_EFFORT")) && *e)
@@ -275,12 +321,7 @@ int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
 }
 
 int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
-    if (!path) return -1;
-    FILE *f = fopen(path, "wb");
-    if (!f) {
-        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot create %s", path);
-        return -1;
-    }
+    if (!path || !path[0]) return -1;
     const char *tpl =
         "{\r\n"
         "  \"base_url\": \"https://openrouter.ai/api/v1\",\r\n"
@@ -298,6 +339,34 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         "  \"max_turns\": 25\r\n"
         "}\r\n";
     size_t n = strlen(tpl);
+#ifdef _WIN32
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid UTF-8 path: %s", path);
+        return -1;
+    }
+    HANDLE h = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, "cannot create %s (err %lu)", path, (unsigned long)GetLastError());
+        }
+        return -1;
+    }
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, tpl, (DWORD)n, &written, NULL);
+    CloseHandle(h);
+    if (!ok || written != (DWORD)n) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "short write to %s", path);
+        return -1;
+    }
+    return 0;
+#else
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot create %s", path);
+        return -1;
+    }
     size_t w = fwrite(tpl, 1, n, f);
     fclose(f);
     if (w != n) {
@@ -305,6 +374,7 @@ int nt_config_write_starter(const char *path, char *errbuf, size_t errlen) {
         return -1;
     }
     return 0;
+#endif
 }
 
 int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, size_t errlen) {
@@ -322,7 +392,7 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_doc_set_root(doc, root);
 
     yyjson_mut_obj_add_str(doc, root, "base_url", cfg->base_url);
-    yyjson_mut_obj_add_str(doc, root, "api_key", cfg->api_key);
+    yyjson_mut_obj_add_str(doc, root, "api_key", cfg->api_key_from_env ? "" : cfg->api_key);
     yyjson_mut_obj_add_str(doc, root, "model", cfg->model);
     if (cfg->reasoning_effort[0]) {
         yyjson_mut_obj_add_str(doc, root, "reasoning_effort", cfg->reasoning_effort);

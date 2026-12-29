@@ -20,7 +20,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.0.2 (i686-nt5.0)"
+#define NTCODE_VERSION "1.0.3 (i686-nt5.0)"
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -42,10 +42,14 @@ static void print_usage(FILE *out) {
             "  --model <name>             Model identifier\n"
             "  --reasoning-effort <lvl>   e.g. low, medium, high, xhigh\n"
             "  --mode <audit|confirm|yolo>\n"
+            "  --yolo                     Auto-approve tool calls (same as --mode yolo)\n"
             "  --trust-cwd                Auto-allow edits inside current directory\n"
             "  --plain                    Disable Win32 console colors\n"
             "  --keep-console             Keep console attached when using --gui\n"
-            "  --no-verify-tls            Disable TLS certificate verification\n",
+            "  --no-verify-tls            Disable TLS certificate verification\n\n"
+            "Environment variables (override config file):\n"
+            "  NTCODE_BASE_URL, NTCODE_API_KEY, OPENAI_API_KEY (fallback),\n"
+            "  NTCODE_MODEL, NTCODE_REASONING_EFFORT, NTCODE_PROMPT_CACHE_KEY, NTCODE_MODE\n",
             NTCODE_VERSION);
 }
 
@@ -104,7 +108,10 @@ static int run_cli_setup(NtConfig *cfg, const NtOsCaps *caps) {
     if (fgets(key_in, sizeof(key_in), stdin)) {
         size_t kn = strlen(key_in);
         while (kn > 0 && (key_in[kn - 1] == '\r' || key_in[kn - 1] == '\n')) key_in[--kn] = '\0';
-        if (kn > 0) snprintf(cfg->api_key, sizeof(cfg->api_key), "%s", key_in);
+        if (kn > 0) {
+            snprintf(cfg->api_key, sizeof(cfg->api_key), "%s", key_in);
+            cfg->api_key_from_env = 0;
+        }
     }
 
     snprintf(buf, sizeof(buf), "%s", cfg->model);
@@ -537,7 +544,10 @@ int main(int argc, char **argv) {
     }
 
     if (cli_base_url) snprintf(cfg.base_url, sizeof(cfg.base_url), "%s", cli_base_url);
-    if (cli_api_key)  snprintf(cfg.api_key, sizeof(cfg.api_key), "%s", cli_api_key);
+    if (cli_api_key) {
+        snprintf(cfg.api_key, sizeof(cfg.api_key), "%s", cli_api_key);
+        cfg.api_key_from_env = 0;
+    }
     if (cli_model)    snprintf(cfg.model, sizeof(cfg.model), "%s", cli_model);
     if (cli_effort)   snprintf(cfg.reasoning_effort, sizeof(cfg.reasoning_effort), "%s", cli_effort);
     if (cli_mode) {

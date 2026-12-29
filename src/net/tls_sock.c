@@ -207,7 +207,8 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
     int ret = recv(s, (char *)buf, (int)len, 0);
     if (ret < 0) {
         int e = WSAGetLastError();
-        if (e == WSAEWOULDBLOCK || e == WSAETIMEDOUT) return MBEDTLS_ERR_SSL_WANT_READ;
+        if (e == WSAETIMEDOUT) return MBEDTLS_ERR_SSL_TIMEOUT;
+        if (e == WSAEWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
         return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     }
     return ret;
@@ -215,6 +216,7 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
 
 struct NtTlsConn {
     SOCKET sock;
+    uint32_t timeout_ms;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
     mbedtls_x509_crt cacert;
@@ -287,6 +289,7 @@ NtTlsConn *nt_tls_connect(const char *host, uint16_t port, uint32_t timeout_ms,
         return NULL;
     }
     c->sock = INVALID_SOCKET;
+    c->timeout_ms = timeout_ms;
     mbedtls_ssl_init(&c->ssl);
     mbedtls_ssl_config_init(&c->conf);
     mbedtls_x509_crt_init(&c->cacert);
@@ -346,6 +349,7 @@ NtTlsConn *nt_tls_connect(const char *host, uint16_t port, uint32_t timeout_ms,
 
     mbedtls_ssl_set_bio(&c->ssl, &c->sock, bio_send, bio_recv, NULL);
 
+    DWORD start = GetTickCount();
     while ((rc = mbedtls_ssl_handshake(&c->ssl)) != 0) {
         if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (rc == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
@@ -357,6 +361,13 @@ NtTlsConn *nt_tls_connect(const char *host, uint16_t port, uint32_t timeout_ms,
                 }
             } else {
                 fmt_mbedtls_err(rc, errbuf, errlen, "ssl_handshake");
+            }
+            goto fail;
+        }
+        if (c->timeout_ms > 0 && (DWORD)(GetTickCount() - start) >= c->timeout_ms) {
+            if (errbuf && errlen) {
+                snprintf(errbuf, errlen, "ssl_handshake: timed out after %u ms",
+                         (unsigned)c->timeout_ms);
             }
             goto fail;
         }
@@ -373,9 +384,15 @@ int nt_tls_write(NtTlsConn *conn, const void *buf, size_t len) {
     if (!conn) return -1;
     const unsigned char *p = (const unsigned char *)buf;
     size_t sent = 0;
+    DWORD start = GetTickCount();
     while (sent < len) {
         int rc = mbedtls_ssl_write(&conn->ssl, p + sent, len - sent);
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (conn->timeout_ms > 0 && (DWORD)(GetTickCount() - start) >= conn->timeout_ms) {
+                return MBEDTLS_ERR_SSL_TIMEOUT;
+            }
+            continue;
+        }
         if (rc <= 0) return rc;
         sent += (size_t)rc;
     }
@@ -384,9 +401,15 @@ int nt_tls_write(NtTlsConn *conn, const void *buf, size_t len) {
 
 int nt_tls_read(NtTlsConn *conn, void *buf, size_t len) {
     if (!conn) return -1;
+    DWORD start = GetTickCount();
     for (;;) {
         int rc = mbedtls_ssl_read(&conn->ssl, (unsigned char *)buf, len);
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (conn->timeout_ms > 0 && (DWORD)(GetTickCount() - start) >= conn->timeout_ms) {
+                return MBEDTLS_ERR_SSL_TIMEOUT;
+            }
+            continue;
+        }
         return rc;
     }
 }
@@ -435,7 +458,7 @@ int nt_http_get_probe(const char *host, uint16_t port, const char *path,
     int req_len = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
-                           "User-Agent: NTcode/1.0.2\r\n"
+                           "User-Agent: NTcode/1.0.3\r\n"
                            "Connection: close\r\n\r\n",
                            path ? path : "/", host);
     if (req_len <= 0 || req_len >= (int)sizeof(req)) {
@@ -541,6 +564,7 @@ struct NtConn {
     int is_tls;
     SOCKET sock;
     NtTlsConn *tls;
+    uint32_t timeout_ms;
 };
 
 NtConn *nt_conn_open(const NtUrl *url, uint32_t timeout_ms, int verify_cert,
@@ -561,6 +585,7 @@ NtConn *nt_conn_open(const NtUrl *url, uint32_t timeout_ms, int verify_cert,
     }
     c->is_tls = url->is_tls;
     c->sock = INVALID_SOCKET;
+    c->timeout_ms = timeout_ms;
 
     if (url->is_tls) {
         c->tls = nt_tls_connect(url->host, url->port, timeout_ms, verify_cert, errbuf, errlen);

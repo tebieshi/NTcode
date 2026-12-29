@@ -202,14 +202,37 @@ int nt_install_add_to_user_path(const char *dir, int *already_present_out,
     DWORD byte_len = 0;
     char *existing_u = NULL;
     rc = RegQueryValueExW(hk, L"Path", NULL, &type, NULL, &byte_len);
-    if (rc == ERROR_SUCCESS && byte_len > 0 && (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        wchar_t *wbuf = (wchar_t *)calloc((byte_len / sizeof(wchar_t)) + 2, sizeof(wchar_t));
-        if (wbuf) {
-            DWORD actual = byte_len;
-            if (RegQueryValueExW(hk, L"Path", NULL, &type, (LPBYTE)wbuf, &actual) == ERROR_SUCCESS) {
-                existing_u = nt_utf16_to_utf8(wbuf);
+    if (rc == ERROR_SUCCESS && byte_len > 0) {
+        if (type != REG_SZ && type != REG_EXPAND_SZ) {
+            RegCloseKey(hk);
+            if (errbuf && errlen) {
+                snprintf(errbuf, errlen, "unexpected HKCU\\Environment\\Path type (%lu)", (unsigned long)type);
             }
+            return -1;
+        }
+        wchar_t *wbuf = (wchar_t *)calloc((byte_len / sizeof(wchar_t)) + 2, sizeof(wchar_t));
+        if (!wbuf) {
+            RegCloseKey(hk);
+            if (errbuf && errlen) snprintf(errbuf, errlen, "out of memory");
+            return -1;
+        }
+        DWORD actual = byte_len;
+        DWORD type2 = 0;
+        LONG rc2 = RegQueryValueExW(hk, L"Path", NULL, &type2, (LPBYTE)wbuf, &actual);
+        if (rc2 != ERROR_SUCCESS || (type2 != REG_SZ && type2 != REG_EXPAND_SZ)) {
             free(wbuf);
+            RegCloseKey(hk);
+            if (errbuf && errlen) {
+                snprintf(errbuf, errlen, "cannot read HKCU\\Environment\\Path (err %ld)", rc2);
+            }
+            return -1;
+        }
+        existing_u = nt_utf16_to_utf8(wbuf);
+        free(wbuf);
+        if (!existing_u) {
+            RegCloseKey(hk);
+            if (errbuf && errlen) snprintf(errbuf, errlen, "UTF-16 conversion failed");
+            return -1;
         }
     } else if (rc != ERROR_FILE_NOT_FOUND && rc != ERROR_SUCCESS) {
         RegCloseKey(hk);

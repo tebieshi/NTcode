@@ -49,14 +49,25 @@ int nt_proc_ensure_shims(char *shim_dir_out, size_t shim_dir_len) {
     char exe_path[MAX_PATH * 2];
     if (nt_fs_get_exe_path(exe_path, sizeof(exe_path)) != 0) return -1;
 
+    NtStrBuf esc_exe;
+    nt_sb_init(&esc_exe);
+    for (const char *p = exe_path; *p; ++p) {
+        if (*p == '%') nt_sb_append(&esc_exe, "%%", 2);
+        else nt_sb_append_char(&esc_exe, *p);
+    }
+
     static const char *const APPLETS[] = { "rg", "curl", "jq", NULL };
     for (int i = 0; APPLETS[i]; ++i) {
         char cmd_path[MAX_PATH * 2 + 16];
         snprintf(cmd_path, sizeof(cmd_path), "%s\\%s.cmd", shim_dir, APPLETS[i]);
-        char body[MAX_PATH * 2 + 64];
-        snprintf(body, sizeof(body), "@echo off\r\n\"%s\" --applet %s %%*\r\n", exe_path, APPLETS[i]);
-        nt_fs_write_raw(cmd_path, body, strlen(body));
+        NtStrBuf body;
+        nt_sb_init(&body);
+        nt_sb_appendf(&body, "@echo off\r\n\"%s\" --applet %s %%*\r\n",
+                      esc_exe.data ? esc_exe.data : exe_path, APPLETS[i]);
+        nt_fs_write_raw(cmd_path, body.data ? body.data : "", body.len);
+        nt_sb_free(&body);
     }
+    nt_sb_free(&esc_exe);
 
     if (shim_dir_out && shim_dir_len > 0) {
         snprintf(shim_dir_out, shim_dir_len, "%s", shim_dir);
@@ -98,6 +109,11 @@ static wchar_t *build_env_with_shim_path(const char *shim_dir) {
     p = orig;
     while (*p) {
         size_t l = wcslen(p);
+        if (_wcsnicmp(p, L"NTCODE_API_KEY=", 15) == 0 ||
+            _wcsnicmp(p, L"OPENAI_API_KEY=", 15) == 0) {
+            p += l + 1;
+            continue;
+        }
         if (_wcsnicmp(p, L"PATH=", 5) == 0 && !replaced_path) {
             replaced_path = 1;
             int w = swprintf(dst, extra + l + 1, L"PATH=%ls;%ls", wshim, p + 5);
@@ -132,10 +148,11 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     yyjson_val *dv = yyjson_obj_get(root, "cwd");
     const char *cwd = yyjson_is_str(dv) ? yyjson_get_str(dv) : NULL;
     yyjson_val *tv = yyjson_obj_get(root, "timeout_ms");
-    DWORD timeout_ms = (yyjson_is_uint(tv) && yyjson_get_uint(tv) > 0)
-        ? (DWORD)yyjson_get_uint(tv)
+    uint64_t raw_timeout = (yyjson_is_uint(tv) && yyjson_get_uint(tv) > 0)
+        ? yyjson_get_uint(tv)
         : PROC_DEFAULT_TIMEOUT_MS;
-    if (timeout_ms > 300000u) timeout_ms = 300000u;
+    if (raw_timeout > 300000u) raw_timeout = 300000u;
+    DWORD timeout_ms = (DWORD)raw_timeout;
 
     char shim_dir[MAX_PATH * 2] = {0};
     nt_proc_ensure_shims(shim_dir, sizeof(shim_dir));
@@ -154,6 +171,9 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     }
     SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
 
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, 0, NULL);
+
     STARTUPINFOW si;
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
@@ -161,12 +181,12 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = write_pipe;
     si.hStdError = write_pipe;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
 
     NtStrBuf cmdline;
     nt_sb_init(&cmdline);
     const char *comspec = getenv("COMSPEC");
-    nt_sb_appendf(&cmdline, "\"%s\" /D /C %s", (comspec && *comspec) ? comspec : "cmd.exe", command);
+    nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"", (comspec && *comspec) ? comspec : "cmd.exe", command);
     wchar_t *wcmd = nt_utf8_to_utf16(cmdline.data);
     nt_sb_free(&cmdline);
     wchar_t *wcwd = (cwd && *cwd) ? nt_utf8_to_utf16(cwd) : NULL;
@@ -180,6 +200,7 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     free(wcwd);
     free(env_block);
     CloseHandle(write_pipe);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
 
     if (!created) {
         DWORD err = GetLastError();

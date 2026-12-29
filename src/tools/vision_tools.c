@@ -17,6 +17,9 @@
 #ifndef KEYEVENTF_UNICODE
 #define KEYEVENTF_UNICODE 0x0004
 #endif
+#ifndef CAPTUREBLT
+#define CAPTUREBLT 0x40000000
+#endif
 
 #define MAX_ATTACH_PNG_BYTES (1024u * 1024u)
 
@@ -163,7 +166,7 @@ char *nt_tool_screen_capture(const char *args_json,
     }
 
     HGDIOBJ old = SelectObject(hMem, hBmp);
-    BOOL blt_ok = BitBlt(hMem, 0, 0, cap_w, cap_h, hScreen, cap_x, cap_y, SRCCOPY);
+    BOOL blt_ok = BitBlt(hMem, 0, 0, cap_w, cap_h, hScreen, cap_x, cap_y, SRCCOPY | CAPTUREBLT);
     SelectObject(hMem, old);
 
     if (!blt_ok) {
@@ -277,7 +280,7 @@ char *nt_tool_screen_capture(const char *args_json,
 
 /* --- Tier 4: SendInput mouse & keyboard synthesis --- */
 
-static void send_mouse_abs(int x, int y, DWORD extra_flags) {
+static UINT send_mouse_abs(int x, int y, DWORD extra_flags) {
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     if (sw <= 1) sw = 2;
@@ -293,15 +296,15 @@ static void send_mouse_abs(int x, int y, DWORD extra_flags) {
     in.mi.dx = (LONG)(((long long)x * 65535LL) / (long long)(sw - 1));
     in.mi.dy = (LONG)(((long long)y * 65535LL) / (long long)(sh - 1));
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | extra_flags;
-    SendInput(1, &in, sizeof(in));
+    return SendInput(1, &in, sizeof(in));
 }
 
-static void send_mouse_flag(DWORD flags) {
+static UINT send_mouse_flag(DWORD flags) {
     INPUT in;
     memset(&in, 0, sizeof(in));
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = flags;
-    SendInput(1, &in, sizeof(in));
+    return SendInput(1, &in, sizeof(in));
 }
 
 static WORD name_to_vk(const char *s) {
@@ -336,13 +339,13 @@ static WORD name_to_vk(const char *s) {
     return 0;
 }
 
-static void send_vk(WORD vk, int up) {
+static UINT send_vk(WORD vk, int up) {
     INPUT in;
     memset(&in, 0, sizeof(in));
     in.type = INPUT_KEYBOARD;
     in.ki.wVk = vk;
     in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
-    SendInput(1, &in, sizeof(in));
+    return SendInput(1, &in, sizeof(in));
 }
 
 static int send_key_chord(const char *combo) {
@@ -354,7 +357,9 @@ static int send_key_chord(const char *combo) {
     snprintf(buf, sizeof(buf), "%s", combo);
     char *tok = strtok(buf, "+");
     while (tok && count < 8) {
-        while (*tok == ' ') ++tok;
+        while (*tok && isspace((unsigned char)*tok)) ++tok;
+        size_t tlen = strlen(tok);
+        while (tlen > 0 && isspace((unsigned char)tok[tlen - 1])) tok[--tlen] = '\0';
         WORD vk = name_to_vk(tok);
         if (vk == 0) return -1;
         vks[count++] = vk;
@@ -362,23 +367,27 @@ static int send_key_chord(const char *combo) {
     }
     if (count == 0) return -1;
 
-    for (int i = 0; i < count; ++i) send_vk(vks[i], 0);
+    UINT sent = 0;
+    for (int i = 0; i < count; ++i) sent += send_vk(vks[i], 0);
     Sleep(20);
-    for (int i = count - 1; i >= 0; --i) send_vk(vks[i], 1);
-    return 0;
+    for (int i = count - 1; i >= 0; --i) sent += send_vk(vks[i], 1);
+    return (sent == 0) ? -2 : 0;
 }
 
 static int send_unicode_text(const char *utf8) {
     wchar_t *ws = nt_utf8_to_utf16(utf8);
     if (!ws) return -1;
+    UINT sent = 0;
+    int attempted = 0;
     for (const wchar_t *p = ws; *p; ++p) {
         if (*p == L'\r') continue;
+        attempted = 1;
         if (*p == L'\n') {
-            send_vk(VK_RETURN, 0);
-            send_vk(VK_RETURN, 1);
+            sent += send_vk(VK_RETURN, 0);
+            sent += send_vk(VK_RETURN, 1);
         } else if (*p == L'\t') {
-            send_vk(VK_TAB, 0);
-            send_vk(VK_TAB, 1);
+            sent += send_vk(VK_TAB, 0);
+            sent += send_vk(VK_TAB, 1);
         } else {
             INPUT in[2];
             memset(in, 0, sizeof(in));
@@ -388,11 +397,11 @@ static int send_unicode_text(const char *utf8) {
             in[1].type = INPUT_KEYBOARD;
             in[1].ki.wScan = *p;
             in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-            SendInput(2, in, sizeof(INPUT));
+            sent += SendInput(2, in, sizeof(INPUT));
         }
     }
     free(ws);
-    return 0;
+    return (attempted && sent == 0) ? -2 : 0;
 }
 
 char *nt_tool_input_send(const char *args_json) {
@@ -415,36 +424,53 @@ char *nt_tool_input_send(const char *args_json) {
     const char *err = NULL;
 
     if (strcmp(action, "move") == 0) {
-        if (!has_xy) err = "move requires numeric x and y";
-        else { send_mouse_abs(x, y, 0); ok = 1; }
+        if (!has_xy) {
+            err = "move requires numeric x and y";
+        } else if (send_mouse_abs(x, y, 0) == 0) {
+            err = "SendInput sent 0 events (blocked by UIPI or desktop)";
+        } else {
+            ok = 1;
+        }
     } else if (strcmp(action, "click") == 0) {
-        if (has_xy) send_mouse_abs(x, y, 0);
-        send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
-        send_mouse_flag(MOUSEEVENTF_LEFTUP);
-        ok = 1;
+        UINT sent = 0;
+        if (has_xy) sent += send_mouse_abs(x, y, 0);
+        sent += send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
+        sent += send_mouse_flag(MOUSEEVENTF_LEFTUP);
+        if (sent == 0) err = "SendInput sent 0 events (blocked by UIPI or desktop)";
+        else ok = 1;
     } else if (strcmp(action, "double_click") == 0) {
-        if (has_xy) send_mouse_abs(x, y, 0);
-        send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
-        send_mouse_flag(MOUSEEVENTF_LEFTUP);
+        UINT sent = 0;
+        if (has_xy) sent += send_mouse_abs(x, y, 0);
+        sent += send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
+        sent += send_mouse_flag(MOUSEEVENTF_LEFTUP);
         Sleep(40);
-        send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
-        send_mouse_flag(MOUSEEVENTF_LEFTUP);
-        ok = 1;
+        sent += send_mouse_flag(MOUSEEVENTF_LEFTDOWN);
+        sent += send_mouse_flag(MOUSEEVENTF_LEFTUP);
+        if (sent == 0) err = "SendInput sent 0 events (blocked by UIPI or desktop)";
+        else ok = 1;
     } else if (strcmp(action, "right_click") == 0) {
-        if (has_xy) send_mouse_abs(x, y, 0);
-        send_mouse_flag(MOUSEEVENTF_RIGHTDOWN);
-        send_mouse_flag(MOUSEEVENTF_RIGHTUP);
-        ok = 1;
+        UINT sent = 0;
+        if (has_xy) sent += send_mouse_abs(x, y, 0);
+        sent += send_mouse_flag(MOUSEEVENTF_RIGHTDOWN);
+        sent += send_mouse_flag(MOUSEEVENTF_RIGHTUP);
+        if (sent == 0) err = "SendInput sent 0 events (blocked by UIPI or desktop)";
+        else ok = 1;
     } else if (strcmp(action, "key") == 0) {
         yyjson_val *kv = yyjson_obj_get(root, "keys");
-        if (!yyjson_is_str(kv) || send_key_chord(yyjson_get_str(kv)) != 0) {
+        int rc = yyjson_is_str(kv) ? send_key_chord(yyjson_get_str(kv)) : -1;
+        if (rc == -2) {
+            err = "SendInput sent 0 events (blocked by UIPI or desktop)";
+        } else if (rc != 0) {
             err = "key requires valid keys chord (e.g. Enter, Alt+F4, Ctrl+S)";
         } else {
             ok = 1;
         }
     } else if (strcmp(action, "type") == 0) {
         yyjson_val *tv = yyjson_obj_get(root, "text");
-        if (!yyjson_is_str(tv) || send_unicode_text(yyjson_get_str(tv)) != 0) {
+        int rc = yyjson_is_str(tv) ? send_unicode_text(yyjson_get_str(tv)) : -1;
+        if (rc == -2) {
+            err = "SendInput sent 0 events (blocked by UIPI or desktop)";
+        } else if (rc != 0) {
             err = "type requires string text";
         } else {
             ok = 1;
@@ -453,8 +479,10 @@ char *nt_tool_input_send(const char *args_json) {
         err = "unknown action (use move, click, double_click, right_click, key, type)";
     }
 
-    yyjson_doc_free(doc);
-    if (!ok) return make_vis_error(err ? err : "input_send failed");
+    if (!ok) {
+        yyjson_doc_free(doc);
+        return make_vis_error(err ? err : "input_send failed");
+    }
 
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);
@@ -463,5 +491,6 @@ char *nt_tool_input_send(const char *args_json) {
     yyjson_mut_obj_add_str(mdoc, mroot, "action", action);
     char *res = yyjson_mut_write(mdoc, 0, NULL);
     yyjson_mut_doc_free(mdoc);
+    yyjson_doc_free(doc);
     return res;
 }

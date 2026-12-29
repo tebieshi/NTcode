@@ -111,8 +111,8 @@ static int test_request_json(void) {
     char url[128];
     nt_llm_build_endpoint_url("https://openrouter.ai/api/v1/", url, sizeof(url));
     CHECK(strcmp(url, "https://openrouter.ai/api/v1/chat/completions") == 0, "endpoint trailing slash");
-    nt_llm_build_endpoint_url("http://192.168.64.1:11434/v1/chat/completions", url, sizeof(url));
-    CHECK(strcmp(url, "http://192.168.64.1:11434/v1/chat/completions") == 0, "endpoint full path");
+    nt_llm_build_endpoint_url("http://127.0.0.1:11434/v1/chat/completions", url, sizeof(url));
+    CHECK(strcmp(url, "http://127.0.0.1:11434/v1/chat/completions") == 0, "endpoint full path");
 
     printf("[PASS] llm_request_json\n");
     return 0;
@@ -484,6 +484,59 @@ static int test_path_append(void) {
     return 0;
 }
 
+static int test_http_100_and_neg_cl(void) {
+    NtHttpParser p;
+    nt_http_parser_init(&p, 0, NULL, NULL);
+    const char *resp100 =
+        "HTTP/1.1 100 Continue\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+    int rc = nt_http_parser_feed(&p, resp100, strlen(resp100));
+    CHECK(rc == 1 && p.status_code == 200 && p.body.data && strcmp(p.body.data, "OK") == 0,
+          "100 Continue handling");
+    nt_http_parser_free(&p);
+
+    nt_http_parser_init(&p, 0, NULL, NULL);
+    const char *neg =
+        "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nhi";
+    CHECK(nt_http_parser_feed(&p, neg, strlen(neg)) >= 0 && p.has_content_length == 0,
+          "negative Content-Length must be ignored/rejected");
+    nt_http_parser_free(&p);
+
+    printf("[PASS] http_100_and_neg_cl\n");
+    return 0;
+}
+
+static int test_policy_hardening(void) {
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    char reason[128];
+
+    /* screen_capture with custom save_path denied in audit, checked in confirm. */
+    cfg.approval_mode = NT_APPROVAL_AUDIT;
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "screen_capture", "{}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "default screen_capture allowed in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "screen_capture", "{\"save_path\":\"C:\\\\WINNT\\\\x.png\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "custom save_path screen_capture denied in audit");
+
+    /* Relative danger path under --trust-cwd inside C:\WINNT must still ask. */
+    cfg.approval_mode = NT_APPROVAL_CONFIRM;
+    cfg.trust_cwd = 1;
+    CHECK(nt_policy_check(&cfg, "C:\\WINNT", "fs_write", "{\"path\":\"system32\\\\drivers\\\\etc\\\\hosts\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "relative path inside C:\\WINNT must ask");
+
+    /* Hardened readonly command checks. */
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"dir %NTCODE_API_KEY%\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "env expansion % must ask");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"git diff --output=p.txt\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "git diff --output must ask");
+    CHECK(nt_policy_check(&cfg, "C:\\proj", "proc_exec", "{\"command\":\"ipconfig /release\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "ipconfig /release must ask");
+
+    nt_config_free(&cfg);
+    printf("[PASS] policy_hardening\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -496,10 +549,12 @@ int main(void) {
     fails += test_config_save_roundtrip();
     fails += test_sse_cancel();
     fails += test_chunked_sse_midline_split();
+    fails += test_http_100_and_neg_cl();
     fails += test_store_undo();
     fails += test_policy();
+    fails += test_policy_hardening();
     if (fails == 0) {
-        printf("All 12 v1.0.2 host tests PASSED.\n");
+        printf("All 14 v1.0.3 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

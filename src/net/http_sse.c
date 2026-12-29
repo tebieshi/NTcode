@@ -20,8 +20,10 @@ enum {
     HP_ERR = -1
 };
 
-#define DEFAULT_MAX_BODY (4u * 1024u * 1024u)
-#define MAX_ERR_BODY     8192u
+#define DEFAULT_MAX_BODY       (4u * 1024u * 1024u)
+#define MAX_ERR_BODY           8192u
+#define MAX_CHUNK_SIZE_LINE    1024u
+#define MAX_CHUNK_TRAILER_LINE 8192u
 
 void nt_http_parser_init(NtHttpParser *p, int sse_mode, NtSseDataCb on_sse, void *sse_ctx) {
     if (!p) return;
@@ -68,6 +70,8 @@ static void parse_header_line(NtHttpParser *p, const char *line) {
             p->is_chunked = 1;
         }
     } else if (klen == 14 && nt_strnicmp(line, "Content-Length", 14) == 0) {
+        while (*val == ' ' || *val == '\t') ++val;
+        if (!isdigit((unsigned char)*val)) return;
         char *endp = NULL;
         unsigned long cl = strtoul(val, &endp, 10);
         if (endp != val) {
@@ -181,6 +185,11 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len) {
                     }
                     p->status_code = code;
                 } else if (p->line_buf.len == 0) {
+                    if (p->status_code >= 100 && p->status_code < 200) {
+                        p->status_code = 0;
+                        nt_sb_clear(&p->line_buf);
+                        continue;
+                    }
                     if (p->is_chunked) {
                         p->state = HP_CHUNK_SIZE;
                     } else if (p->has_content_length && p->content_length == 0) {
@@ -236,7 +245,16 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len) {
                     p->state = HP_CHUNK_DATA;
                 }
             } else {
-                nt_sb_append_char(&p->line_buf, c);
+                if (p->line_buf.len >= MAX_CHUNK_SIZE_LINE) {
+                    snprintf(p->err, sizeof(p->err), "HTTP chunk size line too long");
+                    p->state = HP_ERR;
+                    return -1;
+                }
+                if (nt_sb_append_char(&p->line_buf, c) != 0) {
+                    snprintf(p->err, sizeof(p->err), "out of memory parsing chunk size");
+                    p->state = HP_ERR;
+                    return -1;
+                }
             }
         } else if (p->state == HP_CHUNK_DATA) {
             size_t avail = len - pos;
@@ -266,7 +284,16 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len) {
                     return 1;
                 }
             } else {
-                nt_sb_append_char(&p->line_buf, c);
+                if (p->line_buf.len >= MAX_CHUNK_TRAILER_LINE) {
+                    snprintf(p->err, sizeof(p->err), "HTTP chunk trailer line too long");
+                    p->state = HP_ERR;
+                    return -1;
+                }
+                if (nt_sb_append_char(&p->line_buf, c) != 0) {
+                    snprintf(p->err, sizeof(p->err), "out of memory parsing chunk trailers");
+                    p->state = HP_ERR;
+                    return -1;
+                }
             }
         } else {
             break;
@@ -349,7 +376,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.0.2\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.0.3\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }

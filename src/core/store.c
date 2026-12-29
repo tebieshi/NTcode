@@ -1,5 +1,6 @@
 #include "core/store.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,10 +267,11 @@ int nt_store_undo_turn_count(NtStore *s, const char *session_id) {
 }
 
 typedef struct UndoEntry {
-    int id;
+    int64_t id;
     char *kind;
     char *target_path;
     int before_existed;
+    int has_blob;
     char before_sha256[65];
     void *blob_data;
     size_t blob_len;
@@ -311,21 +313,29 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
 
     UndoEntry *entries = NULL;
     size_t count = 0, cap = 0;
+    int oom = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
         if (count >= cap) {
             size_t nc = cap ? cap * 2 : 8;
             UndoEntry *p = (UndoEntry *)realloc(entries, nc * sizeof(UndoEntry));
-            if (!p) break;
+            if (!p) {
+                oom = 1;
+                break;
+            }
             entries = p;
             cap = nc;
         }
         UndoEntry *e = &entries[count++];
         memset(e, 0, sizeof(*e));
-        e->id = sqlite3_column_int(st, 0);
+        e->id = (int64_t)sqlite3_column_int64(st, 0);
         const unsigned char *kd = sqlite3_column_text(st, 1);
         e->kind = nt_strdup(kd ? (const char *)kd : "fs_write");
         const unsigned char *tp = sqlite3_column_text(st, 2);
         e->target_path = nt_strdup(tp ? (const char *)tp : "");
+        if (!e->kind || !e->target_path) {
+            oom = 1;
+            break;
+        }
         e->before_existed = sqlite3_column_int(st, 3);
         const unsigned char *sh = sqlite3_column_text(st, 4);
         if (sh) snprintf(e->before_sha256, sizeof(e->before_sha256), "%s", (const char *)sh);
@@ -336,11 +346,26 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
                 if (e->blob_data) {
                     memcpy(e->blob_data, sqlite3_column_blob(st, 5), (size_t)blen);
                     e->blob_len = (size_t)blen;
+                    e->has_blob = 1;
                 }
+            } else if (blen == 0) {
+                e->blob_len = 0;
+                e->has_blob = 1;
             }
         }
     }
     sqlite3_finalize(st);
+
+    if (oom) {
+        for (size_t i = 0; i < count; ++i) {
+            free(entries[i].kind);
+            free(entries[i].target_path);
+            free(entries[i].blob_data);
+        }
+        free(entries);
+        if (summary_out) nt_sb_append_str(summary_out, "Undo aborted: out of memory.");
+        return -1;
+    }
 
     int restored = 0;
     int failures = 0;
@@ -349,17 +374,29 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
                       target_turn, (unsigned long)count, count == 1 ? "" : "s");
     }
 
+    sqlite3_stmt *del_st = NULL;
+    sqlite3_prepare_v2(s->db, "DELETE FROM mutations WHERE id = ?;", -1, &del_st, NULL);
+
     for (size_t i = 0; i < count; ++i) {
         UndoEntry *e = &entries[i];
         int is_reg = (strncmp(e->kind, "reg_", 4) == 0);
-        if (e->before_existed && !e->before_sha256[0]) {
-            if (summary_out) nt_sb_appendf(summary_out, "  [skip] %s (exceeded backup cap)\n", e->target_path);
+        if (e->before_existed && !e->has_blob) {
+            if (summary_out) {
+                nt_sb_appendf(summary_out, "  [skip] %s (%s)\n", e->target_path,
+                              e->before_sha256[0] ? "backup blob unavailable" : "exceeded backup cap");
+            }
             ++failures;
             continue;
         }
         int rrc = restore_cb(e->kind, e->target_path, e->before_existed, e->blob_data, e->blob_len, ctx);
         if (rrc == 0) {
             ++restored;
+            if (del_st) {
+                sqlite3_reset(del_st);
+                sqlite3_clear_bindings(del_st);
+                sqlite3_bind_int64(del_st, 1, (sqlite3_int64)e->id);
+                sqlite3_step(del_st);
+            }
             if (summary_out) {
                 const char *tag = is_reg
                     ? (e->before_existed ? "reg restored" : "reg deleted")
@@ -372,21 +409,14 @@ int nt_store_undo_last_turn(NtStore *s, const char *session_id,
         }
     }
 
+    if (del_st) sqlite3_finalize(del_st);
+
     for (size_t i = 0; i < count; ++i) {
         free(entries[i].kind);
         free(entries[i].target_path);
         free(entries[i].blob_data);
     }
     free(entries);
-
-    if (sqlite3_prepare_v2(s->db,
-                           "DELETE FROM mutations WHERE session_id = ? AND turn_id = ?;",
-                           -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, session_id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(st, 2, target_turn);
-        sqlite3_step(st);
-        sqlite3_finalize(st);
-    }
 
     if (restored_count_out) *restored_count_out = restored;
     return failures ? -1 : 0;

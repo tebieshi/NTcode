@@ -7,3 +7,13 @@ src/net/ca_bundle_data.c
 *.db-shm
 *.exe
 .DS_Store
+ntcode.json
+.ntcode/
+__pycache__/
+*.pyc
+Thumbs.db
+Desktop.ini
+compile_commands.json
+.vscode/
+.idea/
+*.swp

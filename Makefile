@@ -1,3 +1,4 @@
+CC ?= cc
 BUILD_DIR ?= build
 CMAKE_BUILD_TYPE ?= Release
 TOOLCHAIN := cmake/toolchain-win2k-i686.cmake
@@ -10,7 +11,9 @@ all: build check
 deps:
 	./scripts/fetch_deps.sh
 
-ca-bundle:
+ca-bundle: src/net/ca_bundle_data.c
+
+src/net/ca_bundle_data.c: scripts/gen_ca_bundle.py
 	python3 scripts/gen_ca_bundle.py
 
 configure: src/net/ca_bundle_data.c
@@ -26,7 +29,7 @@ check:
 
 test-host:
 	mkdir -p $(BUILD_DIR)
-	cc -std=c99 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
+	$(CC) -std=c99 -O2 -Wall -Wextra -Werror=implicit-function-declaration \
 		-Isrc -Ithird_party/yyjson -Ithird_party/sqlite3 \
 		-DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
 		tests/test_m1_host.c \

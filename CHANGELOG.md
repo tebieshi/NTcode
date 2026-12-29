@@ -2,6 +2,25 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.0.3] - 2026-12-28
+
+Hardening, concurrency, Win2K reliability, and cross-platform build readiness update.
+
+### Fixed
+- Eliminated `SendMessageW(WM_APP_APPROVAL)` deadlock and exit race in the Win32 GUI by switching to event-synchronized `PostMessageW` (`cancel_event` / `appr_done_event`), heap-copied approval requests, `volatile LONG closing`, and a 5s `MsgWaitForMultipleObjects` shutdown pump (avoiding SQLite UAF if a worker is wedged).
+- Eliminated UI/worker data races by delivering usage snapshots (`last` + `total`) in `WM_APP_USAGE` and gating `IDM_TOOLS_THINKING` behind `!g->is_busy`.
+- Fixed Win32 GUI resource cleanup on early error returns, separate ownership tracking for `icon_big`/`icon_sm`, `UnregisterClassW` on wizard exit, `EM_EXSETSEL` O(1) append on `RichEdit20W`, `WM_QUIT` forwarding in modal loops, `AdjustWindowRectEx` sizing on approval/settings dialogs, `MAX_PATH * 3` UTF-8 path buffers, and `open_config_in_notepad()` / welcome tip alignment with `Documents\NTcode\config.json`.
+- Cleared `api_key_from_env` when saving or explicitly setting an API key via Settings, Setup Wizard, CLI `--setup`, or `--api-key`.
+- Prevented `nt_install_add_to_user_path()` from overwriting `HKCU\Environment\Path` if reading or converting the existing value fails.
+- Chunked `WriteConsoleW` output to 8192 `wchar_t` slices in `console_ui.c` for reliable large writes on Win2K/XP/7.
+- Dynamically resolved `GlobalMemoryStatusEx` in `os_caps.c` (with `GlobalMemoryStatus` fallback) for accurate RAM reporting on >4 GB systems without adding a static post-Win2K import.
+
+### Changed
+- Made `cmake/toolchain-win2k-i686.cmake` portable across macOS Homebrew and Linux `mingw-w64` by auto-detecting `CMAKE_FIND_ROOT_PATH` (`MINGW_SYSROOT` / `-print-sysroot` / fallbacks) and probing `-mcrtdll=msvcrt-os` and `-no-pthread`; removed duplicate flags from `CMakeLists.txt` and added `stb_image_write.h` to the dependency check.
+- Added `CC ?= cc` and file target for `src/net/ca_bundle_data.c` in `Makefile`; added Linux/Intel macOS CA bundle candidates and idempotent header writes in `scripts/gen_ca_bundle.py`; cleaned up `SetFilePointerEx` note in `scripts/check_win2k_imports.py`.
+- Expanded `.gitignore` and documented CLI options (including `--yolo`), config/env vars, macOS & Linux builds, and `THIRD_PARTY_LICENSES.md` in `README.md`.
+- Bumped version strings and Win32 `VS_VERSION_INFO` to `1.0.3`.
+
 ## [1.0.2] - 2026-12-28
 
 ### Added

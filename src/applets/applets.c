@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 #include "yyjson.h"
 
 #include "core/strbuf.h"
@@ -73,17 +78,21 @@ static int applet_curl(int argc, char **argv) {
         if ((strcmp(argv[i], "-X") == 0 || strcmp(argv[i], "--request") == 0) && i + 1 < argc) {
             method = argv[++i];
         } else if ((strcmp(argv[i], "-H") == 0 || strcmp(argv[i], "--header") == 0) && i + 1 < argc) {
-            if (hcount < 16) {
+            if (hcount < 16 && dcount < 16) {
                 char *copy = nt_strdup(argv[++i]);
-                hdr_dups[dcount++] = copy;
-                char *colon = strchr(copy, ':');
-                if (colon) {
-                    *colon = '\0';
-                    char *val = colon + 1;
-                    while (*val == ' ' || *val == '\t') ++val;
-                    headers[hcount].name = copy;
-                    headers[hcount].value = val;
-                    ++hcount;
+                if (copy) {
+                    char *colon = strchr(copy, ':');
+                    if (colon) {
+                        hdr_dups[dcount++] = copy;
+                        *colon = '\0';
+                        char *val = colon + 1;
+                        while (*val == ' ' || *val == '\t') ++val;
+                        headers[hcount].name = copy;
+                        headers[hcount].value = val;
+                        ++hcount;
+                    } else {
+                        free(copy);
+                    }
                 }
             } else {
                 ++i;
@@ -103,7 +112,8 @@ static int applet_curl(int argc, char **argv) {
                    strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
             /* Already quiet by default; HTTP >= 400 returns exit 22. */
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: curl [-X METHOD] [-H \"K: V\"] [-d DATA] [-o FILE] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n");
+            printf("Usage: curl [-X METHOD] [-H \"K: V\"] [-d DATA] [-o FILE] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
+                   "  -L is accepted for compatibility (redirects are not followed).\n");
             for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
             return 0;
         } else if (argv[i][0] == '-' && argv[i][1] != '-' && argv[i][1] != '\0') {
@@ -161,6 +171,11 @@ static int applet_curl(int argc, char **argv) {
             printf("HTTP/1.1 %d\n%s\n", resp.status_code, resp.headers.data ? resp.headers.data : "");
         }
         if (resp.body.data && resp.body.len > 0) {
+#ifdef _WIN32
+            if (!include_headers) {
+                _setmode(_fileno(stdout), _O_BINARY);
+            }
+#endif
             fwrite(resp.body.data, 1, resp.body.len, stdout);
         }
     }

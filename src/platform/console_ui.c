@@ -85,8 +85,16 @@ void nt_ui_write(NtConsoleUI *ui, NtColor color, const char *text, size_t len) {
 
     wchar_t *wt = nt_utf8_to_utf16_n(text, len);
     if (wt) {
-        DWORD written = 0;
-        WriteConsoleW(ho, wt, (DWORD)wcslen(wt), &written, NULL);
+        size_t total = wcslen(wt);
+        size_t off = 0;
+        while (off < total) {
+            DWORD chunk = (DWORD)((total - off > 8192u) ? 8192u : (total - off));
+            DWORD written = 0;
+            if (!WriteConsoleW(ho, wt + off, chunk, &written, NULL) || written == 0) {
+                break;
+            }
+            off += written;
+        }
         free(wt);
     } else {
         DWORD written = 0;

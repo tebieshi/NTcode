@@ -92,7 +92,7 @@ FORBIDDEN_SYMBOL_PATTERNS = [
     "SetDllDirectory*",
     "AttachConsole",
     "GetConsoleProcessList",
-    "SetFilePointerEx",  # Exists on Win2K SP4 actually, but keep watched if needed; wait: SetFilePointerEx IS in Win2K!
+    # Note: SetFilePointerEx is intentionally allowed (introduced in Windows 2000 / NT 5.0).
     "GetSystemTimes",
     "GetLogicalProcessorInformation*",
     "FlsAlloc",
@@ -164,9 +164,6 @@ FORBIDDEN_SYMBOL_PATTERNS = [
     "_ftelli64",
     "_fseeki64",
 ]
-
-# Remove SetFilePointerEx — it was introduced in Windows 2000 (NT 5.0).
-FORBIDDEN_SYMBOL_PATTERNS.remove("SetFilePointerEx")
 
 
 def parse_pe(path: str) -> tuple[str, int | None, int | None, int | None, dict[str, list[str]]]:

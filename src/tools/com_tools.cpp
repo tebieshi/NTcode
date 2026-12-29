@@ -127,7 +127,8 @@ static HRESULT load_typeinfo_from_registry(const CLSID &clsid, ITypeInfo **ti_ou
         return E_FAIL;
     }
     wchar_t wlibid[64];
-    DWORD sz = sizeof(wlibid);
+    memset(wlibid, 0, sizeof(wlibid));
+    DWORD sz = (DWORD)((64 - 1) * sizeof(wchar_t));
     LONG rc = RegQueryValueExW(hk, NULL, NULL, NULL, (BYTE *)wlibid, &sz);
     RegCloseKey(hk);
     if (rc != ERROR_SUCCESS) return E_FAIL;
@@ -140,7 +141,8 @@ static HRESULT load_typeinfo_from_registry(const CLSID &clsid, ITypeInfo **ti_ou
     int got_ver = 0;
     if (RegOpenKeyExW(HKEY_CLASSES_ROOT, key_path, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
         wchar_t wver[32];
-        DWORD vsz = sizeof(wver);
+        memset(wver, 0, sizeof(wver));
+        DWORD vsz = (DWORD)((32 - 1) * sizeof(wchar_t));
         if (RegQueryValueExW(hk, NULL, NULL, NULL, (BYTE *)wver, &vsz) == ERROR_SUCCESS) {
             unsigned um = 0, un = 0;
             if (swscanf(wver, L"%u.%u", &um, &un) >= 1) {
@@ -425,7 +427,6 @@ extern "C" char *nt_tool_com_inspect(const char *args_json) {
     ti->ReleaseTypeAttr(ta);
     ti->Release();
     if (did_coinit) CoUninitialize();
-    yyjson_doc_free(doc);
 
     yyjson_mut_obj_add_bool(mdoc, mroot, "ok", true);
     yyjson_mut_obj_add_str(mdoc, mroot, "target", target);
@@ -440,12 +441,14 @@ extern "C" char *nt_tool_com_inspect(const char *args_json) {
     free(if_doc_u);
     char *out = yyjson_mut_write(mdoc, 0, NULL);
     yyjson_mut_doc_free(mdoc);
+    yyjson_doc_free(doc);
     return out;
 }
 
 /* --- Tier 1 ActiveScript host (IActiveScriptSite + NT host IDispatch) --- */
 
 struct ComEvalState {
+    volatile LONG refs;
     const char *script;
     const char *language;
     CRITICAL_SECTION lock;
@@ -459,6 +462,18 @@ struct ComEvalState {
     IActiveScript *volatile active_script;
     HANDLE done_event;
 };
+
+static void com_eval_state_release(ComEvalState *st) {
+    if (!st) return;
+    if (InterlockedDecrement(&st->refs) == 0) {
+        if (st->done_event) CloseHandle(st->done_event);
+        nt_sb_free(&st->output);
+        DeleteCriticalSection(&st->lock);
+        free((void *)st->script);
+        free((void *)st->language);
+        free(st);
+    }
+}
 
 static void eval_append_output(ComEvalState *st, const char *s) {
     if (!st || !s) return;
@@ -661,7 +676,9 @@ static DWORD WINAPI com_eval_thread(LPVOID param) {
     host.init(st);
     site.init(st, &host);
 
+    EnterCriticalSection(&st->lock);
     st->active_script = as;
+    LeaveCriticalSection(&st->lock);
     as->SetScriptSite(&site);
     parser->InitNew();
     as->AddNamedItem(L"NT", SCRIPTITEM_ISVISIBLE | SCRIPTITEM_GLOBALMEMBERS);
@@ -671,6 +688,9 @@ static DWORD WINAPI com_eval_thread(LPVOID param) {
         EXCEPINFO ei;
         memset(&ei, 0, sizeof(ei));
         hr = parser->ParseScriptText(wscript, NULL, NULL, NULL, 0, 0, 0, NULL, &ei);
+        if (ei.bstrSource) SysFreeString(ei.bstrSource);
+        if (ei.bstrDescription) SysFreeString(ei.bstrDescription);
+        if (ei.bstrHelpFile) SysFreeString(ei.bstrHelpFile);
         free(wscript);
         if (SUCCEEDED(hr)) {
             hr = as->SetScriptState(SCRIPTSTATE_CONNECTED);
@@ -682,7 +702,9 @@ static DWORD WINAPI com_eval_thread(LPVOID param) {
         snprintf(st->error_msg, sizeof(st->error_msg), "out of memory converting script");
     }
 
+    EnterCriticalSection(&st->lock);
     st->active_script = NULL;
+    LeaveCriticalSection(&st->lock);
     parser->Release();
     as->Close();
     as->Release();
@@ -690,7 +712,8 @@ static DWORD WINAPI com_eval_thread(LPVOID param) {
 done:
     if (did_coinit) CoUninitialize();
     InterlockedExchange(&st->running, 0);
-    SetEvent(st->done_event);
+    if (st->done_event) SetEvent(st->done_event);
+    com_eval_state_release(st);
     return 0;
 }
 
@@ -706,9 +729,10 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
     yyjson_val *lv = yyjson_obj_get(root, "language");
     const char *lang = yyjson_is_str(lv) ? yyjson_get_str(lv) : "jscript";
     yyjson_val *tv = yyjson_obj_get(root, "timeout_ms");
-    DWORD timeout_ms = (yyjson_is_uint(tv) && yyjson_get_uint(tv) > 0)
-        ? (DWORD)yyjson_get_uint(tv) : 15000u;
-    if (timeout_ms > 60000u) timeout_ms = 60000u;
+    uint64_t raw_timeout = (yyjson_is_uint(tv) && yyjson_get_uint(tv) > 0)
+        ? yyjson_get_uint(tv) : 15000u;
+    if (raw_timeout > 60000u) raw_timeout = 60000u;
+    DWORD timeout_ms = (DWORD)raw_timeout;
 
     /* Snapshot visible modal dialogs before starting the COM script. */
     NtDialogSnap baseline;
@@ -716,6 +740,12 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
 
     /* Allocate state on heap so if a modal dialog wedges the worker we never dangle stack memory. */
     ComEvalState *st = (ComEvalState *)calloc(1, sizeof(ComEvalState));
+    if (!st) {
+        nt_win32_snap_free(&baseline);
+        yyjson_doc_free(doc);
+        return make_com_error("out of memory", E_OUTOFMEMORY);
+    }
+    st->refs = 2;
     st->script = nt_strdup(yyjson_get_str(sv));
     st->language = nt_strdup(lang);
     InitializeCriticalSection(&st->lock);
@@ -724,12 +754,8 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
 
     HANDLE hThread = CreateThread(NULL, 0, com_eval_thread, st, 0, NULL);
     if (!hThread) {
-        CloseHandle(st->done_event);
-        nt_sb_free(&st->output);
-        DeleteCriticalSection(&st->lock);
-        free((void *)st->script);
-        free((void *)st->language);
-        free(st);
+        com_eval_state_release(st);
+        com_eval_state_release(st);
         nt_win32_snap_free(&baseline);
         yyjson_doc_free(doc);
         return make_com_error("CreateThread failed", 0);
@@ -751,22 +777,28 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
             if (nd) {
                 dialog_detected = 1;
                 dialogs_json = nd;
-                if (st->active_script) {
+                EnterCriticalSection(&st->lock);
+                IActiveScript *as = st->active_script;
+                if (as) {
                     EXCEPINFO dummy;
                     memset(&dummy, 0, sizeof(dummy));
-                    st->active_script->InterruptScriptThread(SCRIPTTHREADID_ALL, &dummy, 0);
+                    as->InterruptScriptThread(SCRIPTTHREADID_ALL, &dummy, 0);
                 }
+                LeaveCriticalSection(&st->lock);
                 WaitForSingleObject(st->done_event, 500);
                 break;
             }
         }
         if (elapsed >= timeout_ms) {
             timed_out = 1;
-            if (st->active_script) {
+            EnterCriticalSection(&st->lock);
+            IActiveScript *as = st->active_script;
+            if (as) {
                 EXCEPINFO dummy;
                 memset(&dummy, 0, sizeof(dummy));
-                st->active_script->InterruptScriptThread(SCRIPTTHREADID_ALL, &dummy, 0);
+                as->InterruptScriptThread(SCRIPTTHREADID_ALL, &dummy, 0);
             }
+            LeaveCriticalSection(&st->lock);
             WaitForSingleObject(st->done_event, 500);
             dialogs_json = nt_win32_find_new_dialogs_json(&baseline);
             if (dialogs_json) dialog_detected = 1;
@@ -775,7 +807,6 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
     }
 
     nt_win32_snap_free(&baseline);
-    yyjson_doc_free(doc);
 
     EnterCriticalSection(&st->lock);
     char *output_copy = nt_strdup(st->output.data ? st->output.data : "");
@@ -788,16 +819,11 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
     LONG still_running = st->running;
     LeaveCriticalSection(&st->lock);
 
-    /* Only free state if thread has actually exited; never TerminateThread! */
+    /* Never TerminateThread; refcount frees state once both caller and worker exit. */
     if (!still_running) {
         WaitForSingleObject(hThread, 500);
-        CloseHandle(st->done_event);
-        nt_sb_free(&st->output);
-        DeleteCriticalSection(&st->lock);
-        free((void *)st->script);
-        free((void *)st->language);
-        free(st);
     }
+    com_eval_state_release(st);
     CloseHandle(hThread);
 
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
@@ -844,5 +870,6 @@ extern "C" char *nt_tool_com_eval(const char *args_json) {
     char *res = yyjson_mut_write(mdoc, 0, NULL);
     if (ddoc) yyjson_doc_free(ddoc);
     yyjson_mut_doc_free(mdoc);
+    yyjson_doc_free(doc);
     return res;
 }

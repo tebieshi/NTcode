@@ -191,19 +191,21 @@ static void msaa_walk(IAccessible *acc, VARIANT child_id, int depth, MsaaWalkCtx
     if (!children) return;
     LONG obtained = 0;
     if (SUCCEEDED(ctx->pChildren(acc, 0, child_count, children, &obtained))) {
-        for (LONG i = 0; i < obtained && !ctx->truncated; ++i) {
-            if (children[i].vt == VT_DISPATCH && children[i].pdispVal) {
-                IAccessible *cacc = NULL;
-                if (SUCCEEDED(children[i].pdispVal->QueryInterface(NT_IID_IAccessible, (void **)&cacc)) && cacc) {
-                    VARIANT self;
-                    VariantInit(&self);
-                    self.vt = VT_I4;
-                    self.lVal = CHILDID_SELF;
-                    msaa_walk(cacc, self, depth + 1, ctx);
-                    cacc->Release();
+        for (LONG i = 0; i < obtained; ++i) {
+            if (!ctx->truncated) {
+                if (children[i].vt == VT_DISPATCH && children[i].pdispVal) {
+                    IAccessible *cacc = NULL;
+                    if (SUCCEEDED(children[i].pdispVal->QueryInterface(NT_IID_IAccessible, (void **)&cacc)) && cacc) {
+                        VARIANT self;
+                        VariantInit(&self);
+                        self.vt = VT_I4;
+                        self.lVal = CHILDID_SELF;
+                        msaa_walk(cacc, self, depth + 1, ctx);
+                        cacc->Release();
+                    }
+                } else if (children[i].vt == VT_I4) {
+                    msaa_walk(acc, children[i], depth + 1, ctx);
                 }
-            } else if (children[i].vt == VT_I4) {
-                msaa_walk(acc, children[i], depth + 1, ctx);
             }
             VariantClear(&children[i]);
         }
@@ -448,7 +450,8 @@ extern "C" char *nt_tool_a11y_tree(const char *args_json, const NtOsCaps *caps) 
     }
 
     yyjson_val *bv = yyjson_obj_get(root, "backend");
-    const char *backend = yyjson_is_str(bv) ? yyjson_get_str(bv) : "auto";
+    char backend_buf[32];
+    snprintf(backend_buf, sizeof(backend_buf), "%s", yyjson_is_str(bv) ? yyjson_get_str(bv) : "auto");
     yyjson_val *dv = yyjson_obj_get(root, "max_depth");
     int max_depth = (yyjson_is_int(dv) && yyjson_get_int(dv) >= 0) ? (int)yyjson_get_int(dv) : 5;
     if (max_depth > 12) max_depth = 12;
@@ -464,10 +467,10 @@ extern "C" char *nt_tool_a11y_tree(const char *args_json, const NtOsCaps *caps) 
     int did_coinit = (hr_com == S_OK || hr_com == S_FALSE) ? 1 : 0;
 
     char *res = NULL;
-    if (nt_stricmp(backend, "uia") == 0) {
+    if (nt_stricmp(backend_buf, "uia") == 0) {
         res = run_uia(hwnd, max_depth, max_nodes, include_inv);
         if (!res) res = make_a11y_error("UIA is unavailable on this OS (try backend='msaa')");
-    } else if (nt_stricmp(backend, "msaa") == 0) {
+    } else if (nt_stricmp(backend_buf, "msaa") == 0) {
         res = run_msaa(hwnd, max_depth, max_nodes, include_inv);
     } else {
         if (caps && caps->has_uia) {
