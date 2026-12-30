@@ -2036,7 +2036,7 @@ int main(void) {
     fails += test_judge_parser_hardening();
     fails += test_tls_proxy_security_hardening();
     if (fails == 0) {
-        printf("All 44 v1.9.0 host tests PASSED.\n");
+        printf("All 44 v1.9.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

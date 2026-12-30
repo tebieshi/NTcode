@@ -23,7 +23,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.9.0 (i686-nt5.0)"
+#define NTCODE_VERSION "1.9.1 (i686-nt5.0)"
 
 #ifdef _WIN32
 typedef DWORD (WINAPI *PFN_GetConsoleProcessList)(LPDWORD, DWORD);

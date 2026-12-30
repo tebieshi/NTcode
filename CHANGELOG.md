@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.9.1] - 2026-12-29
+
+### Fixed
+- **Settings → Appearance groupbox overlap (`src/platform/win32_gui.c`):** Expanded the top groupbox (`Transcript & Privacy (Global)`) height from `94` to `108` px so the `Encrypt session history in SQLite` checkbox sits cleanly inside the border, and shifted `Configuration Files (Read-Only)` down by `14` px (`y = 122`).
+
+### Changed
+- **Settings → Agent `Prompt cache key` (`src/platform/win32_gui.c`):** Replaced the wide plain textbox with an aligned editable `CBS_DROPDOWN` combobox (`auto`, `none`, or custom key) plus an inline `(auto, none, or custom)` hint.
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.9.1`.
+
 ## [1.9.0] - 2026-12-29
 
 ### Added

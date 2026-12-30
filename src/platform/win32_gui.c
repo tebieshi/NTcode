@@ -3010,11 +3010,16 @@ static void show_settings_dialog(GuiState *g) {
     hl = CreateWindowExW(0, L"STATIC", L"Prompt cache key:", WS_CHILD | WS_VISIBLE,
                          16, 114, 118, 18, p1, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
-    ss.h_cache_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                     140, 111, pw - 160, 22, p1, (HMENU)(intptr_t)ID_SET_CACHE_KEY, g->hinst, NULL);
+    ss.h_cache_key = CreateWindowExW(0, L"COMBOBOX", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL,
+                                     140, 111, 140, 90, p1, (HMENU)(intptr_t)ID_SET_CACHE_KEY, g->hinst, NULL);
     SendMessageW(ss.h_cache_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_cache_key, CB_ADDSTRING, 0, (LPARAM)L"auto");
+    SendMessageW(ss.h_cache_key, CB_ADDSTRING, 0, (LPARAM)L"none");
     set_window_utf8(ss.h_cache_key, g->cfg->prompt_cache_key);
+    hl = CreateWindowExW(0, L"STATIC", L"(auto, none, or custom)", WS_CHILD | WS_VISIBLE,
+                         288, 114, pw - 304, 18, p1, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     HWND hg2 = CreateWindowExW(0, L"BUTTON", L"Network Timeouts && TLS (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
@@ -3075,9 +3080,9 @@ static void show_settings_dialog(GuiState *g) {
 
     /* --- Tab 2: Appearance & Paths --- */
     HWND p2 = ss.h_page[2];
-    HWND hg3 = CreateWindowExW(0, L"BUTTON", L"Transcript Appearance (Global)",
+    HWND hg3 = CreateWindowExW(0, L"BUTTON", L"Transcript && Privacy (Global)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 4, pw - 12, 94, p2, NULL, g->hinst, NULL);
+                               6, 4, pw - 12, 108, p2, NULL, g->hinst, NULL);
     SendMessageW(hg3, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     hl = CreateWindowExW(0, L"STATIC", L"Color theme:", WS_CHILD | WS_VISIBLE,
                          16, 31, 96, 18, p2, NULL, g->hinst, NULL);
@@ -3102,13 +3107,13 @@ static void show_settings_dialog(GuiState *g) {
     ss.h_enc_sess = CreateWindowExW(0, L"BUTTON",
                                     L"Encrypt session history in SQLite (DPAPI, user-bound)",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                    16, 80, pw - 36, 20, p2, (HMENU)(intptr_t)ID_SET_ENC_SESS, g->hinst, NULL);
+                                    16, 82, pw - 36, 20, p2, (HMENU)(intptr_t)ID_SET_ENC_SESS, g->hinst, NULL);
     SendMessageW(ss.h_enc_sess, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_enc_sess, BM_SETCHECK, g->cfg->encrypt_sessions ? BST_CHECKED : BST_UNCHECKED, 0);
 
     HWND hg4 = CreateWindowExW(0, L"BUTTON", L"Configuration Files (Read-Only)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                               6, 108, pw - 12, 118, p2, NULL, g->hinst, NULL);
+                               6, 122, pw - 12, 118, p2, NULL, g->hinst, NULL);
     SendMessageW(hg4, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     char gpath_buf[MAX_PATH * 3] = {0};
     const char *gpath_show = g->cfg->config_path;
@@ -3116,20 +3121,20 @@ static void show_settings_dialog(GuiState *g) {
         gpath_show = gpath_buf;
     }
     hl = CreateWindowExW(0, L"STATIC", L"Global config:", WS_CHILD | WS_VISIBLE,
-                         16, 132, 120, 16, p2, NULL, g->hinst, NULL);
+                         16, 146, 120, 16, p2, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_global_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-                                       16, 150, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_GLOBAL_PATH, g->hinst, NULL);
+                                       16, 164, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_GLOBAL_PATH, g->hinst, NULL);
     SendMessageW(ss.h_global_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_global_path, gpath_show[0] ? gpath_show : "(not saved yet)");
 
     hl = CreateWindowExW(0, L"STATIC", L"Workspace config:", WS_CHILD | WS_VISIBLE,
-                         16, 178, 140, 16, p2, NULL, g->hinst, NULL);
+                         16, 192, 140, 16, p2, NULL, g->hinst, NULL);
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_ws_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                    WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-                                   16, 196, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_WS_PATH, g->hinst, NULL);
+                                   16, 210, pw - 36, 22, p2, (HMENU)(intptr_t)ID_SET_WS_PATH, g->hinst, NULL);
     SendMessageW(ss.h_ws_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_ws_path, g->cfg->workspace_config_path[0] ? g->cfg->workspace_config_path : "(none)");
 
