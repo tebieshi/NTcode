@@ -1,4 +1,6 @@
 #include "core/bg_tasks.h"
+#include "core/config.h"
+#include "core/sec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,8 +152,56 @@ struct NtBgTaskMgr {
     void *user_ctx;
     int next_id;
     int shutting_down;
+    char **redact_secrets;
+    size_t redact_count;
     NtBgTaskSlot slots[BG_MAX_TASKS];
 };
+
+static void bg_clear_secrets_locked(NtBgTaskMgr *mgr) {
+    if (mgr->redact_secrets) {
+        for (size_t i = 0; i < mgr->redact_count; ++i) {
+            if (mgr->redact_secrets[i]) {
+                nt_sec_zero(mgr->redact_secrets[i], strlen(mgr->redact_secrets[i]));
+                free(mgr->redact_secrets[i]);
+            }
+        }
+        free(mgr->redact_secrets);
+        mgr->redact_secrets = NULL;
+    }
+    mgr->redact_count = 0;
+}
+
+void nt_bg_mgr_set_redact_config(NtBgTaskMgr *mgr, const struct NtConfig *cfg) {
+    if (!mgr) return;
+    EnterCriticalSection(&mgr->cs);
+    bg_clear_secrets_locked(mgr);
+    if (cfg) {
+        size_t cap = 1u + cfg->provider_count + cfg->mcp_server_count;
+        char **list = (char **)calloc(cap, sizeof(char *));
+        size_t n = 0;
+        if (list) {
+            if (cfg->api_key[0] && strlen(cfg->api_key) >= 8u) {
+                char *d = nt_strdup(cfg->api_key);
+                if (d) list[n++] = d;
+            }
+            for (size_t i = 0; i < cfg->provider_count; ++i) {
+                if (cfg->providers[i].api_key[0] && strlen(cfg->providers[i].api_key) >= 8u) {
+                    char *d = nt_strdup(cfg->providers[i].api_key);
+                    if (d) list[n++] = d;
+                }
+            }
+            for (size_t i = 0; i < cfg->mcp_server_count; ++i) {
+                if (cfg->mcp_servers[i].api_key[0] && strlen(cfg->mcp_servers[i].api_key) >= 8u) {
+                    char *d = nt_strdup(cfg->mcp_servers[i].api_key);
+                    if (d) list[n++] = d;
+                }
+            }
+            mgr->redact_secrets = list;
+            mgr->redact_count = n;
+        }
+    }
+    LeaveCriticalSection(&mgr->cs);
+}
 
 static void fill_info_locked(const NtBgTaskSlot *s, NtBgTaskInfo *out) {
     memset(out, 0, sizeof(*out));
@@ -178,13 +228,22 @@ static void drain_pipe_once(NtBgTaskSlot *s, NtBgTaskMgr *mgr) {
         DWORD to_read = (avail < sizeof(buf)) ? avail : (DWORD)sizeof(buf);
         DWORD got = 0;
         if (!ReadFile(s->hReadPipe, buf, to_read, &got, NULL) || got == 0) break;
+        char zbuf[4097];
+        memcpy(zbuf, buf, (size_t)got);
+        zbuf[got] = '\0';
+        NtStrBuf red;
+        nt_sb_init(&red);
         EnterCriticalSection(&mgr->cs);
-        nt_ring_write(&s->ring, buf, (size_t)got);
+        nt_sec_redact_text((const char *const *)mgr->redact_secrets, mgr->redact_count, zbuf, &red);
+        const char *out_ptr = (red.data && red.len > 0) ? red.data : zbuf;
+        size_t out_len = (red.data && red.len > 0) ? red.len : (size_t)got;
+        nt_ring_write(&s->ring, out_ptr, out_len);
         LeaveCriticalSection(&mgr->cs);
         if (s->hLogFile != INVALID_HANDLE_VALUE && s->hLogFile != NULL) {
             DWORD written = 0;
-            WriteFile(s->hLogFile, buf, got, &written, NULL);
+            WriteFile(s->hLogFile, out_ptr, (DWORD)out_len, &written, NULL);
         }
+        nt_sb_free(&red);
     }
 }
 
@@ -371,6 +430,7 @@ void nt_bg_mgr_destroy(NtBgTaskMgr *mgr) {
             mgr->slots[i].in_use = 0;
         }
     }
+    bg_clear_secrets_locked(mgr);
 
     DeleteCriticalSection(&mgr->cs);
     free(mgr);
@@ -478,6 +538,9 @@ int nt_bg_task_start(NtBgTaskMgr *mgr, const NtBgTaskStartOpts *opts,
         hLog = CreateFileW(wlog, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         free(wlog);
+        if (hLog != INVALID_HANDLE_VALUE) {
+            nt_sec_restrict_file_acl(log_path);
+        }
     }
 
     char shim_dir[MAX_PATH * 2] = {0};
@@ -516,9 +579,15 @@ int nt_bg_task_start(NtBgTaskMgr *mgr, const NtBgTaskStartOpts *opts,
 
     NtStrBuf cmdline;
     nt_sb_init(&cmdline);
-    const char *comspec = getenv("COMSPEC");
-    nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"",
-                  (comspec && *comspec) ? comspec : "cmd.exe", opts->command);
+    wchar_t wcmd_exe[MAX_PATH];
+    if (nt_sec_resolve_system_exe(L"cmd.exe", 0, wcmd_exe, MAX_PATH) == 0) {
+        char *cmd_u8 = nt_utf16_to_utf8(wcmd_exe);
+        nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"",
+                      cmd_u8 ? cmd_u8 : "cmd.exe", opts->command);
+        free(cmd_u8);
+    } else {
+        nt_sb_appendf(&cmdline, "cmd.exe /D /C \"%s\"", opts->command);
+    }
     wchar_t *wcmd = nt_utf8_to_utf16(cmdline.data);
     nt_sb_free(&cmdline);
     wchar_t *wcwd = base_cwd[0] ? nt_utf8_to_utf16(base_cwd) : NULL;
@@ -760,6 +829,7 @@ NtBgTaskMgr *nt_bg_mgr_create(const NtOsCaps *caps, const char *default_cwd,
 }
 void nt_bg_mgr_destroy(NtBgTaskMgr *mgr) { (void)mgr; }
 void nt_bg_mgr_set_cwd(NtBgTaskMgr *mgr, const char *cwd) { (void)mgr; (void)cwd; }
+void nt_bg_mgr_set_redact_config(NtBgTaskMgr *mgr, const struct NtConfig *cfg) { (void)mgr; (void)cfg; }
 void nt_bg_mgr_set_callback(NtBgTaskMgr *mgr, NtBgTaskEventCb on_event, void *user_ctx) {
     (void)mgr; (void)on_event; (void)user_ctx;
 }

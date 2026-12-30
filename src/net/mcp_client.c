@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "net/http_sse.h"
+#include "core/sec.h"
 #include "yyjson.h"
 
 #ifdef _WIN32
@@ -603,12 +604,22 @@ static size_t build_mcp_headers(const NtMcpServerConfig *srv, const char *sessio
     size_t n = 0;
     if (n < max_hdrs) { hdrs[n].name = "Content-Type"; hdrs[n].value = "application/json"; ++n; }
     if (n < max_hdrs) { hdrs[n].name = "Accept"; hdrs[n].value = "application/json, text/event-stream"; ++n; }
-    if (session_id && session_id[0] && n < max_hdrs) {
+    if (session_id && session_id[0] && !nt_sec_has_ctl(session_id, 0) && n < max_hdrs) {
         hdrs[n].name = "Mcp-Session-Id";
         hdrs[n].value = session_id;
         ++n;
     }
-    if (srv->auth_header[0] && srv->api_key[0] && n < max_hdrs) {
+    if (srv->auth_header[0] && srv->api_key[0] &&
+        nt_sec_valid_header_name(srv->auth_header) &&
+        !nt_sec_has_ctl(srv->auth_prefix, 0) &&
+        !nt_sec_has_ctl(srv->api_key, 0) &&
+        n < max_hdrs) {
+        if (strncmp(srv->url, "http://", 7) == 0 &&
+            strncmp(srv->url + 7, "127.0.0.1", 9) != 0 &&
+            strncmp(srv->url + 7, "localhost", 9) != 0 &&
+            strncmp(srv->url + 7, "[::1]", 5) != 0) {
+            fprintf(stderr, "[warn] Sending MCP API key over plaintext http:// to non-loopback host!\n");
+        }
         snprintf(auth_buf, auth_sz, "%s%s", srv->auth_prefix, srv->api_key);
         hdrs[n].name = srv->auth_header;
         hdrs[n].value = auth_buf;
@@ -693,7 +704,7 @@ static int refresh_streamable(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
     st->session_id[0] = '\0';
     const char *init_params =
         "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.8.1\"}}";
+        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.9.0\"}}";
 
     char *init_res = NULL;
     if (streamable_rpc(reg, srv, st, cfg, "initialize", init_params,
@@ -781,7 +792,7 @@ static NtConn *open_legacy_sse(const NtMcpServerConfig *srv, const NtConfig *cfg
     int is_def = (!u.is_tls && u.port == 80) || (u.is_tls && u.port == 443);
     if (is_def) nt_sb_appendf(&req, "GET %s HTTP/1.1\r\nHost: %s\r\n", u.path, u.host);
     else nt_sb_appendf(&req, "GET %s HTTP/1.1\r\nHost: %s:%u\r\n", u.path, u.host, (unsigned)u.port);
-    nt_sb_append_str(&req, "Accept: text/event-stream\r\nUser-Agent: NTcode/1.8.1\r\nCache-Control: no-cache\r\n");
+    nt_sb_append_str(&req, "Accept: text/event-stream\r\nUser-Agent: NTcode/1.9.0\r\nCache-Control: no-cache\r\n");
     if (srv->auth_header[0] && srv->api_key[0]) {
         nt_sb_appendf(&req, "%s: %s%s\r\n", srv->auth_header, srv->auth_prefix, srv->api_key);
     }
@@ -910,7 +921,7 @@ static int refresh_legacy_sse(NtMcpRegistry *reg, const NtMcpServerConfig *srv,
 
     const char *init_params =
         "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.8.1\"}}";
+        "\"clientInfo\":{\"name\":\"NTcode\",\"version\":\"1.9.0\"}}";
     char *res = NULL;
     int rc = legacy_sse_rpc(reg, srv, cfg, ep, conn, &parser, &lc,
                             "initialize", init_params, &res, errbuf, errlen);

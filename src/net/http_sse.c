@@ -1,4 +1,5 @@
 #include "net/http_sse.h"
+#include "core/sec.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -375,6 +376,11 @@ static int run_http_exchange(const char *method, const char *url_str,
         nt_conn_tls_info(conn, tls_proto_out, tls_proto_len, tls_cipher_out, tls_cipher_len);
     }
 
+    if (!nt_sec_valid_method(method) || nt_sec_has_ctl(u.host, 0) || nt_sec_has_ctl(u.path, 0)) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid characters in HTTP request line");
+        nt_conn_close(conn);
+        return -1;
+    }
     NtStrBuf req;
     nt_sb_init(&req);
     int is_default_port = (!u.is_tls && u.port == 80) || (u.is_tls && u.port == 443);
@@ -387,12 +393,18 @@ static int run_http_exchange(const char *method, const char *url_str,
     int has_ua = 0, has_cl = 0, has_conn = 0;
     for (size_t i = 0; i < header_count; ++i) {
         if (!headers[i].name || !headers[i].value) continue;
+        if (!nt_sec_valid_header_name(headers[i].name) || nt_sec_has_ctl(headers[i].value, 1)) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "invalid characters in HTTP header");
+            nt_sb_free(&req);
+            nt_conn_close(conn);
+            return -1;
+        }
         if (nt_stricmp(headers[i].name, "User-Agent") == 0) has_ua = 1;
         if (nt_stricmp(headers[i].name, "Content-Length") == 0) has_cl = 1;
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.8.1\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.9.0\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/sec.h"
 #include "platform/install_helper.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
@@ -77,7 +78,7 @@ static int ensure_chm_extracted(HINSTANCE hinst, char *out_path, size_t out_cap)
 static int load_htmlhelp(void) {
     if (g_pfn_htmlhelp) return 0;
     if (!g_hhctrl) {
-        g_hhctrl = LoadLibraryW(L"hhctrl.ocx");
+        g_hhctrl = nt_sec_load_system_dll(L"hhctrl.ocx");
     }
     if (!g_hhctrl) return -1;
     union {
@@ -112,7 +113,10 @@ void nt_help_open_topic(HWND owner, HINSTANCE hinst, const char *topic_htm) {
     wchar_t *wquoted = nt_utf8_to_utf16(quoted);
     int launched = 0;
     if (wquoted) {
-        HINSTANCE sh = ShellExecuteW(NULL, L"open", L"hh.exe", wquoted, NULL, SW_SHOWNORMAL);
+        wchar_t hh_exe[MAX_PATH];
+        const wchar_t *exe = (nt_sec_resolve_system_exe(L"hh.exe", 1, hh_exe, MAX_PATH) == 0)
+                                 ? hh_exe : L"hh.exe";
+        HINSTANCE sh = ShellExecuteW(NULL, L"open", exe, wquoted, NULL, SW_SHOWNORMAL);
         free(wquoted);
         if ((INT_PTR)sh > 32) {
             launched = 1;

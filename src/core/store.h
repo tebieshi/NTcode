@@ -24,6 +24,21 @@ typedef int (*NtRestoreMutationCb)(const char *kind,
 NtStore *nt_store_open(const char *db_path, char *errbuf, size_t errlen);
 void nt_store_close(NtStore *s);
 
+/* Opt-in DPAPI encryption for messages (content/reasoning/tool_calls_json). */
+void nt_store_set_encrypt(NtStore *s, int enable);
+
+/* Delete orphan blobs no longer referenced by any mutation row. */
+int nt_store_gc_blobs(NtStore *s);
+
+/* Delete a session and all of its messages/mutations, then GC orphan blobs. */
+int nt_store_delete_session(NtStore *s, const char *session_id);
+
+/* Delete all sessions except keep_session_id (NULL/empty = delete all), GC blobs, and VACUUM. */
+int nt_store_purge_sessions(NtStore *s, const char *keep_session_id);
+
+/* Run SQLite VACUUM to reclaim and zero free pages. */
+int nt_store_vacuum(NtStore *s);
+
 int nt_store_create_session(NtStore *s, const char *session_id, const char *model,
                             const char *cwd, char *errbuf, size_t errlen);
 

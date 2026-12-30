@@ -1,4 +1,5 @@
 #include "net/llm_client.h"
+#include "core/sec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,6 +270,13 @@ char *nt_llm_build_request_json(const NtConfig *cfg,
             yyjson_obj_iter_init(yyjson_doc_get_root(extra_doc), &iter);
             yyjson_val *k, *v;
             while ((k = yyjson_obj_iter_next(&iter)) != NULL) {
+                const char *ks = yyjson_get_str(k);
+                /* Security: never let extra_body override core request structure. */
+                if (ks && (strcmp(ks, "model") == 0 || strcmp(ks, "messages") == 0 ||
+                           strcmp(ks, "tools") == 0 || strcmp(ks, "tool_choice") == 0 ||
+                           strcmp(ks, "stream") == 0 || strcmp(ks, "stream_options") == 0)) {
+                    continue;
+                }
                 v = yyjson_obj_iter_get_val(k);
                 yyjson_mut_val *kc = yyjson_val_mut_copy(doc, k);
                 yyjson_mut_val *vc = yyjson_val_mut_copy(doc, v);
@@ -510,7 +518,14 @@ int nt_llm_chat_stream(const NtConfig *cfg,
     headers[hcount++] = (NtHttpHeader){ "Accept", "text/event-stream" };
 
     char auth_hdr[320];
+    auth_hdr[0] = '\0';
     if (cfg->api_key[0]) {
+        if (strncmp(url, "http://", 7) == 0 &&
+            strncmp(url + 7, "127.0.0.1", 9) != 0 &&
+            strncmp(url + 7, "localhost", 9) != 0 &&
+            strncmp(url + 7, "[::1]", 5) != 0) {
+            fprintf(stderr, "[warn] Sending API key over plaintext http:// to non-loopback host!\n");
+        }
         snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", cfg->api_key);
         headers[hcount++] = (NtHttpHeader){ "Authorization", auth_hdr };
     }
@@ -529,6 +544,7 @@ int nt_llm_chat_stream(const NtConfig *cfg,
                               sse_adapter_cb, &acc,
                               &status, &err_body,
                               perr, sizeof(perr));
+    nt_sec_zero(auth_hdr, sizeof(auth_hdr));
     free(req_json);
 
     if (acc.has_error) {

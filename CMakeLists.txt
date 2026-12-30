@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.8.1 LANGUAGES C CXX)
+project(ntcode VERSION 1.9.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -94,6 +94,7 @@ add_executable(ntcode
     src/net/mcp_client.c
     src/net/ca_bundle_data.c
     src/core/strbuf.c
+    src/core/sec.c
     src/core/config.c
     src/core/diff.c
     src/core/md_lite.c

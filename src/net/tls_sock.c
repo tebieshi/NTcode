@@ -1,4 +1,5 @@
 #include "net/tls_sock.h"
+#include "core/sec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,8 +307,12 @@ NtTlsConn *nt_tls_connect(const char *host, uint16_t port, uint32_t timeout_ms,
 
     if (verify_cert) {
         rc = mbedtls_x509_crt_parse(&c->cacert, ntcode_ca_bundle, ntcode_ca_bundle_len);
-        if (rc < 0) {
-            fmt_mbedtls_err(rc, errbuf, errlen, "x509_crt_parse");
+        if (rc < 0 || (size_t)rc >= ntcode_ca_cert_count) {
+            if (rc >= 0) {
+                if (errbuf && errlen) snprintf(errbuf, errlen, "all embedded root CA certificates failed to parse");
+            } else {
+                fmt_mbedtls_err(rc, errbuf, errlen, "x509_crt_parse");
+            }
             goto fail;
         }
     }
@@ -458,7 +463,7 @@ int nt_http_get_probe(const char *host, uint16_t port, const char *path,
     int req_len = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
-                           "User-Agent: NTcode/1.8.1\r\n"
+                           "User-Agent: NTcode/1.9.0\r\n"
                            "Connection: close\r\n\r\n",
                            path ? path : "/", host);
     if (req_len <= 0 || req_len >= (int)sizeof(req)) {
@@ -495,7 +500,7 @@ int nt_http_get_probe(const char *host, uint16_t port, const char *path,
 /* --- URL parser & unified plain-TCP / TLS transport --- */
 
 int nt_url_parse(const char *url, NtUrl *out) {
-    if (!url || !out) return -1;
+    if (!url || !out || nt_sec_has_ctl(url, 0)) return -1;
     memset(out, 0, sizeof(*out));
 
     const char *p = url;

@@ -1,5 +1,7 @@
 #include "core/store.h"
+#include "core/sec.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +15,7 @@
 
 struct NtStore {
     sqlite3 *db;
+    int encrypt_sessions;
 };
 
 static long now_epoch(void) {
@@ -86,6 +89,13 @@ NtStore *nt_store_open(const char *db_path, char *errbuf, size_t errlen) {
     sqlite3_exec(db, "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT;", NULL, NULL, NULL);
     sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);", NULL, NULL, NULL);
     sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_mutations_session ON mutations(session_id, turn_id, seq);", NULL, NULL, NULL);
+    sqlite3_exec(db, "PRAGMA secure_delete = ON;", NULL, NULL, NULL);
+
+#ifdef _WIN32
+    if (strcmp(db_path, ":memory:") != 0) {
+        nt_sec_restrict_file_acl(db_path);
+    }
+#endif
 
     NtStore *s = (NtStore *)calloc(1, sizeof(*s));
     if (!s) {
@@ -94,6 +104,89 @@ NtStore *nt_store_open(const char *db_path, char *errbuf, size_t errlen) {
     }
     s->db = db;
     return s;
+}
+
+void nt_store_set_encrypt(NtStore *s, int enable) {
+    if (!s) return;
+    s->encrypt_sessions = enable ? 1 : 0;
+}
+
+int nt_store_gc_blobs(NtStore *s) {
+    if (!s || !s->db) return -1;
+    const char *sql =
+        "DELETE FROM blobs WHERE sha256 NOT IN ("
+        "  SELECT before_sha256 FROM mutations WHERE before_sha256 IS NOT NULL"
+        ");";
+    return exec_sql(s->db, sql, NULL, 0);
+}
+
+int nt_store_vacuum(NtStore *s) {
+    if (!s || !s->db) return -1;
+    return exec_sql(s->db, "VACUUM;", NULL, 0);
+}
+
+int nt_store_delete_session(NtStore *s, const char *session_id) {
+    if (!s || !s->db || !session_id || !session_id[0]) return -1;
+    exec_sql(s->db, "BEGIN IMMEDIATE;", NULL, 0);
+    const char *stmts[] = {
+        "DELETE FROM messages WHERE session_id = ?;",
+        "DELETE FROM mutations WHERE session_id = ?;",
+        "DELETE FROM sessions WHERE id = ?;"
+    };
+    int deleted = 0;
+    for (int i = 0; i < 3; ++i) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(s->db, stmts[i], -1, &st, NULL) != SQLITE_OK) {
+            exec_sql(s->db, "ROLLBACK;", NULL, 0);
+            return -1;
+        }
+        sqlite3_bind_text(st, 1, session_id, -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(st);
+        if (i == 2 && sqlite3_changes(s->db) > 0) deleted = 1;
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) {
+            exec_sql(s->db, "ROLLBACK;", NULL, 0);
+            return -1;
+        }
+    }
+    exec_sql(s->db, "COMMIT;", NULL, 0);
+    nt_store_gc_blobs(s);
+    return deleted ? 0 : -1;
+}
+
+int nt_store_purge_sessions(NtStore *s, const char *keep_session_id) {
+    if (!s || !s->db) return -1;
+    int keep = (keep_session_id && keep_session_id[0]);
+    exec_sql(s->db, "BEGIN IMMEDIATE;", NULL, 0);
+    const char *stmts_keep[] = {
+        "DELETE FROM messages WHERE session_id != ?;",
+        "DELETE FROM mutations WHERE session_id != ?;",
+        "DELETE FROM sessions WHERE id != ?;"
+    };
+    const char *stmts_all[] = {
+        "DELETE FROM messages;",
+        "DELETE FROM mutations;",
+        "DELETE FROM sessions;"
+    };
+    for (int i = 0; i < 3; ++i) {
+        sqlite3_stmt *st = NULL;
+        const char *sql = keep ? stmts_keep[i] : stmts_all[i];
+        if (sqlite3_prepare_v2(s->db, sql, -1, &st, NULL) != SQLITE_OK) {
+            exec_sql(s->db, "ROLLBACK;", NULL, 0);
+            return -1;
+        }
+        if (keep) sqlite3_bind_text(st, 1, keep_session_id, -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) {
+            exec_sql(s->db, "ROLLBACK;", NULL, 0);
+            return -1;
+        }
+    }
+    exec_sql(s->db, "COMMIT;", NULL, 0);
+    nt_store_gc_blobs(s);
+    nt_store_vacuum(s);
+    return 0;
 }
 
 void nt_store_close(NtStore *s) {
@@ -211,6 +304,29 @@ int nt_store_delete_session_if_empty(NtStore *s, const char *session_id) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
+static const char *maybe_encrypt_field(int enc, const char *plain, char **owned_out) {
+    *owned_out = NULL;
+    if (!enc || !plain || !plain[0]) return plain;
+    char *wrapped = NULL;
+    if (nt_sec_protect_string(plain, &wrapped) == 0 && wrapped) {
+        *owned_out = wrapped;
+        return wrapped;
+    }
+    return plain;
+}
+
+static const char *maybe_decrypt_field(const char *stored, char **owned_out) {
+    *owned_out = NULL;
+    if (!stored || !stored[0]) return "";
+    if (!nt_sec_is_dpapi_wrapped(stored)) return stored;
+    char *plain = NULL;
+    if (nt_sec_unprotect_string(stored, &plain) == 0 && plain) {
+        *owned_out = plain;
+        return plain;
+    }
+    return "[encrypted — unreadable by this Windows account]";
+}
+
 int nt_store_log_message_ex(NtStore *s, const char *session_id, int turn_id,
                             const char *role, const char *content,
                             const char *reasoning_content,
@@ -223,25 +339,32 @@ int nt_store_log_message_ex(NtStore *s, const char *session_id, int turn_id,
         "(session_id, turn_id, role, content, reasoning_content, tool_call_id, tool_calls_json, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?);";
     if (sqlite3_prepare_v2(s->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    char *enc_c = NULL, *enc_r = NULL, *enc_tc = NULL;
+    const char *c_bind = maybe_encrypt_field(s->encrypt_sessions, content ? content : "", &enc_c);
+    const char *r_bind = maybe_encrypt_field(s->encrypt_sessions, reasoning_content, &enc_r);
+    const char *tc_bind = maybe_encrypt_field(s->encrypt_sessions, tool_calls_json, &enc_tc);
     sqlite3_bind_text(st, 1, session_id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 2, turn_id);
     sqlite3_bind_text(st, 3, role ? role : "", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 4, content ? content : "", -1, SQLITE_TRANSIENT);
-    if (reasoning_content && *reasoning_content)
-        sqlite3_bind_text(st, 5, reasoning_content, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, c_bind ? c_bind : "", -1, SQLITE_TRANSIENT);
+    if (r_bind && *r_bind)
+        sqlite3_bind_text(st, 5, r_bind, -1, SQLITE_TRANSIENT);
     else
         sqlite3_bind_null(st, 5);
     if (tool_call_id && *tool_call_id)
         sqlite3_bind_text(st, 6, tool_call_id, -1, SQLITE_TRANSIENT);
     else
         sqlite3_bind_null(st, 6);
-    if (tool_calls_json && *tool_calls_json)
-        sqlite3_bind_text(st, 7, tool_calls_json, -1, SQLITE_TRANSIENT);
+    if (tc_bind && *tc_bind)
+        sqlite3_bind_text(st, 7, tc_bind, -1, SQLITE_TRANSIENT);
     else
         sqlite3_bind_null(st, 7);
     sqlite3_bind_int64(st, 8, (sqlite3_int64)now_epoch());
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
+    free(enc_c);
+    free(enc_r);
+    free(enc_tc);
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
@@ -319,7 +442,15 @@ int nt_store_list_sessions(NtStore *s, NtSessionSummary **out, size_t *count_out
         it->created_at = (int64_t)sqlite3_column_int64(st, 3);
         it->message_count = sqlite3_column_int(st, 4);
         it->mutation_count = sqlite3_column_int(st, 5);
-        if (fm) copy_preview_single_line(it->preview, sizeof(it->preview), (const char *)fm);
+        if (fm) {
+            char *dec_fm = NULL;
+            const char *pv = maybe_decrypt_field((const char *)fm, &dec_fm);
+            copy_preview_single_line(it->preview, sizeof(it->preview), pv);
+            if (dec_fm) {
+                nt_sec_zero(dec_fm, strlen(dec_fm));
+                free(dec_fm);
+            }
+        }
     }
     sqlite3_finalize(st);
     *out = arr;
@@ -479,21 +610,29 @@ int nt_store_load_messages(NtStore *s, const char *session_id, NtChatHistory *hi
         const unsigned char *r_raw = sqlite3_column_text(st, 1);
         const char *role = r_raw ? (const char *)r_raw : "";
         const unsigned char *c_raw = sqlite3_column_text(st, 2);
-        const char *content = c_raw ? (const char *)c_raw : "";
+        const char *content_stored = c_raw ? (const char *)c_raw : "";
         const unsigned char *rc_raw = sqlite3_column_text(st, 3);
-        const char *reasoning = rc_raw ? (const char *)rc_raw : "";
+        const char *reasoning_stored = rc_raw ? (const char *)rc_raw : "";
         const unsigned char *tcid_raw = sqlite3_column_text(st, 4);
         const char *tcid = tcid_raw ? (const char *)tcid_raw : "";
         const unsigned char *tcjson_raw = sqlite3_column_text(st, 5);
-        const char *tcjson = tcjson_raw ? (const char *)tcjson_raw : "";
+        const char *tcjson_stored = tcjson_raw ? (const char *)tcjson_raw : "";
 
         if (strcmp(role, "system") == 0) {
             continue;
         }
 
+        char *dec_c = NULL, *dec_r = NULL, *dec_tc = NULL;
+        const char *content = maybe_decrypt_field(content_stored, &dec_c);
+        const char *reasoning = maybe_decrypt_field(reasoning_stored, &dec_r);
+        const char *tcjson = maybe_decrypt_field(tcjson_stored, &dec_tc);
+
         if (strcmp(role, "tool") == 0) {
             if (!tcid[0] || pt.count == 0) {
                 /* Skip legacy v1.0 orphan tool row with no matching assistant.tool_calls. */
+                if (dec_c) { nt_sec_zero(dec_c, strlen(dec_c)); free(dec_c); }
+                if (dec_r) { nt_sec_zero(dec_r, strlen(dec_r)); free(dec_r); }
+                if (dec_tc) { nt_sec_zero(dec_tc, strlen(dec_tc)); free(dec_tc); }
                 continue;
             }
             int found = -1;
@@ -503,17 +642,24 @@ int nt_store_load_messages(NtStore *s, const char *session_id, NtChatHistory *hi
                     break;
                 }
             }
-            if (found < 0) continue;
-            pt.answered[found] = 1;
-            NtMessage *tm = nt_history_push(hist_out, "tool", turn_id);
-            if (tm) {
-                snprintf(tm->tool_call_id, sizeof(tm->tool_call_id), "%s", tcid);
-                nt_sb_append_str(&tm->content, content);
+            if (found >= 0) {
+                pt.answered[found] = 1;
+                NtMessage *tm = nt_history_push(hist_out, "tool", turn_id);
+                if (tm) {
+                    snprintf(tm->tool_call_id, sizeof(tm->tool_call_id), "%s", tcid);
+                    nt_sb_append_str(&tm->content, content);
+                }
             }
+            if (dec_c) { nt_sec_zero(dec_c, strlen(dec_c)); free(dec_c); }
+            if (dec_r) { nt_sec_zero(dec_r, strlen(dec_r)); free(dec_r); }
+            if (dec_tc) { nt_sec_zero(dec_tc, strlen(dec_tc)); free(dec_tc); }
             continue;
         }
 
         if (strcmp(role, "user") != 0 && strcmp(role, "assistant") != 0) {
+            if (dec_c) { nt_sec_zero(dec_c, strlen(dec_c)); free(dec_c); }
+            if (dec_r) { nt_sec_zero(dec_r, strlen(dec_r)); free(dec_r); }
+            if (dec_tc) { nt_sec_zero(dec_tc, strlen(dec_tc)); free(dec_tc); }
             continue;
         }
 
@@ -521,11 +667,12 @@ int nt_store_load_messages(NtStore *s, const char *session_id, NtChatHistory *hi
         pending_tools_flush(&pt, hist_out);
 
         NtMessage *m = nt_history_push(hist_out, role, turn_id);
-        if (!m) continue;
-        if (content[0]) nt_sb_append_str(&m->content, content);
-        if (reasoning[0]) nt_sb_append_str(&m->reasoning_content, reasoning);
+        if (m) {
+            if (content[0]) nt_sb_append_str(&m->content, content);
+            if (reasoning[0]) nt_sb_append_str(&m->reasoning_content, reasoning);
+        }
 
-        if (strcmp(role, "assistant") == 0 && tcjson[0]) {
+        if (m && strcmp(role, "assistant") == 0 && tcjson[0] && tcjson[0] == '[') {
             yyjson_doc *doc = yyjson_read(tcjson, strlen(tcjson), 0);
             if (doc && yyjson_is_arr(yyjson_doc_get_root(doc))) {
                 yyjson_val *arr = yyjson_doc_get_root(doc);
@@ -557,6 +704,9 @@ int nt_store_load_messages(NtStore *s, const char *session_id, NtChatHistory *hi
             }
             if (doc) yyjson_doc_free(doc);
         }
+        if (dec_c) { nt_sec_zero(dec_c, strlen(dec_c)); free(dec_c); }
+        if (dec_r) { nt_sec_zero(dec_r, strlen(dec_r)); free(dec_r); }
+        if (dec_tc) { nt_sec_zero(dec_tc, strlen(dec_tc)); free(dec_tc); }
     }
     sqlite3_finalize(st);
     pending_tools_flush(&pt, hist_out);
@@ -566,6 +716,7 @@ int nt_store_load_messages(NtStore *s, const char *session_id, NtChatHistory *hi
 }
 
 static int put_blob(sqlite3 *db, const char *sha256, const void *data, size_t len) {
+    if (len > (size_t)INT_MAX) return -1;
     sqlite3_stmt *st = NULL;
     const char *sql = "INSERT OR IGNORE INTO blobs (sha256, size, data) VALUES (?, ?, ?);";
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
@@ -646,9 +797,11 @@ int nt_store_record_reg_mutation(NtStore *s, const char *session_id,
 
     if (before_snapshot_json && *before_snapshot_json) {
         size_t blen = strlen(before_snapshot_json);
-        nt_sha256_hex(before_snapshot_json, blen, before_hash);
-        if (put_blob(s->db, before_hash, before_snapshot_json, blen) != 0) return -1;
-        has_blob = 1;
+        if (blen <= MAX_INLINE_BLOB_BYTES) {
+            nt_sha256_hex(before_snapshot_json, blen, before_hash);
+            if (put_blob(s->db, before_hash, before_snapshot_json, blen) != 0) return -1;
+            has_blob = 1;
+        }
     }
     if (after_summary && *after_summary) {
         nt_sha256_hex(after_summary, strlen(after_summary), after_hash);
@@ -826,6 +979,7 @@ int nt_store_undo_turn(NtStore *s, const char *session_id, int target_turn,
     }
 
     if (del_st) sqlite3_finalize(del_st);
+    if (restored > 0) nt_store_gc_blobs(s);
 
     for (size_t i = 0; i < count; ++i) {
         free(entries[i].kind);
@@ -1020,6 +1174,7 @@ int nt_store_undo_mutation_by_id(NtStore *s, int64_t mutation_id,
         sqlite3_step(del_st);
         sqlite3_finalize(del_st);
     }
+    nt_store_gc_blobs(s);
 
     if (summary_out) {
         const char *tag = is_reg

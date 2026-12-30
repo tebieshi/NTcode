@@ -326,16 +326,8 @@ extern "C" char *nt_tool_com_inspect(const char *args_json) {
             unk->Release();
         }
     }
-    if (!ti) {
-        IDispatch *disp = NULL;
-        if (SUCCEEDED(CoCreateInstance(clsid, NULL, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-                                       IID_IDispatch, (void **)&disp)) && disp) {
-            if (SUCCEEDED(disp->GetTypeInfo(0, LOCALE_USER_DEFAULT, &ti))) {
-                source = "cocreateinstance";
-            }
-            disp->Release();
-        }
-    }
+    /* Security: never fall back to CoCreateInstance in read-only com_inspect
+     * (arbitrary COM DLL/server activation can execute side effects in audit mode). */
 
     if (!ti) {
         if (did_coinit) CoUninitialize();

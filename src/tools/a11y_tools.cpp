@@ -9,6 +9,7 @@
 #include <oleacc.h>
 #include <uiautomation.h>
 
+#include "core/sec.h"
 #include "core/strbuf.h"
 #include "platform/utf.h"
 #include "yyjson.h"
@@ -214,7 +215,7 @@ static void msaa_walk(IAccessible *acc, VARIANT child_id, int depth, MsaaWalkCtx
 }
 
 static char *run_msaa(HWND hwnd, int max_depth, int max_nodes, int include_invisible) {
-    HMODULE oleacc = LoadLibraryA("oleacc.dll");
+    HMODULE oleacc = nt_sec_load_system_dll(L"oleacc.dll");
     if (!oleacc) return make_a11y_error("failed to load oleacc.dll");
 
     PFN_AccessibleObjectFromWindow pFromWin =

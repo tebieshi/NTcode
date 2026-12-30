@@ -4,7 +4,7 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding & legacy OS automation
 
 Live-verified on **Windows 2000 SP4 (build 2195)** as a single stripped ~3.2 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions, ~8.7 MiB RAM working set with the native GUI open).
 
-## Features in 1.8.1
+## Features in 1.9.0
 
 - **Zero-Dependency NT 5.0 Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `-mcrtdll=msvcrt-os` and `-no-pthread` when supported by the toolchain, subsystem `5.0`), enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)).
 - **Modern TLS 1.3 & OpenAI-Compatible Streaming:** Embedded `mbedTLS 3.6.3` with embedded system/Mozilla root CAs (128 in official macOS builds; `TLSv1.3 CHACHA20-POLY1305-SHA256`), streaming `/v1/chat/completions` client with `reasoning_content` (and `delta.reasoning` fallback), interleaved reasoning history, opaque reasoning suppression (`/thinking`), `reasoning_effort`, `parallel_tool_calls`, `prompt_cache_key`, `stream_options.include_usage`, `extra_body`, and multimodal `image_url`.
@@ -148,9 +148,10 @@ ntcode.exe --applet jq [-r] [-e] [query] [file]
 - **1.7.0** — Built-in native Win2K Image Viewer (`stb_image.h`) + clickable screenshot & Markdown image links.
 - **1.7.1** — Inline `IRichEditOle` transcript thumbnails + multimodal `fs_read` image attachment.
 - **1.7.2** — Embedded `DejaVu Sans` BMP symbol font + emoji normalization, smart `screen_capture(hwnd)` (`PrintWindow` on XP+ / focus-capture-restore on Win2K), double-click auto-GUI (`--cli` override), and clearer workspace trust labels.
+- **1.9.0** — Security audit &amp; hardening: dynamic Win2K+ DPAPI secret encryption (`config.json` + opt-in `encrypt_sessions`), owner-only NTFS ACLs, active secret redaction, `--ephemeral` `:memory:` mode, `/sessions delete|purge|vacuum` + blob GC, untrusted workspace/skills boundaries, path/command/Judge/COM hardening, TLS proxy CORS/SSRF/framing/refcount fixes, DLL/exe path hardening, and IE5/IE6 CHM help cleanup.
 - **1.8.1** — Fixed `.chm` `/#WINDOWS` (`HH_WINTYPE`) field offsets/flags, `PMGL`/`PMGI` `free_space` + quickref stride, added strict metadata verification, and isolated Help launch via out-of-process `hh.exe` (with `hhctrl.ocx` fallback).
 - **1.8.0** — Embedded Compiled HTML Help (`.chm`) rich help viewer (`F1` / **Help → Help Topics...**, pure-Python ITSF v3 compiler, zero new static DLLs) + prompt & warning polish.
-- **1.9.0** — Optional A2A server (`--serve`) + XP SP3 / Windows 7 SP1 matrix polish.
+- **1.10.0** — Optional A2A server (`--serve`) + XP SP3 / Windows 7 SP1 matrix polish.
 
 ## Third-Party Licenses
 

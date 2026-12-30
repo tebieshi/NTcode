@@ -12,6 +12,12 @@
 
 #define UI_MSG_TIMEOUT_MS 3000u
 
+static int is_self_window(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    return (pid == GetCurrentProcessId()) ? 1 : 0;
+}
+
 static char *make_ui_error(const char *msg) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -529,6 +535,8 @@ char *nt_tool_win32_ui(const char *args_json) {
         yyjson_val *cv = yyjson_obj_get(root, "cmd_id");
         if (parse_hwnd_val(yyjson_obj_get(root, "hwnd"), &h) != 0 || !yyjson_is_uint(cv)) {
             res = make_ui_error("menu_cmd requires valid hwnd and integer cmd_id");
+        } else if (is_self_window(h)) {
+            res = make_ui_error("win32_ui cannot target NTcode's own windows");
         } else {
             PostMessageW(h, WM_COMMAND, MAKEWPARAM((WORD)yyjson_get_uint(cv), 0), 0);
             res = ok_action_json("menu_cmd", h);
@@ -537,6 +545,8 @@ char *nt_tool_win32_ui(const char *args_json) {
         HWND h = NULL;
         if (parse_hwnd_val(yyjson_obj_get(root, "hwnd"), &h) != 0) {
             res = make_ui_error("click requires valid hwnd");
+        } else if (is_self_window(h)) {
+            res = make_ui_error("win32_ui cannot target NTcode's own windows");
         } else {
             char cls[64];
             get_win_class_u8(h, cls, sizeof(cls));
@@ -556,6 +566,8 @@ char *nt_tool_win32_ui(const char *args_json) {
         yyjson_val *tv = yyjson_obj_get(root, "text");
         if (parse_hwnd_val(yyjson_obj_get(root, "hwnd"), &h) != 0 || !yyjson_is_str(tv)) {
             res = make_ui_error("set_text requires valid hwnd and string text");
+        } else if (is_self_window(h)) {
+            res = make_ui_error("win32_ui cannot target NTcode's own windows");
         } else {
             wchar_t *wt = nt_utf8_to_utf16(yyjson_get_str(tv));
             DWORD_PTR out_res = 0;
@@ -568,6 +580,8 @@ char *nt_tool_win32_ui(const char *args_json) {
         HWND h = NULL;
         if (parse_hwnd_val(yyjson_obj_get(root, "hwnd"), &h) != 0) {
             res = make_ui_error("focus requires valid hwnd");
+        } else if (is_self_window(h)) {
+            res = make_ui_error("win32_ui cannot target NTcode's own windows");
         } else {
             if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
             SetForegroundWindow(h);
@@ -577,6 +591,8 @@ char *nt_tool_win32_ui(const char *args_json) {
         HWND h = NULL;
         if (parse_hwnd_val(yyjson_obj_get(root, "hwnd"), &h) != 0) {
             res = make_ui_error("close requires valid hwnd");
+        } else if (is_self_window(h)) {
+            res = make_ui_error("win32_ui cannot target NTcode's own windows");
         } else {
             PostMessageW(h, WM_CLOSE, 0, 0);
             res = ok_action_json("close", h);

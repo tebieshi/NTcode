@@ -38,34 +38,79 @@ void nt_judge_resolve_model(const NtConfig *cfg,
     }
 }
 
-static int find_json_object_span(const char *raw, const char **start_out, size_t *len_out) {
+static int find_last_json_object_span(const char *raw, const char **start_out, size_t *len_out) {
     if (!raw || !start_out || !len_out) return -1;
-    const char *s = strchr(raw, '{');
-    if (!s) return -1;
+    const char *best_s = NULL;
+    size_t best_len = 0;
 
-    int depth = 0;
-    int in_str = 0;
-    int esc = 0;
-    for (const char *p = s; *p; ++p) {
-        char c = *p;
-        if (in_str) {
-            if (esc) esc = 0;
-            else if (c == '\\') esc = 1;
-            else if (c == '"') in_str = 0;
-            continue;
-        }
-        if (c == '"') in_str = 1;
-        else if (c == '{') depth++;
-        else if (c == '}') {
-            depth--;
-            if (depth == 0) {
-                *start_out = s;
-                *len_out = (size_t)(p - s + 1);
-                return 0;
+    for (const char *p = raw; *p; ++p) {
+        if (*p != '{') continue;
+        int depth = 0, in_str = 0, esc = 0;
+        for (const char *q = p; *q; ++q) {
+            char c = *q;
+            if (in_str) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') in_str = 0;
+                continue;
+            }
+            if (c == '"') in_str = 1;
+            else if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    best_s = p;
+                    best_len = (size_t)(q - p + 1);
+                    p = q; /* Advance past this top-level object */
+                    break;
+                }
             }
         }
     }
-    return -1;
+    if (!best_s || best_len == 0) return -1;
+    *start_out = best_s;
+    *len_out = best_len;
+    return 0;
+}
+
+static yyjson_doc *parse_verdict_json(const char *raw) {
+    const char *s = raw;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        --len;
+    }
+    /* Strip single markdown code fence wrapper if present. */
+    if (len >= 6 && strncmp(s, "```", 3) == 0) {
+        const char *nl = (const char *)memchr(s, '\n', len);
+        if (nl) {
+            size_t skip = (size_t)(nl - s + 1);
+            s += skip;
+            len -= skip;
+            if (len >= 3 && strncmp(s + len - 3, "```", 3) == 0) {
+                len -= 3;
+                while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                                   s[len - 1] == '\r' || s[len - 1] == '\n')) {
+                    --len;
+                }
+            }
+        }
+    }
+    yyjson_doc *doc = yyjson_read(s, len, 0);
+    if (doc && yyjson_is_obj(yyjson_doc_get_root(doc))) {
+        return doc;
+    }
+    if (doc) yyjson_doc_free(doc);
+
+    /* Fallback: parse the LAST top-level JSON object (never blindly trust a leading quoted example). */
+    const char *jstart = NULL;
+    size_t jlen = 0;
+    if (find_last_json_object_span(raw, &jstart, &jlen) != 0) return NULL;
+    doc = yyjson_read(jstart, jlen, 0);
+    if (doc && yyjson_is_obj(yyjson_doc_get_root(doc))) return doc;
+    if (doc) yyjson_doc_free(doc);
+    return NULL;
 }
 
 int nt_judge_parse_response(const char *raw,
@@ -75,17 +120,9 @@ int nt_judge_parse_response(const char *raw,
     if (reason_out && reason_len) reason_out[0] = '\0';
     if (!raw || !raw[0]) return -1;
 
-    const char *jstart = NULL;
-    size_t jlen = 0;
-    if (find_json_object_span(raw, &jstart, &jlen) != 0) return -1;
-
-    yyjson_doc *doc = yyjson_read(jstart, jlen, 0);
+    yyjson_doc *doc = parse_verdict_json(raw);
     if (!doc) return -1;
     yyjson_val *root = yyjson_doc_get_root(doc);
-    if (!yyjson_is_obj(root)) {
-        yyjson_doc_free(doc);
-        return -1;
-    }
 
     yyjson_val *dv = yyjson_obj_get(root, "decision");
     if (!dv || !yyjson_is_str(dv)) {
@@ -135,10 +172,9 @@ static void apply_provider_endpoint(NtConfig *jcfg, const char *provider_name) {
         const NtProviderConfig *p = &jcfg->providers[i];
         if (nt_stricmp(p->name, provider_name) == 0) {
             if (p->base_url[0]) copy_str(jcfg->base_url, sizeof(jcfg->base_url), p->base_url);
-            if (p->api_key[0]) {
-                copy_str(jcfg->api_key, sizeof(jcfg->api_key), p->api_key);
-                jcfg->api_key_from_env = 0;
-            }
+            /* Always replace api_key (even if empty) so primary cloud keys never leak to another provider. */
+            copy_str(jcfg->api_key, sizeof(jcfg->api_key), p->api_key);
+            jcfg->api_key_from_env = 0;
             break;
         }
     }
@@ -159,6 +195,14 @@ int nt_judge_evaluate(const NtConfig *cfg,
     if (decision_out) *decision_out = NT_DECISION_ASK;
     if (reason_out && reason_len) reason_out[0] = '\0';
     if (!cfg || !tool_name) return -1;
+
+    /* Security: never silently truncate large tool arguments (prevents hidden-payload blind spots). */
+    if (args_json && strlen(args_json) > 1600u) {
+        if (reason_out && reason_len) {
+            copy_str(reason_out, reason_len, "arguments too large for automatic judge (confirm manually)");
+        }
+        return -1;
+    }
 
     NtConfig jcfg;
     nt_config_init(&jcfg);
@@ -203,22 +247,25 @@ int nt_judge_evaluate(const NtConfig *cfg,
     if (usr) {
         char up_snip[480];
         copy_str(up_snip, sizeof(up_snip), user_prompt ? user_prompt : "(none)");
-        char arg_snip[900];
-        copy_str(arg_snip, sizeof(arg_snip), args_json ? args_json : "{}");
-        nt_sb_appendf(&usr->content,
-            "OS: %s\n"
-            "CWD: %s\n"
-            "User request: %s\n"
-            "Tool: %s\n"
-            "Arguments: %s\n"
-            "Stage-1 note: %s\n"
-            "Return JSON verdict only.",
-            (caps && caps->os_name[0]) ? caps->os_name : "Windows",
-            cwd ? cwd : ".",
-            up_snip,
-            tool_name,
-            arg_snip,
-            stage1_reason ? stage1_reason : "requires confirmation");
+        yyjson_mut_doc *jdoc = yyjson_mut_doc_new(NULL);
+        if (jdoc) {
+            yyjson_mut_val *jroot = yyjson_mut_obj(jdoc);
+            yyjson_mut_doc_set_root(jdoc, jroot);
+            yyjson_mut_obj_add_str(jdoc, jroot, "os",
+                                   (caps && caps->os_name[0]) ? caps->os_name : "Windows");
+            yyjson_mut_obj_add_str(jdoc, jroot, "cwd", cwd ? cwd : ".");
+            yyjson_mut_obj_add_str(jdoc, jroot, "user_request", up_snip);
+            yyjson_mut_obj_add_str(jdoc, jroot, "tool", tool_name);
+            yyjson_mut_obj_add_str(jdoc, jroot, "arguments", args_json ? args_json : "{}");
+            yyjson_mut_obj_add_str(jdoc, jroot, "stage1_note",
+                                   stage1_reason ? stage1_reason : "requires confirmation");
+            char *jtxt = yyjson_mut_write(jdoc, 0, NULL);
+            if (jtxt) {
+                nt_sb_append_str(&usr->content, jtxt);
+                free(jtxt);
+            }
+            yyjson_mut_doc_free(jdoc);
+        }
     }
 
     JudgeCancelCtx jcc;

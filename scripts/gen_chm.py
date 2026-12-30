@@ -10,13 +10,13 @@ import sys
 import uuid
 from typing import List, Tuple
 
-HELP_TITLE = "NTcode 1.8.1 Help"
+HELP_TITLE = "NTcode 1.9.0 Help"
 DEFAULT_TOPIC = "index.htm"
 WINDOW_NAME = "Main"
 
 # Table of contents entries: (title, local_path_or_None_for_book, children)
 TOC_TREE = [
-    ("Welcome to NTcode 1.8.1", "index.htm", []),
+    ("Welcome to NTcode 1.9.0", "index.htm", []),
     ("Getting Started & Configuration", "getting-started.htm", []),
     ("GUI Tour, Themes & Image Viewer", "gui.htm", []),
     ("Safety, Approval Modes & /undo", "safety.htm", []),
@@ -46,8 +46,10 @@ INDEX_KEYWORDS = [
     ("Ctrl+F Find in Transcript", "gui.htm"),
     ("curl applet", "cli-commands.htm"),
     ("DejaVu Sans symbol font", "gui.htm"),
+    ("DPAPI secret encryption", "safety.htm"),
     ("Drag-and-drop files", "gui.htm"),
     ("Environment variables", "getting-started.htm"),
+    ("Ephemeral mode (--ephemeral)", "safety.htm"),
     ("fs_edit", "tools.htm"),
     ("fs_read (text & images)", "tools.htm"),
     ("fs_write", "tools.htm"),
@@ -66,6 +68,8 @@ INDEX_KEYWORDS = [
     ("research subagent", "tasks-subagents.htm"),
     ("rg applet", "cli-commands.htm"),
     ("screen_capture (PrintWindow/BitBlt)", "tools.htm"),
+    ("Secret redaction", "safety.htm"),
+    ("Session delete / purge / vacuum", "safety.htm"),
     ("Sessions & Resume", "gui.htm"),
     ("Settings dialog", "getting-started.htm"),
     ("Setup Wizard", "getting-started.htm"),

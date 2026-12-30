@@ -1,4 +1,5 @@
 #include "platform/win32_imgview.h"
+#include "core/sec.h"
 
 #ifdef _WIN32
 
@@ -610,7 +611,7 @@ static void iv_save_bmp(ImgViewer *v) {
         free(wdef);
     }
 
-    HMODULE h_comdlg = LoadLibraryW(L"comdlg32.dll");
+    HMODULE h_comdlg = nt_sec_load_system_dll(L"comdlg32.dll");
     if (h_comdlg) {
         union {
             FARPROC fp;
@@ -679,7 +680,10 @@ static void iv_reveal(ImgViewer *v) {
     snprintf(arg_u, sizeof(arg_u), "/select,\"%s\"", v->path);
     wchar_t *warg = nt_utf8_to_utf16(arg_u);
     if (warg) {
-        ShellExecuteW(v->hwnd, L"open", L"explorer.exe", warg, NULL, SW_SHOWNORMAL);
+        wchar_t exp_exe[MAX_PATH];
+        const wchar_t *exe = (nt_sec_resolve_system_exe(L"explorer.exe", 1, exp_exe, MAX_PATH) == 0)
+                                 ? exp_exe : L"explorer.exe";
+        ShellExecuteW(v->hwnd, L"open", exe, warg, NULL, SW_SHOWNORMAL);
         free(warg);
     }
 }

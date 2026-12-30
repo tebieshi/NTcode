@@ -2,6 +2,45 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.9.0] - 2026-12-29
+
+### Added
+- **Shared Security Primitives (`src/core/sec.h/.c`):** Volatile secret zeroing (`nt_sec_zero`), RFC 7230 HTTP header/method/CRLF validation, dynamic System32 `crypt32.dll` DPAPI encryption/decryption (`dpapi:<base64>`, zero new static DLL imports), active secret redactor (configured keys, `Authorization: Bearer`/`Basic`, and common token prefixes), dynamic `SetDllDirectoryW(L"")` DLL search hardening, System32/Windows directory DLL & executable resolvers, and stock Win2K NTFS owner-only DACL helper (`nt_sec_restrict_file_acl`).
+- **Session Privacy & Cleanup (`src/core/store.h/.c`, `src/core/agent_loop.c`, `src/main.c`, `src/platform/win32_gui.c`):**
+  - Opt-in global `encrypt_sessions` toggle (**Settings → Appearance**) to DPAPI-encrypt message bodies (`content`, `reasoning_content`, `tool_calls_json`) in SQLite.
+  - `--ephemeral` CLI flag running SQLite purely in memory (`:memory:`).
+  - `PRAGMA secure_delete = ON`, automatic orphan `blobs` garbage collection on undo/delete, `nt_store_delete_session()`, `nt_store_purge_sessions()`, and `nt_store_vacuum()`.
+  - Extended `/sessions [delete <id>|purge|vacuum]` slash command and added **Delete** / **Purge Others** buttons in **File → Sessions / Resume...**.
+- **6 New Host Security Tests (`tests/test_m1_host.c`):** `sec_redaction_and_crlf`, `workspace_security_boundary`, `store_delete_purge_and_gc`, `policy_security_hardening`, `judge_parser_hardening`, and `tls_proxy_security_hardening` (44/44 total).
+
+### Fixed
+- **Untrusted Workspace & Secret Storage (`config.c`, `skills.c`, `agent_loop.c`, `llm_client.c`, `judge.c`, `subagent.c`, `win32_gui.c`):**
+  - Removed implicit CWD `./ntcode.json` auto-loading (must pass `--config` explicitly).
+  - Hardened `.ntcode\workspace.json`: approval/trust may only *tighten* (never escalate to `yolo` or `trust_cwd: true`), workspace `disabled_*` lists union with global lists (and `nt_session_set_cwd` restores `base_cfg.disabled_*`), and `extra_body` is rejected from workspace configs while `llm_client.c` skips reserved core keys.
+  - Blocked workspace skills from shadowing global skills and skipped `FILE_ATTRIBUTE_REPARSE_POINT` during skill discovery.
+  - Fixed Settings & Setup Wizard silently saving env-supplied `api_key` to disk in plaintext.
+  - Fixed cross-provider API key leakage in `judge.c` and `subagent.c` when switching to a keyless/local provider.
+  - Added active secret redaction before writing SQLite messages, `.ntcode\tasks\*.log`, and saved transcripts (with `WriteFile` error checking and NTFS ACLs).
+  - Zeroed API keys in memory on free/remove/exit and added `TLS-UNVERIFIED` / `EPHEMERAL` status bar indicators.
+- **Policy, Path, Judge, COM, DLL & Tool Boundaries (`policy.c`, `judge.c`, `com_tools.cpp`, `proc_tools.c`, `win32_ui.c`, `os_caps.c`, `win32_help.c`, `win32_imgview.c`, `a11y_tools.cpp`, `os_tools.c`):**
+  - Dynamic path normalization (`GetFullPathNameW`), rejecting UNC/device/NTFS ADS/DOS device/reparse-point paths; expanded sensitive paths (`.ntcode\`, `ntcode.json`, `.git\hooks\`, `Startup`, `8.3` names); guarded sensitive/UNC `fs_read`/`fs_glob`/`fs_grep`.
+  - Tightened `proc_exec` `args.cwd`, CWD binary shadowing checks, `git`/`rg`/`type`/`dir` safe-readonly checks, caret-stripped expanded danger command list, expanded `reg_write` persistence keys, and `allow_turn` hard-danger guard.
+  - Expanded `nt_policy_is_hard_danger()` to include `com_eval`, `svc_manage`, `input_send`, and mutating `win32_ui`.
+  - Hardened Stage-2 Judge: rejects args > 1600 bytes (no silent truncation), structured JSON prompt, fenced/last-object verdict parsing.
+  - Removed `CoCreateInstance` fallback from read-only `com_inspect`.
+  - Blocked `win32_ui` mutating actions against NTcode's own PID.
+  - Isolated shims in per-PID `%TEMP%\ntcode-shims-<pid>` (reparse check + ACL) and expanded stripped env vars.
+  - Hardened DLL search order (`SetDllDirectoryW(L"")`), resolved system DLLs/executables from `System32`/`Windows`, and quoted `notepad.exe` log paths.
+- **TLS Proxy & HTTP Client (`tls_proxy.c`, `http_sse.c`, `tls_sock.c`, `mcp_client.c`, `applets.c`):**
+  - Removed wildcard `Access-Control-Allow-Origin: *` / `Allow-Headers: *`, enforced HTTPS-only upstream targets, blocked loopback/unspecified/link-local/obfuscated IP literals plus DNS-resolved SSRF checks.
+  - Added strict digit-only/duplicate `Content-Length` validation and rejected `Transfer-Encoding: chunked` (`501`).
+  - Switched Windows listener to `SO_EXCLUSIVEADDRUSE` and refcounted `NtTlsProxy` to fix stop-time use-after-free.
+  - Enforced CRLF/control-char/RFC 7230 token checks across HTTP, proxy, MCP, and `curl`; rejected `nt_tls_connect` if all CA certs fail to parse; warned when sending keys over non-loopback `http://`.
+- **CHM Help IE5/IE6 Polish (`docs/help/*.htm`):** Replaced HTML5-only `&approx;` and Win2K/XP-unsupported symbol entities in `gui.htm` with crisp ASCII descriptions, and replaced `&rarr;` menu arrows across 6 help pages with `&gt;`.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.9.0`.
+
 ## [1.8.1] - 2026-12-29
 
 ### Fixed

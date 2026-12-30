@@ -7,6 +7,7 @@
 
 #include "yyjson.h"
 
+#include "core/sec.h"
 #include "core/strbuf.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
@@ -41,10 +42,20 @@ int nt_proc_ensure_shims(char *shim_dir_out, size_t shim_dir_len) {
     while (tl > 0 && temp_u[tl - 1] == '\\') temp_u[--tl] = '\0';
 
     char shim_dir[MAX_PATH * 2];
-    snprintf(shim_dir, sizeof(shim_dir), "%s\\ntcode-shims", temp_u);
+    snprintf(shim_dir, sizeof(shim_dir), "%s\\ntcode-shims-%lu",
+             temp_u, (unsigned long)GetCurrentProcessId());
     free(temp_u);
 
     if (nt_fs_mkdirs(shim_dir) != 0) return -1;
+    wchar_t *wsd = nt_utf8_to_utf16(shim_dir);
+    if (wsd) {
+        DWORD attr = GetFileAttributesW(wsd);
+        free(wsd);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            return -1;
+        }
+    }
+    nt_sec_restrict_file_acl(shim_dir);
 
     char exe_path[MAX_PATH * 2];
     if (nt_fs_get_exe_path(exe_path, sizeof(exe_path)) != 0) return -1;
@@ -110,7 +121,12 @@ wchar_t *nt_proc_build_shim_env(const char *shim_dir) {
     while (*p) {
         size_t l = wcslen(p);
         if (_wcsnicmp(p, L"NTCODE_API_KEY=", 15) == 0 ||
-            _wcsnicmp(p, L"OPENAI_API_KEY=", 15) == 0) {
+            _wcsnicmp(p, L"OPENAI_API_KEY=", 15) == 0 ||
+            _wcsnicmp(p, L"ANTHROPIC_API_KEY=", 18) == 0 ||
+            _wcsnicmp(p, L"OPENROUTER_API_KEY=", 19) == 0 ||
+            _wcsnicmp(p, L"FIREWORKS_API_KEY=", 18) == 0 ||
+            _wcsnicmp(p, L"GITHUB_TOKEN=", 13) == 0 ||
+            _wcsnicmp(p, L"GH_TOKEN=", 9) == 0) {
             p += l + 1;
             continue;
         }
@@ -185,8 +201,14 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
 
     NtStrBuf cmdline;
     nt_sb_init(&cmdline);
-    const char *comspec = getenv("COMSPEC");
-    nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"", (comspec && *comspec) ? comspec : "cmd.exe", command);
+    wchar_t wcmd_exe[MAX_PATH];
+    if (nt_sec_resolve_system_exe(L"cmd.exe", 0, wcmd_exe, MAX_PATH) == 0) {
+        char *cmd_u8 = nt_utf16_to_utf8(wcmd_exe);
+        nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"", cmd_u8 ? cmd_u8 : "cmd.exe", command);
+        free(cmd_u8);
+    } else {
+        nt_sb_appendf(&cmdline, "cmd.exe /D /C \"%s\"", command);
+    }
     wchar_t *wcmd = nt_utf8_to_utf16(cmdline.data);
     nt_sb_free(&cmdline);
     wchar_t *wcwd = (cwd && *cwd) ? nt_utf8_to_utf16(cwd) : NULL;

@@ -71,6 +71,8 @@ typedef struct NtConfig {
     NtApprovalMode approval_mode;
     NtUiTheme ui_theme;
     int show_inline_images;
+    int encrypt_sessions;   /* Global-only: DPAPI-encrypt message bodies in ntcode.db */
+    int ephemeral_mode;     /* Runtime-only: --ephemeral uses in-memory SQLite (:memory:) */
     int trust_cwd;
     int plain_ui;
 

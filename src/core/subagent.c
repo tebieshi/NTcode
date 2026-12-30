@@ -322,10 +322,9 @@ static void apply_subagent_model_override(NtConfig *child_cfg) {
                 if (p->base_url[0]) {
                     copy_str(child_cfg->base_url, sizeof(child_cfg->base_url), p->base_url);
                 }
-                if (p->api_key[0]) {
-                    copy_str(child_cfg->api_key, sizeof(child_cfg->api_key), p->api_key);
-                    child_cfg->api_key_from_env = 0;
-                }
+                /* Always replace api_key (even if empty) so primary cloud keys never leak to another provider. */
+                copy_str(child_cfg->api_key, sizeof(child_cfg->api_key), p->api_key);
+                child_cfg->api_key_from_env = 0;
                 break;
             }
         }

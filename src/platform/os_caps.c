@@ -1,4 +1,5 @@
 #include "platform/os_caps.h"
+#include "core/sec.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -142,7 +143,7 @@ static int probe_token_elevation(void) {
 }
 
 static int probe_dll_present(const wchar_t *dll_name) {
-    HMODULE mod = LoadLibraryW(dll_name);
+    HMODULE mod = nt_sec_load_system_dll(dll_name);
     if (mod) {
         FreeLibrary(mod);
         return 1;

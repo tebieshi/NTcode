@@ -7,7 +7,7 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.8.1 Help</div>
+  <div class="banner-kicker">NTcode 1.9.0 Help</div>
   <h1>Safety, Approval Modes &amp; /undo</h1>
 </div>
 <div class="content">
@@ -21,17 +21,25 @@
   <p><b>Always trust workspace (<code>--trust-cwd</code>):</b> In <code>confirm</code> mode, automatically approves file edits inside the current workspace directory without prompting on each edit.</p>
 
   <h2>Stage-2 LLM Approval Judge (Opt-in)</h2>
-  <p>When enabled via <b>Mode &rarr; Stage-2 LLM Approval Judge (Confirm)</b> or <code>/judge on</code>, NTcode sends gray-area <code>confirm</code>-mode calls to a fast evaluator model returning structured <code>allow</code>, <code>ask</code>, or <code>deny</code> with rationale.</p>
+  <p>When enabled via <b>Mode &gt; Stage-2 LLM Approval Judge (Confirm)</b> or <code>/judge on</code>, NTcode sends gray-area <code>confirm</code>-mode calls to a fast evaluator model returning structured <code>allow</code>, <code>ask</code>, or <code>deny</code> with rationale.</p>
   <div class="warn">
     <b>Hard-Danger Floor:</b> Destructive shell commands, system directory writes, sensitive Registry keys, and <code>worker</code> subagents <b>always bypass the judge</b> and escalate directly to human confirmation. If the judge times out or returns unparseable output, NTcode fails safe to <code>ask</code>.
   </div>
-  <p>Select a dedicated judge model from <b>Capabilities &rarr; Providers &amp; Models &rarr; right-click model &rarr; Use for Approval Judge</b> (falls back to subagent model &rarr; active model).</p>
+  <p>Select a dedicated judge model from <b>Capabilities &gt; Providers &amp; Models &gt; right-click model &gt; Use for Approval Judge</b> (falls back to subagent model &gt; active model).</p>
 
   <h2>Atomic SQLite SHA-256 /undo Ledger</h2>
   <p>Every mutation performed by <code>fs_write</code>, <code>fs_edit</code>, and <code>reg_write</code> saves a content-addressed SHA-256 snapshot in <code>.ntcode\ntcode.db</code> (safe for large files &gt;16 MB).</p>
   <ul>
-    <li><b>Quick Undo:</b> Click <b>Undo</b>, choose <b>Tools &rarr; Undo Last Turn</b>, or type <code>/undo</code> to revert all file and Registry mutations from the previous turn.</li>
-    <li><b>Undo / Mutations Inspector:</b> Choose <b>Tools &rarr; Undo / Mutations Inspector...</b> (press <b>F1</b> there to open this topic) to browse backups grouped by turn, preview <b>unified diffs</b>, and restore individual items or entire turns selectively.</li>
+    <li><b>Quick Undo:</b> Click <b>Undo</b>, choose <b>Tools &gt; Undo Last Turn</b>, or type <code>/undo</code> to revert all file and Registry mutations from the previous turn.</li>
+    <li><b>Undo / Mutations Inspector:</b> Choose <b>Tools &gt; Undo / Mutations Inspector...</b> (press <b>F1</b> there to open this topic) to browse backups grouped by turn, preview <b>unified diffs</b>, and restore individual items or entire turns selectively.</li>
+  </ul>
+
+  <h2>Security &amp; Secret Storage (v1.9.0)</h2>
+  <ul>
+    <li><b>DPAPI Encryption at Rest:</b> API keys, provider keys, and MCP tokens saved in global <code>config.json</code> are automatically encrypted via dynamic <code>crypt32.dll</code> DPAPI (<code>dpapi:...</code>, bound to your Windows user account) with owner-only NTFS ACLs. Existing plaintext keys migrate seamlessly on next save.</li>
+    <li><b>Active Secret Redaction:</b> Known API keys, <code>Authorization: Bearer</code>/<code>Basic</code> headers, and common token prefixes are scrubbed to <code>[REDACTED]</code> before writing to SQLite history, background task logs, and saved transcripts.</li>
+    <li><b>Session Privacy Controls:</b> Enable opt-in DPAPI encryption for SQLite message bodies (<code>encrypt_sessions</code> in <b>Settings &gt; Appearance</b>), launch with <code>--ephemeral</code> for in-memory-only sessions (<code>:memory:</code>), and manage old history with <b>Delete</b> / <b>Purge Others</b> in <b>File &gt; Sessions / Resume...</b> or <code>/sessions delete &lt;id&gt;</code>, <code>/sessions purge</code>, and <code>/sessions vacuum</code> (with <code>PRAGMA secure_delete = ON</code> and orphan blob GC).</li>
+    <li><b>Untrusted Workspace Boundaries:</b> NTcode never auto-loads CWD <code>./ntcode.json</code> (use explicit <code>--config</code>). <code>.ntcode\workspace.json</code> may only <i>tighten</i> approval/trust settings (never escalate to <code>yolo</code> or re-enable globally disabled items), workspace skills cannot shadow global skills, and OS DLLs/executables resolve from <code>System32</code> / <code>Windows</code> with CWD removed from DLL search order.</li>
   </ul>
 
   <div class="footer">See also: <a href="getting-started.htm">Configuration</a> &bull; <a href="tasks-subagents.htm">Subagents</a></div>

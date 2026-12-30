@@ -7,17 +7,17 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.8.1 Help</div>
+  <div class="banner-kicker">NTcode 1.9.0 Help</div>
   <h1>Remote MCP, Skills &amp; Built-in Playbooks</h1>
 </div>
 <div class="content">
   <h2>Remote Hosted MCP Servers</h2>
   <p>NTcode speaks both modern <b>Streamable HTTP</b> and legacy <b>HTTP+SSE</b> Model Context Protocol directly over its built-in <code>mbedTLS 3.6.3</code> stack &mdash; no Node.js, Python, or local subprocesses required.</p>
   <ul>
-    <li><b>1-Click Presets:</b> Right-click <b>Capabilities &rarr; MCP Servers &rarr; Add MCP Server...</b> to add <b>Microsoft Learn MCP</b>, <b>grep.app MCP</b>, <b>You.com MCP</b>, or any custom HTTPS endpoint.</li>
+    <li><b>1-Click Presets:</b> Right-click <b>Capabilities &gt; MCP Servers &gt; Add MCP Server...</b> to add <b>Microsoft Learn MCP</b>, <b>grep.app MCP</b>, <b>You.com MCP</b>, or any custom HTTPS endpoint.</li>
     <li><b>Tool discovery:</b> Discovered tools appear automatically under their server node as <code>mcp_&lt;server&gt;_&lt;tool&gt;</code>.</li>
     <li><b>Security split:</b> Server URLs and bearer tokens live strictly in global <code>Documents\NTcode\config.json</code>. Only per-workspace enable/disable toggles are saved to <code>.ntcode\workspace.json</code>.</li>
-    <li><b>Timeouts:</b> Adjust global <code>mcp_timeout_ms</code> in <b>Settings &rarr; Agent</b>.</li>
+    <li><b>Timeouts:</b> Adjust global <code>mcp_timeout_ms</code> in <b>Settings &gt; Agent</b>.</li>
   </ul>
 
   <h2>Agent Skills (Markdown + YAML Frontmatter)</h2>
@@ -25,11 +25,11 @@
   <ul>
     <li><b>Global skills:</b> <code>My Documents\NTcode\skills\*.md</code></li>
     <li><b>Workspace skills:</b> <code>&lt;project&gt;\.ntcode\skills\*.md</code></li>
-    <li>Right-click any skill in <b>Capabilities &rarr; Skills</b> to open it in Notepad, reload, or remove workspace skills; toggle checkboxes to enable or disable per project.</li>
+    <li>Right-click any skill in <b>Capabilities &gt; Skills</b> to open it in Notepad, reload, or remove workspace skills; toggle checkboxes to enable or disable per project.</li>
   </ul>
 
   <h2>4 Built-in Legacy Windows Playbooks</h2>
-  <p>Install one or all starter playbooks via <b>Capabilities &rarr; Skills &rarr; Install Built-in Playbooks</b> or <code>/skills install [all|&lt;name&gt;] [global]</code>:</p>
+  <p>Install one or all starter playbooks via <b>Capabilities &gt; Skills &gt; Install Built-in Playbooks</b> or <code>/skills install [all|&lt;name&gt;] [global]</code>:</p>
   <table>
     <tr><th style="width:160px;">Playbook</th><th>Focus Area</th></tr>
     <tr><td><b><code>win2k-hardening</code></b></td><td>Services, LSA/<code>RestrictAnonymous</code>, NetBIOS/SMB exposure, IPSec, and safe <code>/undo</code> checks.</td></tr>

@@ -17,6 +17,7 @@
 #include "core/agent_loop.h"
 #include "core/diff.h"
 #include "core/md_lite.h"
+#include "core/sec.h"
 #include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
@@ -204,6 +205,7 @@ enum {
     ID_SET_CACHE_KEY,
     ID_SET_THEME,
     ID_SET_INLINE_IMG,
+    ID_SET_ENC_SESS,
     ID_SET_GLOBAL_PATH,
     ID_SET_WS_PATH,
     ID_SET_SAVE,
@@ -220,6 +222,8 @@ enum {
     ID_SESS_LIST = 3301,
     ID_SESS_RESUME,
     ID_SESS_NEW,
+    ID_SESS_DELETE,
+    ID_SESS_PURGE,
     ID_SESS_CLOSE,
 
     /* Undo / Mutations Inspector dialog controls */
@@ -325,6 +329,7 @@ typedef struct SettingsState {
     HWND h_proxy_port;
     HWND h_theme;
     HWND h_inline_img;
+    HWND h_enc_sess;
     HWND h_global_path;
     HWND h_ws_path;
     int ok_pressed;
@@ -1642,8 +1647,16 @@ static void update_status_bar(GuiState *g) {
     int prun = 0;
     uint16_t pport = 0;
     if (g->session) nt_session_proxy_status(g->session, &prun, &pport, NULL, NULL);
-    char pxbuf[32] = {0};
+    char pxbuf[64] = {0};
     if (prun) snprintf(pxbuf, sizeof(pxbuf), " | TLS:%u", (unsigned)pport);
+    if (g->cfg && !g->cfg->verify_tls) {
+        size_t pl = strlen(pxbuf);
+        snprintf(pxbuf + pl, sizeof(pxbuf) - pl, " | TLS-UNVERIFIED");
+    }
+    if (g->cfg && g->cfg->ephemeral_mode) {
+        size_t pl = strlen(pxbuf);
+        snprintf(pxbuf + pl, sizeof(pxbuf) - pl, " | EPHEMERAL");
+    }
 
     if (g->last_total_usage.has_usage) {
         snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)%s%s",
@@ -1939,8 +1952,14 @@ static void launch_cmd_in_dir(const char *full_dir) {
     if (!full_dir || !full_dir[0]) return;
     wchar_t *wdir = nt_utf8_to_utf16(full_dir);
     if (!wdir) return;
-    wchar_t cmdline[64];
-    wcscpy(cmdline, L"cmd.exe /K");
+    wchar_t cmdline[MAX_PATH + 16];
+    wchar_t cmd_exe[MAX_PATH];
+    if (nt_sec_resolve_system_exe(L"cmd.exe", 0, cmd_exe, MAX_PATH) == 0) {
+        _snwprintf(cmdline, MAX_PATH + 15, L"\"%s\" /K", cmd_exe);
+        cmdline[MAX_PATH + 15] = L'\0';
+    } else {
+        wcscpy(cmdline, L"cmd.exe /K");
+    }
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -1980,20 +1999,24 @@ static void launch_powershell_in_dir(const GuiState *g, const char *full_dir) {
 
 static void launch_notepad_on_file(const char *full_path) {
     if (!full_path || !full_path[0]) return;
-    char cmd_u[MAX_PATH * 2 + 32];
-    snprintf(cmd_u, sizeof(cmd_u), "notepad.exe \"%s\"", full_path);
-    wchar_t *wcmd = nt_utf8_to_utf16(cmd_u);
-    if (wcmd) {
+    wchar_t np_exe[MAX_PATH];
+    const wchar_t *np = (nt_sec_resolve_system_exe(L"notepad.exe", 0, np_exe, MAX_PATH) == 0)
+                            ? np_exe : L"notepad.exe";
+    wchar_t *wfp = nt_utf8_to_utf16(full_path);
+    if (wfp) {
+        wchar_t cmd_w[MAX_PATH * 3 + 32];
+        _snwprintf(cmd_w, MAX_PATH * 3 + 31, L"\"%s\" \"%s\"", np, wfp);
+        cmd_w[MAX_PATH * 3 + 31] = L'\0';
+        free(wfp);
         STARTUPINFOW si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof(si));
         si.cb = sizeof(si);
         memset(&pi, 0, sizeof(pi));
-        if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        if (CreateProcessW(NULL, cmd_w, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
-        free(wcmd);
     }
 }
 
@@ -2073,7 +2096,10 @@ static void on_ws_tree_rclick(GuiState *g) {
         else snprintf(arg_u, sizeof(arg_u), "\"%s\"", full);
         wchar_t *warg = nt_utf8_to_utf16(arg_u);
         if (warg) {
-            ShellExecuteW(g->hwnd, L"open", L"explorer.exe", warg, NULL, SW_SHOWNORMAL);
+            wchar_t exp_exe[MAX_PATH];
+            const wchar_t *exe = (nt_sec_resolve_system_exe(L"explorer.exe", 1, exp_exe, MAX_PATH) == 0)
+                                     ? exp_exe : L"explorer.exe";
+            ShellExecuteW(g->hwnd, L"open", exe, warg, NULL, SW_SHOWNORMAL);
             free(warg);
         }
     } else if (cmd == 2) {
@@ -2640,10 +2666,16 @@ static void settings_apply_to_cfg(SettingsState *ss) {
 
     if (bu) { snprintf(ss->cfg->base_url, sizeof(ss->cfg->base_url), "%s", bu); free(bu); }
     if (ak) {
-        if (ak[0] != '\0' || strcmp(ak, ss->cfg->api_key) != 0) {
-            ss->cfg->api_key_from_env = 0;
+        if (ss->cfg->api_key_from_env) {
+            /* Only overwrite env-supplied key if the user explicitly typed a new value. */
+            if (ak[0] != '\0') {
+                ss->cfg->api_key_from_env = 0;
+                snprintf(ss->cfg->api_key, sizeof(ss->cfg->api_key), "%s", ak);
+            }
+        } else {
+            snprintf(ss->cfg->api_key, sizeof(ss->cfg->api_key), "%s", ak);
         }
-        snprintf(ss->cfg->api_key, sizeof(ss->cfg->api_key), "%s", ak);
+        nt_sec_zero(ak, strlen(ak));
         free(ak);
     }
     if (md) { snprintf(ss->cfg->model, sizeof(ss->cfg->model), "%s", md); free(md); }
@@ -2725,6 +2757,9 @@ static void settings_apply_to_cfg(SettingsState *ss) {
     }
     if (ss->h_inline_img) {
         ss->cfg->show_inline_images = (SendMessageW(ss->h_inline_img, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
+    if (ss->h_enc_sess) {
+        ss->cfg->encrypt_sessions = (SendMessageW(ss->h_enc_sess, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     }
 }
 
@@ -2881,7 +2916,8 @@ static void show_settings_dialog(GuiState *g) {
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
                                    fx, y, fw - 60, 22, p0, (HMENU)(intptr_t)ID_SET_API_KEY, g->hinst, NULL);
     SendMessageW(ss.h_api_key, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
-    set_window_utf8(ss.h_api_key, g->cfg->api_key);
+    /* Do not populate env-supplied API key into the edit box (prevents accidental disk save). */
+    set_window_utf8(ss.h_api_key, g->cfg->api_key_from_env ? "" : g->cfg->api_key);
     ss.h_show_key = CreateWindowExW(0, L"BUTTON", L"Show",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                                     fx + fw - 52, y + 2, 52, 18, p0, (HMENU)(intptr_t)ID_SET_SHOW_KEY, g->hinst, NULL);
@@ -3059,9 +3095,16 @@ static void show_settings_dialog(GuiState *g) {
     ss.h_inline_img = CreateWindowExW(0, L"BUTTON",
                                       L"Show inline image thumbnails in transcript (max 10/session)",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                      16, 62, pw - 36, 20, p2, (HMENU)(intptr_t)ID_SET_INLINE_IMG, g->hinst, NULL);
+                                      16, 58, pw - 36, 20, p2, (HMENU)(intptr_t)ID_SET_INLINE_IMG, g->hinst, NULL);
     SendMessageW(ss.h_inline_img, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_inline_img, BM_SETCHECK, g->cfg->show_inline_images ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_enc_sess = CreateWindowExW(0, L"BUTTON",
+                                    L"Encrypt session history in SQLite (DPAPI, user-bound)",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                    16, 80, pw - 36, 20, p2, (HMENU)(intptr_t)ID_SET_ENC_SESS, g->hinst, NULL);
+    SendMessageW(ss.h_enc_sess, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_enc_sess, BM_SETCHECK, g->cfg->encrypt_sessions ? BST_CHECKED : BST_UNCHECKED, 0);
 
     HWND hg4 = CreateWindowExW(0, L"BUTTON", L"Configuration Files (Read-Only)",
                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
@@ -3167,6 +3210,12 @@ static void show_settings_dialog(GuiState *g) {
         if (g->cfg->ui_theme != prev_theme || g->cfg->show_inline_images != prev_inline) {
             apply_transcript_theme(g);
         }
+        if (g->session) {
+            NtStore *st = nt_session_store(g->session);
+            if (st) nt_store_set_encrypt(st, g->cfg->encrypt_sessions);
+            NtBgTaskMgr *bm = nt_session_bg_mgr(g->session);
+            if (bm) nt_bg_mgr_set_redact_config(bm, g->cfg);
+        }
         sync_mode_ui(g);
     }
 }
@@ -3216,6 +3265,44 @@ static void sessions_pick_selected(SessionsDlgState *ss) {
     ss->done = 1;
 }
 
+static void sessions_populate_list(SessionsDlgState *ss) {
+    SendMessageW(ss->h_list, LVM_DELETEALLITEMS, 0, 0);
+    free(ss->items);
+    ss->items = NULL;
+    ss->count = 0;
+    NtStore *store = ss->g && ss->g->session ? nt_session_store(ss->g->session) : NULL;
+    if (!store) return;
+    nt_store_list_sessions(store, &ss->items, &ss->count, 50);
+    for (size_t i = 0; i < ss->count; ++i) {
+        time_t t = (time_t)ss->items[i].created_at;
+        struct tm *tmv = localtime(&t);
+        char dt[32] = "unknown";
+        if (tmv) strftime(dt, sizeof(dt), "%Y-%m-%d %H:%M", tmv);
+        wchar_t *wdt = nt_utf8_to_utf16(dt);
+        LVITEMW lvi;
+        memset(&lvi, 0, sizeof(lvi));
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = (int)i;
+        lvi.pszText = wdt ? wdt : L"";
+        SendMessageW(ss->h_list, LVM_INSERTITEMW, 0, (LPARAM)&lvi);
+        free(wdt);
+
+        char mbuf[24];
+        snprintf(mbuf, sizeof(mbuf), "%d", ss->items[i].message_count);
+        lv_set_subitem_utf8(ss->h_list, (int)i, 1, mbuf);
+        lv_set_subitem_utf8(ss->h_list, (int)i, 2, ss->items[i].model);
+        lv_set_subitem_utf8(ss->h_list, (int)i, 3,
+                            ss->items[i].preview[0] ? ss->items[i].preview : "(empty)");
+    }
+    if (ss->count > 0) {
+        LVITEMW sel;
+        memset(&sel, 0, sizeof(sel));
+        sel.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        sel.state = LVIS_SELECTED | LVIS_FOCUSED;
+        SendMessageW(ss->h_list, LVM_SETITEMSTATE, 0, (LPARAM)&sel);
+    }
+}
+
 static LRESULT CALLBACK sessions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     SessionsDlgState *ss = (SessionsDlgState *)(intptr_t)GetWindowLongW(hwnd, GWL_USERDATA);
     switch (msg) {
@@ -3243,6 +3330,32 @@ static LRESULT CALLBACK sessions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (id == ID_SESS_NEW) {
                 ss->action = 2;
                 ss->done = 1;
+                return 0;
+            }
+            if (id == ID_SESS_DELETE) {
+                int idx = lv_get_selected_index(ss->h_list);
+                NtStore *store = ss->g && ss->g->session ? nt_session_store(ss->g->session) : NULL;
+                if (!store || idx < 0 || (size_t)idx >= ss->count) return 0;
+                const char *active_id = nt_session_id(ss->g->session);
+                if (active_id && strcmp(ss->items[idx].id, active_id) == 0) {
+                    MessageBoxW(hwnd, L"Cannot delete the currently active session.", L"NTcode Sessions", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                if (MessageBoxW(hwnd, L"Delete selected session and GC orphaned backup blobs?",
+                                L"Delete Session", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    nt_store_delete_session(store, ss->items[idx].id);
+                    sessions_populate_list(ss);
+                }
+                return 0;
+            }
+            if (id == ID_SESS_PURGE) {
+                NtStore *store = ss->g && ss->g->session ? nt_session_store(ss->g->session) : NULL;
+                if (!store) return 0;
+                if (MessageBoxW(hwnd, L"Delete ALL other sessions, GC orphan blobs, and VACUUM the database?",
+                                L"Purge Sessions", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    nt_store_purge_sessions(store, nt_session_id(ss->g->session));
+                    sessions_populate_list(ss);
+                }
                 return 0;
             }
             if (id == ID_SESS_CLOSE || id == IDCANCEL) {
@@ -3336,15 +3449,23 @@ static void show_sessions_dialog(GuiState *g) {
 
     HWND hb_res = CreateWindowExW(0, L"BUTTON", L"&Resume Session",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                  12, 300, 120, 26, dlg, (HMENU)(intptr_t)ID_SESS_RESUME, g->hinst, NULL);
-    HWND hb_new = CreateWindowExW(0, L"BUTTON", L"&New Session",
+                                  12, 300, 114, 26, dlg, (HMENU)(intptr_t)ID_SESS_RESUME, g->hinst, NULL);
+    HWND hb_new = CreateWindowExW(0, L"BUTTON", L"&New",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                  140, 300, 108, 26, dlg, (HMENU)(intptr_t)ID_SESS_NEW, g->hinst, NULL);
+                                  132, 300, 68, 26, dlg, (HMENU)(intptr_t)ID_SESS_NEW, g->hinst, NULL);
+    HWND hb_del = CreateWindowExW(0, L"BUTTON", L"&Delete",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  206, 300, 72, 26, dlg, (HMENU)(intptr_t)ID_SESS_DELETE, g->hinst, NULL);
+    HWND hb_prg = CreateWindowExW(0, L"BUTTON", L"&Purge Others",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  284, 300, 102, 26, dlg, (HMENU)(intptr_t)ID_SESS_PURGE, g->hinst, NULL);
     HWND hb_cls = CreateWindowExW(0, L"BUTTON", L"&Close",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                   468, 300, 80, 26, dlg, (HMENU)(intptr_t)ID_SESS_CLOSE, g->hinst, NULL);
     SendMessageW(hb_res, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(hb_new, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_del, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(hb_prg, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(hb_cls, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     if (ss.count == 0) EnableWindow(hb_res, FALSE);
 
@@ -3780,9 +3901,12 @@ static void launch_notepad_file(GuiState *g, const char *path) {
     if (!g || !path || !path[0]) return;
     wchar_t *wp = nt_utf8_to_utf16(path);
     if (!wp) return;
-    wchar_t cmd[900];
-    _snwprintf(cmd, 899, L"notepad.exe \"%s\"", wp);
-    cmd[899] = L'\0';
+    wchar_t np_exe[MAX_PATH];
+    const wchar_t *np = (nt_sec_resolve_system_exe(L"notepad.exe", 0, np_exe, MAX_PATH) == 0)
+                            ? np_exe : L"notepad.exe";
+    wchar_t cmd[1200];
+    _snwprintf(cmd, 1199, L"\"%s\" \"%s\"", np, wp);
+    cmd[1199] = L'\0';
     free(wp);
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -4888,13 +5012,27 @@ static void save_transcript(GuiState *g) {
         return;
     }
     DWORD written = 0;
+    BOOL wok = TRUE;
+    NtStrBuf redacted;
+    nt_sb_init(&redacted);
+    const char *out_ptr = "";
+    DWORD out_len = 0;
     if (g->transcript_log.data && g->transcript_log.len > 0) {
-        WriteFile(h, g->transcript_log.data, (DWORD)g->transcript_log.len, &written, NULL);
+        nt_sec_redact_for_config(g->cfg, g->transcript_log.data, &redacted);
+        out_ptr = (redacted.data && redacted.len > 0) ? redacted.data : g->transcript_log.data;
+        out_len = (DWORD)((redacted.data && redacted.len > 0) ? redacted.len : g->transcript_log.len);
+        wok = WriteFile(h, out_ptr, out_len, &written, NULL);
     }
+    nt_sb_free(&redacted);
     CloseHandle(h);
+    nt_sec_restrict_file_acl(path);
 
+    if (!wok || written != out_len) {
+        append_transcript_line(g, NT_COL_RED, "[ERROR] failed to write full transcript file.");
+        return;
+    }
     char msg[192];
-    snprintf(msg, sizeof(msg), "Saved transcript to %s (%lu bytes)", path, (unsigned long)written);
+    snprintf(msg, sizeof(msg), "Saved redacted transcript to %s (%lu bytes)", path, (unsigned long)written);
     append_transcript_line(g, NT_COL_GREEN, msg);
 }
 
@@ -4921,9 +5059,12 @@ static void open_config_in_notepad(GuiState *g) {
         char err[256] = {0};
         nt_config_write_starter(path, err, sizeof(err));
     }
-    wchar_t cmd[640];
-    _snwprintf(cmd, 639, L"notepad.exe \"%s\"", wp);
-    cmd[639] = L'\0';
+    wchar_t np_exe[MAX_PATH];
+    const wchar_t *np = (nt_sec_resolve_system_exe(L"notepad.exe", 0, np_exe, MAX_PATH) == 0)
+                            ? np_exe : L"notepad.exe";
+    wchar_t cmd[960];
+    _snwprintf(cmd, 959, L"\"%s\" \"%s\"", np, wp);
+    cmd[959] = L'\0';
     free(wp);
 
     STARTUPINFOW si;
@@ -5208,7 +5349,17 @@ static LRESULT CALLBACK logview_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                     if (!lv->is_subagent && lv->log_path[0]) {
                         wchar_t *wp_path = nt_utf8_to_utf16(lv->log_path);
                         if (wp_path) {
-                            ShellExecuteW(hwnd, L"open", L"notepad.exe", wp_path, NULL, SW_SHOWNORMAL);
+                            wchar_t np_exe[MAX_PATH];
+                            const wchar_t *np = (nt_sec_resolve_system_exe(L"notepad.exe", 0, np_exe, MAX_PATH) == 0)
+                                                    ? np_exe : L"notepad.exe";
+                            size_t qlen = wcslen(wp_path) + 4;
+                            wchar_t *wq = (wchar_t *)malloc(qlen * sizeof(wchar_t));
+                            if (wq) {
+                                _snwprintf(wq, qlen - 1, L"\"%s\"", wp_path);
+                                wq[qlen - 1] = L'\0';
+                                ShellExecuteW(hwnd, L"open", np, wq, NULL, SW_SHOWNORMAL);
+                                free(wq);
+                            }
                             free(wp_path);
                         }
                     }
@@ -5481,7 +5632,17 @@ static void on_activity_rclick(GuiState *g, int is_subagent) {
     } else if (cmd == IDM_ACT_NOTEPAD && !is_subagent && log_path[0]) {
         wchar_t *wp = nt_utf8_to_utf16(log_path);
         if (wp) {
-            ShellExecuteW(g->hwnd, L"open", L"notepad.exe", wp, NULL, SW_SHOWNORMAL);
+            wchar_t np_exe[MAX_PATH];
+            const wchar_t *np = (nt_sec_resolve_system_exe(L"notepad.exe", 0, np_exe, MAX_PATH) == 0)
+                                    ? np_exe : L"notepad.exe";
+            size_t qlen = wcslen(wp) + 4;
+            wchar_t *wq = (wchar_t *)malloc(qlen * sizeof(wchar_t));
+            if (wq) {
+                _snwprintf(wq, qlen - 1, L"\"%s\"", wp);
+                wq[qlen - 1] = L'\0';
+                ShellExecuteW(g->hwnd, L"open", np, wq, NULL, SW_SHOWNORMAL);
+                free(wq);
+            }
             free(wp);
         }
     } else if (cmd == IDM_ACT_CLEAR_DONE) {
@@ -6878,7 +7039,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     g.appr_reply = NT_REPLY_NO;
     g.right_w = 220;
 
-    g.h_riched = LoadLibraryW(L"riched20.dll");
+    g.h_riched = nt_sec_load_system_dll(L"riched20.dll");
     g.use_riched = g.h_riched ? 1 : 0;
 
     g.font_ui = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -7249,10 +7410,15 @@ static void wiz_apply_fields(WizState *ws) {
     char *ef = get_window_utf8(ws->h_effort);
     if (bu) { snprintf(ws->cfg->base_url, sizeof(ws->cfg->base_url), "%s", bu); free(bu); }
     if (ak) {
-        if (ak[0] != '\0' || strcmp(ak, ws->cfg->api_key) != 0) {
-            ws->cfg->api_key_from_env = 0;
+        if (ws->cfg->api_key_from_env) {
+            if (ak[0] != '\0') {
+                ws->cfg->api_key_from_env = 0;
+                snprintf(ws->cfg->api_key, sizeof(ws->cfg->api_key), "%s", ak);
+            }
+        } else {
+            snprintf(ws->cfg->api_key, sizeof(ws->cfg->api_key), "%s", ak);
         }
-        snprintf(ws->cfg->api_key, sizeof(ws->cfg->api_key), "%s", ak);
+        nt_sec_zero(ak, strlen(ak));
         free(ak);
     }
     if (md) { snprintf(ws->cfg->model, sizeof(ws->cfg->model), "%s", md); free(md); }
@@ -7632,12 +7798,15 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
     ws.p1[2] = CreateWindowExW(0, L"STATIC", L"API Key:", WS_CHILD, 24, y + 3, 96, 18, hwnd, NULL, hinst, NULL);
     ws.h_api_key = ws.p1[3] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, 126, y, 290, 22, hwnd, NULL, hinst, NULL);
-    set_window_utf8(ws.h_api_key, cfg->api_key);
+    set_window_utf8(ws.h_api_key, cfg->api_key_from_env ? "" : cfg->api_key);
     ws.h_show_key = ws.p1[4] = CreateWindowExW(0, L"BUTTON", L"Show",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 424, y + 2, 56, 18, hwnd, (HMENU)(intptr_t)ID_WIZ_SHOW_KEY, hinst, NULL);
     y += 24;
 
-    ws.p1[5] = CreateWindowExW(0, L"STATIC", L"Leave blank for local endpoints (e.g. Ollama / llama.cpp).",
+    ws.p1[5] = CreateWindowExW(0, L"STATIC",
+        cfg->api_key_from_env
+            ? L"API key loaded from environment (leave blank to keep env var)."
+            : L"Leave blank for local endpoints (e.g. Ollama / llama.cpp).",
         WS_CHILD, 126, y, 354, 16, hwnd, NULL, hinst, NULL);
     y += 24;
 

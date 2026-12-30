@@ -7,40 +7,40 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.8.1 Help</div>
+  <div class="banner-kicker">NTcode 1.9.0 Help</div>
   <h1>GUI Tour, Themes &amp; Image Viewer</h1>
 </div>
 <div class="content">
   <h2>Main Window Layout</h2>
   <ul>
-    <li><b>Left Sidebar (Top) &mdash; Workspace Tree:</b> Browse project files and click <b>Open...</b> to switch workspaces. Right-click files/folders for <b>View Image</b> (for images), <b>Reveal in Explorer</b>, <b>Open in &rarr; Notepad / cmd / PowerShell</b>, and <b>Insert Path in Prompt</b>. Double-click an image to view it, or a text file to insert its path.</li>
+    <li><b>Left Sidebar (Top) &mdash; Workspace Tree:</b> Browse project files and click <b>Open...</b> to switch workspaces. Right-click files/folders for <b>View Image</b> (for images), <b>Reveal in Explorer</b>, <b>Open in &gt; Notepad / cmd / PowerShell</b>, and <b>Insert Path in Prompt</b>. Double-click an image to view it, or a text file to insert its path.</li>
     <li><b>Left Sidebar (Bottom) &mdash; Capabilities Tree:</b> Manage <b>Providers &amp; Models</b> (right-click a model for <b>Use for Agent</b>, <b>Use for Sub-agent(s)</b>, or <b>Use for Approval Judge</b>), toggle <b>Tools (24/24)</b>, manage <b>MCP Servers</b>, and toggle/install <b>Skills</b> &amp; built-in playbooks.</li>
     <li><b>Center &mdash; RichEdit20W Transcript:</b> Renders bold, italic, inline code, fenced code blocks, headings, aligned pipe tables, clean titled links (click to copy URL; click local image links to open the Image Viewer; <b>Shift+click</b> copies path), and framed inline image thumbnails.</li>
     <li><b>Right (Collapsible) &mdash; Activity Panel:</b> Press <b>Ctrl+Shift+T</b> (or double-click the status bar) to show/hide live <b>Subagents</b> and <b>Background Tasks</b> with double-click Live Log Viewer.</li>
   </ul>
 
   <h2>Themes &amp; Embedded Symbol Font</h2>
-  <p>Switch themes anytime via <b>View</b> or <b>Settings &rarr; Appearance</b>:</p>
+  <p>Switch themes anytime via <b>View</b> or <b>Settings &gt; Appearance</b>:</p>
   <ul>
     <li><b>Classic Paper (White)</b> &mdash; Crisp daylight Win2K document theme.</li>
     <li><b>CRT Terminal (Phosphor Green)</b> &mdash; Classic dark terminal aesthetic.</li>
     <li><b>CRT Terminal (Amber)</b> &mdash; Warm monochrome amber CRT palette.</li>
   </ul>
-  <p>NTcode embeds <b>DejaVu Sans 2.37</b> purely in memory via <code>AddFontMemResourceEx</code>. Regular text remains in hand-hinted <code>Tahoma</code> / <code>Courier New</code>, while missing BMP Unicode symbols (<code>&rarr; &larr; &harr; &rArr; &#10003; &#10007; &#9888; &#9744; &#9745; &#9733; &ne; &le; &ge; &approx;</code>, box drawing) render cleanly as real vector glyphs. Non-BMP emojis display as concise tags (<code>[search]</code>, <code>[dir]</code>, <code>[tool]</code>, <code>[*]</code>) without altering saved transcript text.</p>
+  <p>NTcode embeds <b>DejaVu Sans 2.37</b> purely in memory via <code>AddFontMemResourceEx</code>. Regular text remains in hand-hinted <code>Tahoma</code> / <code>Courier New</code>, while missing BMP Unicode symbols (arrows, checkmarks, warning/star icons, math operators (~=, !=, &lt;=, &gt;=), and box drawing) render cleanly as real vector glyphs inside NTcode. Non-BMP emojis display as concise tags (<code>[search]</code>, <code>[dir]</code>, <code>[tool]</code>, <code>[*]</code>) without altering saved transcript text.</p>
 
   <h2>Built-in Native Image Viewer &amp; Inline Thumbnails</h2>
   <p>Stock Windows 2000 SP4 lacks GDI+ and PNG viewing. NTcode includes a fast, zero-DLL <b>PNG / BMP / JPEG</b> viewer powered by <code>stb_image.h</code>:</p>
   <ul>
     <li><b>Entry points:</b> Click <code>[View &lt;file&gt;]</code> on any <code>screen_capture</code> or image <code>fs_read</code> line, click an inline thumbnail or local image link, or double-click / right-click <b>View Image</b> in the Workspace tree.</li>
     <li><b>Viewer controls:</b> <b>Fit</b> (<code>0</code>), <b>1:1</b> (<code>1</code>), Zoom (<code>+</code>/<code>-</code>/wheel, 25%&ndash;400%), drag-panning &amp; scrollbars, double-click canvas to toggle Fit/1:1, <b>Copy (<code>CF_DIB</code>)</b> (<code>Ctrl+C</code>), <b>Save BMP...</b>, <b>Reveal</b>, <b>Reload (<code>F5</code>)</b>, and <code>Esc</code> to close.</li>
-    <li><b>Inline thumbnails:</b> Rendered directly in the transcript (max <code>320&times;200</code>, capped at 10 per session to stay light on Win2K RAM). Toggle via <b>View &rarr; Show Inline Image Thumbnails</b> or <b>Settings &rarr; Appearance</b>.</li>
+    <li><b>Inline thumbnails:</b> Rendered directly in the transcript (max <code>320&times;200</code>, capped at 10 per session to stay light on Win2K RAM). Toggle via <b>View &gt; Show Inline Image Thumbnails</b> or <b>Settings &gt; Appearance</b>.</li>
   </ul>
 
   <h2>Find, Drag-and-Drop &amp; Sessions</h2>
   <ul>
     <li><b>Find in Transcript:</b> <code>Ctrl+F</code> opens a modeless Find dialog; <code>F3</code> jumps to the next match.</li>
     <li><b>Drag-and-Drop:</b> Drag any file from Explorer into the prompt box to insert its path cleanly.</li>
-    <li><b>Sessions / Resume:</b> <b>File &rarr; Sessions / Resume...</b> (or <code>--resume</code>) reopens past conversations; blank 0-message sessions are reused automatically.</li>
+    <li><b>Sessions / Resume:</b> <b>File &gt; Sessions / Resume...</b> (or <code>--resume</code>) reopens past conversations; blank 0-message sessions are reused automatically.</li>
   </ul>
 
   <div class="footer">See also: <a href="getting-started.htm">Getting Started</a> &bull; <a href="tools.htm">24 Built-in Tools</a></div>

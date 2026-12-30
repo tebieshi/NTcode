@@ -6,6 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include "platform/utf.h"
+#endif
+
 #include "yyjson.h"
 
 static void set_reason(char *out, size_t len, const char *msg) {
@@ -13,87 +18,328 @@ static void set_reason(char *out, size_t len, const char *msg) {
     snprintf(out, len, "%s", msg ? msg : "");
 }
 
-static void normalize_lower_slashes(const char *src, char *dst, size_t dst_sz) {
-    size_t i = 0;
-    for (; src && src[i] && i + 1 < dst_sz; ++i) {
-        char c = src[i];
-        if (c == '/') c = '\\';
-        dst[i] = (char)tolower((unsigned char)c);
+/* Normalize slashes, collapse repeated slashes and '.' segments, lowercase. Caller frees via nt_sb_free. */
+static void normalize_path_dyn(const char *src, NtStrBuf *out) {
+    nt_sb_init(out);
+    if (!src || !*src) return;
+
+    char *canon = NULL;
+#ifdef _WIN32
+    wchar_t *wsrc = nt_utf8_to_utf16(src);
+    if (wsrc) {
+        DWORD need = GetFullPathNameW(wsrc, 0, NULL, NULL);
+        if (need > 0 && need < 32768u) {
+            wchar_t *wfull = (wchar_t *)malloc((need + 2u) * sizeof(wchar_t));
+            if (wfull) {
+                DWORD got = GetFullPathNameW(wsrc, need + 1u, wfull, NULL);
+                if (got > 0 && got < need + 1u) {
+                    canon = nt_utf16_to_utf8(wfull);
+                }
+                free(wfull);
+            }
+        }
+        free(wsrc);
     }
-    dst[i] = '\0';
+#endif
+    const char *p = canon ? canon : src;
+    int prev_slash = 0;
+    for (size_t i = 0; p[i]; ++i) {
+        char c = p[i];
+        if (c == '/') c = '\\';
+        if (c == '\\') {
+            /* Keep leading double-backslash for UNC/device detection. */
+            if (i == 1 && prev_slash) {
+                nt_sb_append_char(out, '\\');
+                continue;
+            }
+            if (prev_slash) continue;
+            /* Collapse "\.\" segment. */
+            if (p[i + 1] == '.' && (p[i + 2] == '\\' || p[i + 2] == '/' || p[i + 2] == '\0')) {
+                ++i;
+                continue;
+            }
+            prev_slash = 1;
+            nt_sb_append_char(out, '\\');
+        } else {
+            prev_slash = 0;
+            nt_sb_append_char(out, (char)tolower((unsigned char)c));
+        }
+    }
+    free(canon);
+}
+
+static int is_dos_device_name(const char *base) {
+    if (!base || !*base) return 0;
+    /* Strip trailing dots/spaces and extension. */
+    char stem[16];
+    size_t n = 0;
+    for (const char *p = base; *p && *p != '.' && *p != ':' && n + 1 < sizeof(stem); ++p) {
+        stem[n++] = (char)tolower((unsigned char)*p);
+    }
+    while (n > 0 && stem[n - 1] == ' ') --n;
+    stem[n] = '\0';
+    if (strcmp(stem, "con") == 0 || strcmp(stem, "prn") == 0 ||
+        strcmp(stem, "aux") == 0 || strcmp(stem, "nul") == 0) {
+        return 1;
+    }
+    if ((strncmp(stem, "com", 3) == 0 || strncmp(stem, "lpt", 3) == 0) &&
+        stem[3] >= '1' && stem[3] <= '9' && stem[4] == '\0') {
+        return 1;
+    }
+    return 0;
+}
+
+static int has_unsafe_path_syntax(const char *path) {
+    if (!path || !*path) return 0;
+    /* Reject UNC, device, or extended-length prefixes. */
+    if ((path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/')) {
+        return 1;
+    }
+    /* Reject NTFS Alternate Data Streams (':' anywhere after drive letter). */
+    size_t start = (isalpha((unsigned char)path[0]) && path[1] == ':') ? 2u : 0u;
+    if (strchr(path + start, ':') != NULL) return 1;
+    /* Check each segment for reserved DOS device names. */
+    const char *p = path + start;
+    while (*p) {
+        while (*p == '\\' || *p == '/') ++p;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '\\' && *p != '/') ++p;
+        size_t slen = (size_t)(p - seg);
+        if (slen > 0 && slen < 64u) {
+            char buf[64];
+            memcpy(buf, seg, slen);
+            buf[slen] = '\0';
+            if (is_dos_device_name(buf)) return 1;
+        }
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+static int path_has_reparse_point(const char *path) {
+    if (!path || !*path) return 0;
+    wchar_t *wpath = nt_utf8_to_utf16(path);
+    if (!wpath) return 0;
+    size_t len = wcslen(wpath);
+    int found = 0;
+    /* Walk existing path prefixes to catch junctions/symlinks anywhere along the chain. */
+    for (size_t i = 0; i < len; ++i) {
+        if (wpath[i] == L'\\' || wpath[i] == L'/') {
+            if (i <= 2 && wpath[1] == L':') continue;
+            if (i == 0) continue;
+            wchar_t saved = wpath[i];
+            wpath[i] = L'\0';
+            DWORD attr = GetFileAttributesW(wpath);
+            wpath[i] = saved;
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        DWORD attr = GetFileAttributesW(wpath);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            found = 1;
+        }
+    }
+    free(wpath);
+    return found;
+}
+#endif
+
+static int ends_with_ci(const char *s, size_t n, const char *suf) {
+    size_t sl = strlen(suf);
+    return (n >= sl && strcmp(s + n - sl, suf) == 0) ? 1 : 0;
 }
 
 static int is_danger_path(const char *path, const char *cwd) {
     if (!path || !*path) return 0;
-    char resolved[512];
+    if (has_unsafe_path_syntax(path)) return 1;
+
+    NtStrBuf full;
+    nt_sb_init(&full);
     int has_drive = (isalpha((unsigned char)path[0]) && path[1] == ':');
     int is_abs = has_drive || path[0] == '\\' || path[0] == '/';
-    const char *target = path;
     if (!is_abs && cwd && *cwd) {
-        snprintf(resolved, sizeof(resolved), "%s\\%s", cwd, path);
-        target = resolved;
+        nt_sb_appendf(&full, "%s\\%s", cwd, path);
+    } else {
+        nt_sb_append_str(&full, path);
     }
-    char norm[512];
-    normalize_lower_slashes(target, norm, sizeof(norm));
-    if (strstr(norm, "\\winnt\\") || strstr(norm, "\\windows\\system32\\") ||
-        strstr(norm, "\\windows\\syswow64\\") || strstr(norm, "\\program files\\") ||
-        strstr(norm, "\\program files (x86)\\") || strstr(norm, "boot.ini")) {
-        return 1;
+
+    NtStrBuf norm_sb;
+    normalize_path_dyn(full.data ? full.data : path, &norm_sb);
+    nt_sb_free(&full);
+    const char *norm = norm_sb.data ? norm_sb.data : "";
+    size_t n = norm_sb.len;
+
+    int danger = 0;
+    if (strstr(norm, "\\windows\\") || strstr(norm, "\\winnt\\") ||
+        strstr(norm, "\\window~") || strstr(norm, "\\progra~") ||
+        strstr(norm, "\\program files\\") || strstr(norm, "\\program files (x86)\\") ||
+        strstr(norm, "\\startup\\") || strstr(norm, "boot.ini") ||
+        strstr(norm, "\\.ntcode\\") || strstr(norm, "\\ntcode.json") ||
+        strstr(norm, "\\.git\\hooks\\")) {
+        danger = 1;
     }
-    size_t n = strlen(norm);
-    if ((n >= 6 && strcmp(norm + n - 6, "\\winnt") == 0) ||
-        (n >= 17 && strcmp(norm + n - 17, "\\windows\\system32") == 0) ||
-        (n >= 17 && strcmp(norm + n - 17, "\\windows\\syswow64") == 0) ||
-        (n >= 14 && strcmp(norm + n - 14, "\\program files") == 0) ||
-        (n >= 20 && strcmp(norm + n - 20, "\\program files (x86)") == 0)) {
-        return 1;
+    if (!danger && (
+        ends_with_ci(norm, n, "\\windows") ||
+        ends_with_ci(norm, n, "\\winnt") ||
+        ends_with_ci(norm, n, "\\program files") ||
+        ends_with_ci(norm, n, "\\program files (x86)") ||
+        ends_with_ci(norm, n, "\\startup") ||
+        ends_with_ci(norm, n, "\\.ntcode") ||
+        ends_with_ci(norm, n, "\\ntcode.json") ||
+        ends_with_ci(norm, n, "\\.git\\hooks"))) {
+        danger = 1;
     }
-    return 0;
+    nt_sb_free(&norm_sb);
+    return danger;
+}
+
+static int is_sensitive_read_path(const char *path, const char *cwd) {
+    if (!path || !*path) return 0;
+    if (has_unsafe_path_syntax(path)) return 1;
+    NtStrBuf norm_sb;
+    normalize_path_dyn(path, &norm_sb);
+    const char *norm = norm_sb.data ? norm_sb.data : "";
+    size_t n = norm_sb.len;
+    int sens = 0;
+    /* Flag reading global config.json outside cwd. */
+    if (ends_with_ci(norm, n, "\\ntcode\\config.json") ||
+        ends_with_ci(norm, n, "\\ntcode\\ntcode.json")) {
+        sens = 1;
+        if (cwd && *cwd) {
+            NtStrBuf nc;
+            normalize_path_dyn(cwd, &nc);
+            if (nc.data && nc.len > 0 && strncmp(norm, nc.data, nc.len) == 0 &&
+                (norm[nc.len] == '\\' || norm[nc.len] == '\0')) {
+                sens = 0;
+            }
+            nt_sb_free(&nc);
+        }
+    }
+    nt_sb_free(&norm_sb);
+    return sens;
 }
 
 static int is_path_inside_cwd(const char *path, const char *cwd) {
     if (!path || !*path) return 0;
-    /* Reject parent traversals conservatively. */
+    if (has_unsafe_path_syntax(path)) return 0;
     if (strstr(path, "..")) return 0;
-    /* Relative paths without drive letter or leading slash stay in cwd. */
+
     int has_drive = (isalpha((unsigned char)path[0]) && path[1] == ':');
     int is_abs = has_drive || path[0] == '\\' || path[0] == '/';
-    if (!is_abs) return 1;
-    if (!cwd || !*cwd) return 0;
-
-    char np[512], nc[512];
-    normalize_lower_slashes(path, np, sizeof(np));
-    normalize_lower_slashes(cwd, nc, sizeof(nc));
-    size_t cl = strlen(nc);
-    while (cl > 0 && nc[cl - 1] == '\\') nc[--cl] = '\0';
-    if (cl == 0) return 0;
-    if (strncmp(np, nc, cl) == 0 && (np[cl] == '\0' || np[cl] == '\\')) {
+    if (!is_abs) {
+#ifdef _WIN32
+        if (cwd && *cwd) {
+            NtStrBuf joined;
+            nt_sb_init(&joined);
+            nt_sb_appendf(&joined, "%s\\%s", cwd, path);
+            int rep = path_has_reparse_point(joined.data ? joined.data : path);
+            nt_sb_free(&joined);
+            if (rep) return 0;
+        }
+#endif
         return 1;
     }
-    return 0;
+    if (!cwd || !*cwd) return 0;
+
+#ifdef _WIN32
+    if (path_has_reparse_point(path)) return 0;
+#endif
+
+    NtStrBuf np_sb, nc_sb;
+    normalize_path_dyn(path, &np_sb);
+    normalize_path_dyn(cwd, &nc_sb);
+    const char *np = np_sb.data ? np_sb.data : "";
+    const char *nc = nc_sb.data ? nc_sb.data : "";
+    size_t cl = nc_sb.len;
+    while (cl > 0 && nc[cl - 1] == '\\') --cl;
+    int inside = (cl > 0 && strncmp(np, nc, cl) == 0 && (np[cl] == '\0' || np[cl] == '\\')) ? 1 : 0;
+    nt_sb_free(&np_sb);
+    nt_sb_free(&nc_sb);
+    return inside;
 }
 
 static int is_danger_command(const char *cmd) {
     if (!cmd) return 0;
-    char low[1024];
-    size_t i = 0;
-    for (; cmd[i] && i + 1 < sizeof(low); ++i) {
-        low[i] = (char)tolower((unsigned char)cmd[i]);
+    NtStrBuf low_sb;
+    nt_sb_init(&low_sb);
+    for (size_t i = 0; cmd[i]; ++i) {
+        if (cmd[i] == '^') continue; /* Strip cmd.exe caret escapes before matching */
+        nt_sb_append_char(&low_sb, (char)tolower((unsigned char)cmd[i]));
     }
-    low[i] = '\0';
+    const char *low = low_sb.data ? low_sb.data : "";
 
     static const char *const DANGER[] = {
-        "format ", "del /s", "erase /s", "rmdir /s", "rd /s",
-        "reg delete", "shutdown", "net user", "bcdedit", "diskpart",
-        "rm -rf", NULL
+        "format ", "format.com", "del /s", "del /q", "erase /s", "erase /q",
+        "rmdir /s", "rd /s", "reg delete", "reg.exe delete", "reg add", "reg.exe add",
+        "shutdown", "net user", "net localgroup", "bcdedit", "diskpart", "rm -rf",
+        "sc delete", "sc config", "powershell", "mshta", "rundll32", "certutil",
+        "cscript", "wscript", "takeown", "icacls", "cacls", NULL
     };
+    int danger = 0;
     for (int k = 0; DANGER[k]; ++k) {
-        if (strstr(low, DANGER[k])) return 1;
+        if (strstr(low, DANGER[k])) {
+            danger = 1;
+            break;
+        }
+    }
+    nt_sb_free(&low_sb);
+    return danger;
+}
+
+static int is_danger_reg_key(const char *key) {
+    if (!key || !*key) return 0;
+    NtStrBuf norm_sb;
+    nt_sb_init(&norm_sb);
+    for (size_t i = 0; key[i]; ++i) {
+        char c = key[i];
+        if (c == '/') c = '\\';
+        nt_sb_append_char(&norm_sb, (char)tolower((unsigned char)c));
+    }
+    const char *norm = norm_sb.data ? norm_sb.data : "";
+    static const char *const KEYS[] = {
+        "currentcontrolset", "controlset00", "\\sam", "\\security", "winlogon",
+        "\\currentversion\\run", "\\policies\\explorer\\run",
+        "image file execution options", "appinit_dlls",
+        "\\environment", "hkey_classes_root\\", "hkcr\\", NULL
+    };
+    int danger = 0;
+    for (int k = 0; KEYS[k]; ++k) {
+        if (strstr(norm, KEYS[k])) {
+            danger = 1;
+            break;
+        }
+    }
+    nt_sb_free(&norm_sb);
+    return danger;
+}
+
+#ifdef _WIN32
+static int cwd_shadows_command(const char *cwd, const char *exe_base) {
+    if (!cwd || !*cwd || !exe_base || !*exe_base) return 0;
+    static const char *const EXTS[] = { "", ".exe", ".bat", ".cmd", ".com", NULL };
+    for (int i = 0; EXTS[i]; ++i) {
+        NtStrBuf cand;
+        nt_sb_init(&cand);
+        nt_sb_appendf(&cand, "%s\\%s%s", cwd, exe_base, EXTS[i]);
+        wchar_t *wc = nt_utf8_to_utf16(cand.data ? cand.data : "");
+        nt_sb_free(&cand);
+        if (!wc) continue;
+        DWORD attr = GetFileAttributesW(wc);
+        free(wc);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return 1;
+        }
     }
     return 0;
 }
+#endif
 
-static int is_safe_readonly_command(const char *cmd) {
+static int is_safe_readonly_command(const char *cmd, const char *cwd) {
     if (!cmd) return 0;
     while (*cmd == ' ' || *cmd == '\t') ++cmd;
     if (!*cmd) return 0;
@@ -110,38 +356,60 @@ static int is_safe_readonly_command(const char *cmd) {
         size_t pl = strlen(PREFIXES[k]);
         if (nt_strnicmp(cmd, PREFIXES[k], pl) == 0 &&
             (cmd[pl] == '\0' || cmd[pl] == ' ' || cmd[pl] == '\t')) {
-            if (strncmp(PREFIXES[k], "git ", 4) == 0) {
-                char low[1024];
-                size_t i = 0;
-                for (; cmd[i] && i + 1 < sizeof(low); ++i) {
-                    low[i] = (char)tolower((unsigned char)cmd[i]);
+            NtStrBuf low_sb;
+            nt_sb_init(&low_sb);
+            for (size_t i = 0; cmd[i]; ++i) {
+                nt_sb_append_char(&low_sb, (char)tolower((unsigned char)cmd[i]));
+            }
+            const char *low = low_sb.data ? low_sb.data : "";
+            int safe = 1;
+
+            if (strcmp(PREFIXES[k], "type") == 0 || strcmp(PREFIXES[k], "dir") == 0) {
+                if (strstr(low, "..") || strstr(low, "\\\\")) safe = 0;
+            } else if (strncmp(PREFIXES[k], "git ", 4) == 0) {
+                if (strstr(low, "--output") || strstr(low, "--ext-diff") ||
+                    strstr(low, "--no-index") || strstr(low, "--textconv") ||
+                    strstr(low, "--exec-path") || strstr(low, "--git-dir") ||
+                    strstr(low, "--work-tree")) {
+                    safe = 0;
                 }
-                low[i] = '\0';
-                if (strstr(low, "--output") || strstr(low, "--ext-diff")) return 0;
                 const char *p = low + pl;
-                while (*p) {
+                while (safe && *p) {
                     while (*p == ' ' || *p == '\t') ++p;
                     if (!*p) break;
-                    if (p[0] == '-' && p[1] == 'o' &&
+                    if (p[0] == '-' && (p[1] == 'o' || p[1] == 'c') &&
                         (p[2] == '\0' || p[2] == ' ' || p[2] == '\t' || p[2] == '=')) {
-                        return 0;
+                        safe = 0;
                     }
                     while (*p && *p != ' ' && *p != '\t') ++p;
                 }
+            } else if (strcmp(PREFIXES[k], "rg") == 0) {
+                if (strstr(low, "--pre")) safe = 0;
             } else if (strcmp(PREFIXES[k], "ipconfig") == 0) {
-                char low[1024];
-                size_t i = 0;
-                for (; cmd[i] && i + 1 < sizeof(low); ++i) {
-                    low[i] = (char)tolower((unsigned char)cmd[i]);
-                }
-                low[i] = '\0';
                 if (strstr(low, "/release") || strstr(low, "/renew") ||
                     strstr(low, "/flushdns") || strstr(low, "/registerdns") ||
                     strstr(low, "/setclassid")) {
-                    return 0;
+                    safe = 0;
                 }
             }
-            return 1;
+
+#ifdef _WIN32
+            if (safe && strcmp(PREFIXES[k], "dir") != 0 &&
+                strcmp(PREFIXES[k], "type") != 0 && strcmp(PREFIXES[k], "ver") != 0) {
+                char base[32];
+                size_t bi = 0;
+                while (PREFIXES[k][bi] && PREFIXES[k][bi] != ' ' && bi + 1 < sizeof(base)) {
+                    base[bi] = PREFIXES[k][bi];
+                    ++bi;
+                }
+                base[bi] = '\0';
+                if (cwd_shadows_command(cwd, base)) safe = 0;
+            }
+#else
+            (void)cwd;
+#endif
+            nt_sb_free(&low_sb);
+            return safe;
         }
     }
     return 0;
@@ -158,11 +426,40 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         return NT_DECISION_DENY;
     }
 
-    /* Read-only tools (plus task/subagent inspection & stop) are always allowed. */
+    /* Read-only file tools: guard against UNC/device paths and global config reads. */
     if (strcmp(tool_name, "fs_read") == 0 ||
         strcmp(tool_name, "fs_glob") == 0 ||
-        strcmp(tool_name, "fs_grep") == 0 ||
-        strcmp(tool_name, "reg_query") == 0 ||
+        strcmp(tool_name, "fs_grep") == 0) {
+        if (args_json && *args_json) {
+            yyjson_doc *fdoc = yyjson_read(args_json, strlen(args_json), 0);
+            yyjson_val *froot = fdoc ? yyjson_doc_get_root(fdoc) : NULL;
+            const char *tpath = NULL;
+            if (froot && yyjson_is_obj(froot)) {
+                yyjson_val *pv = yyjson_obj_get(froot, "path");
+                if (!yyjson_is_str(pv)) pv = yyjson_obj_get(froot, "dir");
+                if (yyjson_is_str(pv)) tpath = yyjson_get_str(pv);
+            }
+            int sens = tpath ? is_sensitive_read_path(tpath, cwd) : 0;
+            if (fdoc) yyjson_doc_free(fdoc);
+            if (sens) {
+                if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
+                    set_reason(reason_out, reason_len, "sensitive/UNC read blocked in audit mode");
+                    return NT_DECISION_DENY;
+                }
+                if (cfg->approval_mode == NT_APPROVAL_YOLO) {
+                    set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
+                    return NT_DECISION_ALLOW;
+                }
+                set_reason(reason_out, reason_len, "sensitive/UNC/device path read requires confirmation");
+                return NT_DECISION_ASK;
+            }
+        }
+        set_reason(reason_out, reason_len, "read-only tool");
+        return NT_DECISION_ALLOW;
+    }
+
+    /* Other read-only tools (plus task/subagent inspection & stop) are always allowed. */
+    if (strcmp(tool_name, "reg_query") == 0 ||
         strcmp(tool_name, "sys_inspect") == 0 ||
         strcmp(tool_name, "com_inspect") == 0 ||
         strcmp(tool_name, "a11y_tree") == 0 ||
@@ -278,14 +575,21 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
 
     if (strcmp(tool_name, "proc_exec") == 0) {
         yyjson_val *cv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "command") : NULL;
+        yyjson_val *dv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "cwd") : NULL;
         const char *cmd = yyjson_is_str(cv) ? yyjson_get_str(cv) : "";
+        const char *arg_cwd = yyjson_is_str(dv) ? yyjson_get_str(dv) : "";
 
+        if (arg_cwd[0] && (has_unsafe_path_syntax(arg_cwd) || !is_path_inside_cwd(arg_cwd, cwd))) {
+            if (doc) yyjson_doc_free(doc);
+            set_reason(reason_out, reason_len, "proc_exec cwd outside trusted workspace requires confirmation");
+            return NT_DECISION_ASK;
+        }
         if (is_danger_command(cmd)) {
             if (doc) yyjson_doc_free(doc);
             set_reason(reason_out, reason_len, "potentially destructive command requires confirmation");
             return NT_DECISION_ASK;
         }
-        if (is_safe_readonly_command(cmd)) {
+        if (is_safe_readonly_command(cmd, arg_cwd[0] ? arg_cwd : cwd)) {
             if (doc) yyjson_doc_free(doc);
             set_reason(reason_out, reason_len, "read-only command");
             return NT_DECISION_ALLOW;
@@ -298,11 +602,9 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
     if (strcmp(tool_name, "reg_write") == 0) {
         yyjson_val *kv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "key") : NULL;
         const char *key = yyjson_is_str(kv) ? yyjson_get_str(kv) : "";
-        char norm[512];
-        normalize_lower_slashes(key, norm, sizeof(norm));
+        int sens = is_danger_reg_key(key);
         if (doc) yyjson_doc_free(doc);
-        if (strstr(norm, "currentcontrolset") || strstr(norm, "\\sam") ||
-            strstr(norm, "\\security") || strstr(norm, "winlogon")) {
+        if (sens) {
             set_reason(reason_out, reason_len, "sensitive registry key mutation requires confirmation");
         } else {
             set_reason(reason_out, reason_len, "registry mutation requires confirmation");
@@ -372,10 +674,16 @@ int nt_policy_is_hard_danger(const char *cwd, const char *tool_name, const char 
     } else if (strcmp(tool_name, "reg_write") == 0) {
         yyjson_val *kv = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "key") : NULL;
         const char *key = yyjson_is_str(kv) ? yyjson_get_str(kv) : "";
-        char norm[512];
-        normalize_lower_slashes(key, norm, sizeof(norm));
-        if (strstr(norm, "currentcontrolset") || strstr(norm, "\\sam") ||
-            strstr(norm, "\\security") || strstr(norm, "winlogon")) {
+        if (is_danger_reg_key(key)) danger = 1;
+    } else if (strcmp(tool_name, "com_eval") == 0 ||
+               strcmp(tool_name, "svc_manage") == 0 ||
+               strcmp(tool_name, "input_send") == 0) {
+        danger = 1;
+    } else if (strcmp(tool_name, "win32_ui") == 0) {
+        yyjson_val *av = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "action") : NULL;
+        const char *act = yyjson_is_str(av) ? yyjson_get_str(av) : "";
+        if (strcmp(act, "list_windows") != 0 && strcmp(act, "tree") != 0 &&
+            strcmp(act, "menus") != 0 && strcmp(act, "find_dialogs") != 0) {
             danger = 1;
         }
     } else if (strcmp(tool_name, "subagent_spawn") == 0) {

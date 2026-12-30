@@ -9,6 +9,7 @@
 #include <tlhelp32.h>
 #include <iphlpapi.h>
 
+#include "core/sec.h"
 #include "core/strbuf.h"
 #include "platform/utf.h"
 #include "tools/wmi_query.h"
@@ -940,7 +941,7 @@ static char *inspect_ports(int max_results) {
     if (max_results <= 0) max_results = 150;
     if (max_results > 500) max_results = 500;
 
-    HMODULE iph = LoadLibraryA("iphlpapi.dll");
+    HMODULE iph = nt_sec_load_system_dll(L"iphlpapi.dll");
     if (!iph) return make_os_error("failed to load iphlpapi.dll");
 
     PFN_GetExtendedTcpTable pExtTcp = (PFN_GetExtendedTcpTable)(void *)GetProcAddress(iph, "GetExtendedTcpTable");

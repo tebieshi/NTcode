@@ -10,6 +10,7 @@
 
 #include "core/judge.h"
 #include "core/policy.h"
+#include "core/sec.h"
 #include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
@@ -22,7 +23,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.8.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.9.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -105,6 +106,27 @@ static void emit_write(NtAgentSession *s, NtColor color, const char *text, size_
 static void emit_print(NtAgentSession *s, NtColor color, const char *text) {
     if (!text || !text[0]) return;
     emit_write(s, color, text, strlen(text));
+}
+
+static void log_msg_redacted_ex(NtAgentSession *s, const char *role,
+                                const char *content, const char *reasoning,
+                                const char *tool_call_id, const char *tool_calls_json) {
+    if (!s || !s->store) return;
+    NtStrBuf rc, rr, rtc;
+    nt_sb_init(&rc);
+    nt_sb_init(&rr);
+    nt_sb_init(&rtc);
+    if (content && content[0]) nt_sec_redact_for_config(s->cfg, content, &rc);
+    if (reasoning && reasoning[0]) nt_sec_redact_for_config(s->cfg, reasoning, &rr);
+    if (tool_calls_json && tool_calls_json[0]) nt_sec_redact_for_config(s->cfg, tool_calls_json, &rtc);
+    nt_store_log_message_ex(s->store, s->session_id, s->user_turn, role,
+                            (content && content[0]) ? (rc.data ? rc.data : content) : "",
+                            (reasoning && reasoning[0]) ? (rr.data ? rr.data : reasoning) : NULL,
+                            tool_call_id,
+                            (tool_calls_json && tool_calls_json[0]) ? (rtc.data ? rtc.data : tool_calls_json) : NULL);
+    nt_sb_free(&rc);
+    nt_sb_free(&rr);
+    nt_sb_free(&rtc);
 }
 
 static void emit_println(NtAgentSession *s, NtColor color, const char *text) {
@@ -563,14 +585,19 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     nt_proc_ensure_shims(NULL, 0);
 
     /* Open SQLite session & /undo store. */
-    ensure_db_parent_dir(cfg->db_path);
+    const char *open_db_path = cfg->ephemeral_mode ? ":memory:" : cfg->db_path;
+    if (!cfg->ephemeral_mode) ensure_db_parent_dir(cfg->db_path);
     char dberr[256] = {0};
-    s->store = nt_store_open(cfg->db_path, dberr, sizeof(dberr));
+    s->store = nt_store_open(open_db_path, dberr, sizeof(dberr));
     if (s->store) {
+        nt_store_set_encrypt(s->store, cfg->encrypt_sessions);
         char cand_id[48];
         snprintf(cand_id, sizeof(cand_id), "%s", s->session_id);
         nt_store_reuse_or_create_session(s->store, cand_id, cfg->model, s->cwd,
                                          s->session_id, sizeof(s->session_id), NULL, 0);
+        if (cfg->ephemeral_mode) {
+            emit_println(s, NT_COL_CYAN, "[ephemeral] Using in-memory SQLite (:memory:) — zero history written to disk.");
+        }
     } else if (dberr[0]) {
         char warn[300];
         snprintf(warn, sizeof(warn), "[warn] SQLite store disabled: %s", dberr);
@@ -578,6 +605,7 @@ NtAgentSession *nt_session_create(NtConfig *cfg, const NtOsCaps *caps, const NtA
     }
 
     s->bg_mgr = nt_bg_mgr_create(caps, s->cwd, session_bg_task_cb, s);
+    if (s->bg_mgr) nt_bg_mgr_set_redact_config(s->bg_mgr, s->cfg);
     s->sub_mgr = nt_sub_mgr_create(s, session_subagent_cb, s, session_subagent_ask_cb, s);
 
     if (cfg->tls_proxy_enabled) {
@@ -851,6 +879,15 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
         nt_config_clear_disabled_tools(s->cfg);
         nt_config_clear_disabled_mcp(s->cfg);
         nt_config_clear_disabled_skills(s->cfg);
+        for (size_t i = 0; i < s->base_cfg.disabled_tool_count; ++i) {
+            nt_config_set_tool_disabled(s->cfg, s->base_cfg.disabled_tools[i], 1);
+        }
+        for (size_t i = 0; i < s->base_cfg.disabled_mcp_server_count; ++i) {
+            nt_config_set_mcp_disabled(s->cfg, s->base_cfg.disabled_mcp_servers[i], 1);
+        }
+        for (size_t i = 0; i < s->base_cfg.disabled_skill_count; ++i) {
+            nt_config_set_skill_disabled(s->cfg, s->base_cfg.disabled_skills[i], 1);
+        }
         s->cfg->workspace_config_path[0] = '\0';
 
         const char *ws_path = ".ntcode\\workspace.json";
@@ -879,10 +916,12 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
     make_session_id(s->session_id);
     s->user_turn = 0;
 
-    ensure_db_parent_dir(s->cfg->db_path);
+    const char *open_db_path = s->cfg->ephemeral_mode ? ":memory:" : s->cfg->db_path;
+    if (!s->cfg->ephemeral_mode) ensure_db_parent_dir(s->cfg->db_path);
     char dberr[256] = {0};
-    s->store = nt_store_open(s->cfg->db_path, dberr, sizeof(dberr));
+    s->store = nt_store_open(open_db_path, dberr, sizeof(dberr));
     if (s->store) {
+        nt_store_set_encrypt(s->store, s->cfg->encrypt_sessions);
         char cand_id[48];
         snprintf(cand_id, sizeof(cand_id), "%s", s->session_id);
         nt_store_reuse_or_create_session(s->store, cand_id, s->cfg->model, s->cwd,
@@ -893,7 +932,10 @@ int nt_session_set_cwd(NtAgentSession *s, const char *new_dir, char *errbuf, siz
         emit_println(s, NT_COL_YELLOW, warn);
     }
 
-    if (s->bg_mgr) nt_bg_mgr_set_cwd(s->bg_mgr, s->cwd);
+    if (s->bg_mgr) {
+        nt_bg_mgr_set_cwd(s->bg_mgr, s->cwd);
+        nt_bg_mgr_set_redact_config(s->bg_mgr, s->cfg);
+    }
     nt_skills_discover(s->cwd, &s->skills);
     nt_history_clear(&s->hist);
     add_system_prompt(s);
@@ -1255,11 +1297,10 @@ int nt_session_compact(NtAgentSession *s) {
         nt_sb_init(&logged);
         nt_sb_append_str(&logged, "[Compacted conversation summary]\n\n");
         nt_sb_append(&logged, summary_msg.content.data, summary_msg.content.len);
-        nt_store_log_message(s->store, s->session_id, s->user_turn, "user",
-                             logged.data ? logged.data : "", NULL);
+        log_msg_redacted_ex(s, "user", logged.data ? logged.data : "", NULL, NULL, NULL);
         nt_sb_free(&logged);
-        nt_store_log_message(s->store, s->session_id, s->user_turn, "assistant",
-                             "Understood. Continuing from the compacted context.", NULL);
+        log_msg_redacted_ex(s, "assistant",
+                            "Understood. Continuing from the compacted context.", NULL, NULL, NULL);
     }
 
     nt_message_free(&summary_msg);
@@ -1283,7 +1324,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     if (!um) return -1;
     nt_sb_append_str(&um->content, prompt);
     if (s->store && !s->is_subagent) {
-        nt_store_log_message(s->store, s->session_id, s->user_turn, "user", prompt, NULL);
+        log_msg_redacted_ex(s, "user", prompt, NULL, NULL, NULL);
     }
 
     NtToolExecCtx tctx;
@@ -1388,9 +1429,8 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
 
         if (s->store && !s->is_subagent) {
             char *tc_json = serialize_tool_calls_json(slot);
-            nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "assistant",
-                                    slot->content.data, slot->reasoning_content.data,
-                                    NULL, tc_json);
+            log_msg_redacted_ex(s, "assistant", slot->content.data,
+                                slot->reasoning_content.data, NULL, tc_json);
             free(tc_json);
         }
 
@@ -1446,8 +1486,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                     nt_sb_append_str(&tm->content, stop_json);
                 }
                 if (s->store && !s->is_subagent) {
-                    nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "tool",
-                                            stop_json, NULL, ids[i], NULL);
+                    log_msg_redacted_ex(s, "tool", stop_json, NULL, ids[i], NULL);
                 }
                 continue;
             }
@@ -1476,7 +1515,8 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
             } else {
                 dec = nt_policy_check(s->cfg, s->cwd, names[i], args[i], reason, sizeof(reason));
             }
-            if (dec == NT_DECISION_ASK && allow_turn) {
+            if (dec == NT_DECISION_ASK && allow_turn &&
+                !nt_policy_is_hard_danger(s->cwd, names[i], args[i])) {
                 dec = NT_DECISION_ALLOW;
             }
             if (dec == NT_DECISION_ASK && s->cfg->approval_judge && !s->is_subagent &&
@@ -1546,8 +1586,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                 nt_sb_append_str(&tm->content, result_json ? result_json : "{\"ok\":false}");
             }
             if (s->store && !s->is_subagent) {
-                nt_store_log_message_ex(s->store, s->session_id, s->user_turn, "tool",
-                                        result_json, NULL, ids[i], NULL);
+                log_msg_redacted_ex(s, "tool", result_json, NULL, ids[i], NULL);
             }
             free(result_json);
         }
@@ -1598,7 +1637,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "Commands:\n"
             "  /help                  Show this help\n"
             "  /cd <dir>              Switch workspace folder (resets conversation)\n"
-            "  /sessions              List recent workspace sessions in SQLite\n"
+            "  /sessions [delete <id>|purge|vacuum]  Manage SQLite sessions\n"
             "  /resume [id]           Resume a saved session (default: latest)\n"
             "  /compact               Summarize older turns to shrink context\n"
             "  /mcp [refresh [name]]  List or connect remote hosted MCP servers\n"
@@ -1631,9 +1670,48 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
         }
         return 0;
     }
-    if (strcmp(line, "/sessions") == 0) {
+    if (strcmp(line, "/sessions") == 0 || strncmp(line, "/sessions ", 10) == 0) {
         if (!s->store) {
             emit_println(s, NT_COL_RED, "SQLite store unavailable.");
+            return 0;
+        }
+        const char *sub = (strncmp(line, "/sessions ", 10) == 0) ? (line + 10) : "";
+        while (*sub == ' ' || *sub == '\t') ++sub;
+        if (strcmp(sub, "vacuum") == 0) {
+            if (nt_store_vacuum(s->store) == 0) {
+                emit_println(s, NT_COL_GREEN, "Vacuumed SQLite database (free pages zeroed).");
+            } else {
+                emit_println(s, NT_COL_RED, "Failed to vacuum SQLite database.");
+            }
+            return 0;
+        }
+        if (strcmp(sub, "purge") == 0) {
+            if (nt_store_purge_sessions(s->store, s->session_id) == 0) {
+                emit_println(s, NT_COL_GREEN, "Purged all other sessions, GC'd orphan blobs, and vacuumed DB.");
+            } else {
+                emit_println(s, NT_COL_RED, "Failed to purge sessions.");
+            }
+            return 0;
+        }
+        if (strncmp(sub, "delete ", 7) == 0) {
+            const char *arg = sub + 7;
+            while (*arg == ' ' || *arg == '\t') ++arg;
+            char resolved[48] = {0}, rerr[160] = {0};
+            if (!arg[0] || nt_store_resolve_session(s->store, arg, resolved, sizeof(resolved), rerr, sizeof(rerr)) != 0) {
+                emit_println(s, NT_COL_RED, rerr[0] ? rerr : "Usage: /sessions delete <id>");
+                return 0;
+            }
+            if (strcmp(resolved, s->session_id) == 0) {
+                emit_println(s, NT_COL_YELLOW, "Cannot delete the currently active session. Use /clear or switch sessions first.");
+                return 0;
+            }
+            if (nt_store_delete_session(s->store, resolved) == 0) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Deleted session %s (and GC'd orphan blobs).", resolved);
+                emit_println(s, NT_COL_GREEN, msg);
+            } else {
+                emit_println(s, NT_COL_RED, "Failed to delete session.");
+            }
             return 0;
         }
         NtSessionSummary *list = NULL;
@@ -1657,7 +1735,7 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
                           list[i].message_count, list[i].mutation_count,
                           list[i].preview[0] ? list[i].preview : "(empty)");
         }
-        nt_sb_append_str(&out, "Use /resume <id> to load a session.");
+        nt_sb_append_str(&out, "Use /resume <id>, /sessions delete <id>, /sessions purge, or /sessions vacuum.");
         emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
         nt_sb_free(&out);
         free(list);

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/sec.h"
 #include "core/strbuf.h"
 
 #ifdef _WIN32
@@ -111,6 +112,38 @@ static int parse_url_host_port(const char *url, char *host_out, size_t host_sz,
     return 0;
 }
 
+static int is_blocked_proxy_host_literal(const char *host) {
+    if (!host || !host[0]) return 1;
+    char low[256];
+    size_t i = 0;
+    for (; host[i] && i + 1 < sizeof(low); ++i) {
+        low[i] = (char)tolower((unsigned char)host[i]);
+    }
+    low[i] = '\0';
+    while (i > 0 && low[i - 1] == '.') low[--i] = '\0';
+    if (strcmp(low, "localhost") == 0 ||
+        (i >= 10 && strcmp(low + i - 10, ".localhost") == 0) ||
+        strcmp(low, "0.0.0.0") == 0 ||
+        strncmp(low, "127.", 4) == 0 ||
+        strncmp(low, "169.254.", 8) == 0 ||
+        strncmp(low, "0.", 2) == 0 ||
+        strcmp(low, "::1") == 0 ||
+        strcmp(low, "::") == 0 ||
+        strncmp(low, "::ffff:", 7) == 0) {
+        return 1;
+    }
+    /* Block obfuscated purely numeric/hex/octal IPv4 literals (e.g. 2130706433, 0x7f000001). */
+    if (strncmp(low, "0x", 2) == 0) return 1;
+    int all_digits_or_dot = 1;
+    int dots = 0;
+    for (size_t k = 0; k < i; ++k) {
+        if (low[k] == '.') ++dots;
+        else if (!isdigit((unsigned char)low[k])) { all_digits_or_dot = 0; break; }
+    }
+    if (all_digits_or_dot && dots < 3) return 1;
+    return 0;
+}
+
 int nt_proxy_find_header_end(const char *buf, size_t len,
                              size_t *hdr_end_out, size_t *content_len_out,
                              int *has_cl_out) {
@@ -130,8 +163,10 @@ int nt_proxy_find_header_end(const char *buf, size_t len,
     if (hdr_end == 0) return 0;
     if (hdr_end_out) *hdr_end_out = hdr_end;
 
-    /* Scan header lines for Content-Length. */
+    /* Scan header lines strictly for Content-Length & Transfer-Encoding. */
     size_t pos = 0;
+    int seen_cl = 0;
+    size_t cl_saved = 0;
     while (pos < hdr_end) {
         const char *nl = memchr(buf + pos, '\n', hdr_end - pos);
         if (!nl) break;
@@ -141,24 +176,32 @@ int nt_proxy_find_header_end(const char *buf, size_t len,
         const char *colon = memchr(buf + pos, ':', line_len);
         if (colon) {
             size_t klen = (size_t)(colon - (buf + pos));
-            if (hdr_eq_ci(buf + pos, klen, "Content-Length")) {
-                const char *v = colon + 1;
-                const char *ve = buf + pos + line_len;
-                while (v < ve && (*v == ' ' || *v == '\t')) v++;
-                if (v < ve && isdigit((unsigned char)*v)) {
-                    unsigned long cl = 0;
-                    while (v < ve && isdigit((unsigned char)*v)) {
-                        cl = cl * 10ul + (unsigned long)(*v - '0');
-                        if (cl > (16ul * 1024ul * 1024ul)) break;
-                        v++;
-                    }
-                    if (content_len_out) *content_len_out = (size_t)cl;
-                    if (has_cl_out) *has_cl_out = 1;
+            const char *v = colon + 1;
+            const char *ve = buf + pos + line_len;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            if (hdr_eq_ci(buf + pos, klen, "Transfer-Encoding")) {
+                if (slice_contains_ci(v, (size_t)(ve - v), "chunked")) {
+                    return -3; /* Chunked request bodies unsupported (501) */
                 }
+            } else if (hdr_eq_ci(buf + pos, klen, "Content-Length")) {
+                if (v >= ve) return -2;
+                unsigned long cl = 0;
+                for (const char *q = v; q < ve; ++q) {
+                    if (!isdigit((unsigned char)*q)) return -2;
+                    unsigned long digit = (unsigned long)(*q - '0');
+                    if (cl > (16ul * 1024ul * 1024ul - digit) / 10ul) return -2;
+                    cl = cl * 10ul + digit;
+                }
+                if (seen_cl && cl != cl_saved) return -2; /* Conflicting duplicate CL */
+                seen_cl = 1;
+                cl_saved = (size_t)cl;
             }
         }
         pos = (size_t)(nl - buf) + 1;
     }
+    if (content_len_out) *content_len_out = cl_saved;
+    if (has_cl_out) *has_cl_out = seen_cl;
     return 1;
 }
 
@@ -181,8 +224,15 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
 
     size_t hdr_end = 0, cl_val = 0;
     int has_cl = 0;
-    if (!nt_proxy_find_header_end(raw, raw_len, &hdr_end, &cl_val, &has_cl)) {
+    int frc = nt_proxy_find_header_end(raw, raw_len, &hdr_end, &cl_val, &has_cl);
+    if (frc == 0) {
         return 1; /* headers incomplete */
+    }
+    if (frc < 0) {
+        if (errbuf && errlen) {
+            snprintf(errbuf, errlen, frc == -3 ? "chunked request encoding unsupported" : "invalid Content-Length header");
+        }
+        return -1;
     }
     out->has_content_length = has_cl;
     out->content_length = cl_val;
@@ -203,9 +253,16 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
         return -1;
     }
     size_t mlen = (size_t)(sp1 - raw);
-    if (mlen >= sizeof(out->method)) mlen = sizeof(out->method) - 1;
+    if (mlen == 0 || mlen >= sizeof(out->method)) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid HTTP method");
+        return -1;
+    }
     memcpy(out->method, raw, mlen);
     out->method[mlen] = '\0';
+    if (!nt_sec_valid_method(out->method)) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid HTTP method characters");
+        return -1;
+    }
 
     const char *tstart = sp1 + 1;
     size_t rem = rl_len - (size_t)(tstart - raw);
@@ -223,6 +280,10 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
     }
     memcpy(raw_target, tstart, tlen);
     raw_target[tlen] = '\0';
+    if (nt_sec_has_ctl(raw_target, 0)) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "control characters in request target");
+        return -1;
+    }
 
     if (nt_stricmp(out->method, "CONNECT") == 0) {
         out->is_connect = 1;
@@ -250,6 +311,26 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
             size_t vlen = ll - klen - 1;
             trim_ws(&kn, &klen);
             trim_ws(&kv, &vlen);
+            /* Reject CRLF / control chars in forwarded header names and values. */
+            if (klen > 0 && klen < 128) {
+                char kchk[128];
+                memcpy(kchk, kn, klen);
+                kchk[klen] = '\0';
+                if (!nt_sec_valid_header_name(kchk)) {
+                    if (errbuf && errlen) snprintf(errbuf, errlen, "invalid HTTP header name");
+                    return -1;
+                }
+            } else {
+                if (errbuf && errlen) snprintf(errbuf, errlen, "invalid HTTP header name length");
+                return -1;
+            }
+            for (size_t vi = 0; vi < vlen; ++vi) {
+                unsigned char ch = (unsigned char)kv[vi];
+                if (ch == '\r' || ch == '\n' || ch == 0x7Fu || (ch < 0x20u && ch != '\t')) {
+                    if (errbuf && errlen) snprintf(errbuf, errlen, "control character in HTTP header value");
+                    return -1;
+                }
+            }
 
             if (hdr_eq_ci(kn, klen, "Accept") && slice_contains_ci(kv, vlen, "text/html")) {
                 out->is_browser = 1;
@@ -278,10 +359,17 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
         pos = (size_t)(nl - raw) + 1;
     }
 
-    /* Resolve target_url in priority order. */
-    if (nt_strnicmp(raw_target, "/https://", 9) == 0 ||
-        nt_strnicmp(raw_target, "/http://", 8) == 0) {
-        snprintf(out->target_url, sizeof(out->target_url), "%s", raw_target + 1);
+    /* Resolve target_url in priority order (HTTPS-only upstream). */
+    if (nt_strnicmp(raw_target, "/https://", 9) == 0) {
+        size_t need = strlen(raw_target + 1);
+        if (need >= sizeof(out->target_url)) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "target URL too long");
+            return -1;
+        }
+        memcpy(out->target_url, raw_target + 1, need + 1);
+    } else if (nt_strnicmp(raw_target, "/http://", 8) == 0) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "plain http:// proxy targets are disabled (use https://)");
+        return -1;
     } else if (x_target && x_target_len > 0) {
         char xt[1536];
         if (x_target_len >= sizeof(xt)) {
@@ -290,6 +378,10 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
         }
         memcpy(xt, x_target, x_target_len);
         xt[x_target_len] = '\0';
+        if (nt_strnicmp(xt, "https://", 8) != 0) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "X-NTcode-Target must use https://");
+            return -1;
+        }
 
         char thost[256];
         uint16_t tport = 0;
@@ -301,13 +393,29 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
         if (!has_path && raw_target[0] == '/' && strcmp(raw_target, "/") != 0) {
             size_t xl = strlen(xt);
             if (xl > 0 && xt[xl - 1] == '/') xt[xl - 1] = '\0';
-            snprintf(out->target_url, sizeof(out->target_url), "%s%s", xt, raw_target);
+            int w = snprintf(out->target_url, sizeof(out->target_url), "%s%s", xt, raw_target);
+            if (w <= 0 || (size_t)w >= sizeof(out->target_url)) {
+                if (errbuf && errlen) snprintf(errbuf, errlen, "target URL too long");
+                return -1;
+            }
         } else {
-            snprintf(out->target_url, sizeof(out->target_url), "%s", xt);
+            size_t need = strlen(xt);
+            if (need >= sizeof(out->target_url)) {
+                if (errbuf && errlen) snprintf(errbuf, errlen, "target URL too long");
+                return -1;
+            }
+            memcpy(out->target_url, xt, need + 1);
         }
-    } else if (nt_strnicmp(raw_target, "https://", 8) == 0 ||
-               nt_strnicmp(raw_target, "http://", 7) == 0) {
-        snprintf(out->target_url, sizeof(out->target_url), "%s", raw_target);
+    } else if (nt_strnicmp(raw_target, "https://", 8) == 0) {
+        size_t need = strlen(raw_target);
+        if (need >= sizeof(out->target_url)) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "target URL too long");
+            return -1;
+        }
+        memcpy(out->target_url, raw_target, need + 1);
+    } else if (nt_strnicmp(raw_target, "http://", 7) == 0) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "plain http:// proxy targets are disabled (use https://)");
+        return -1;
     } else if (strcmp(raw_target, "/") == 0 || strcmp(raw_target, "/_ntcode/status") == 0) {
         if (nt_stricmp(out->method, "OPTIONS") == 0) {
             out->is_options_local = 1;
@@ -327,16 +435,16 @@ int nt_proxy_parse_request(const char *raw, size_t raw_len, uint16_t listen_port
         return -1;
     }
 
-    /* Self-loop guard: never proxy back into our own loopback listener. */
+    /* SSRF / self-loop guard: block loopback, unspecified, link-local, and obfuscated IPs. */
     char host[256];
     uint16_t port = 0;
     if (parse_url_host_port(out->target_url, host, sizeof(host), &port, NULL) != 0) {
-        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid target URL (expected http:// or https://)");
+        if (errbuf && errlen) snprintf(errbuf, errlen, "invalid target URL (expected https://)");
         return -1;
     }
-    if (listen_port > 0 && port == listen_port &&
-        (strcmp(host, "127.0.0.1") == 0 || nt_stricmp(host, "localhost") == 0)) {
-        if (errbuf && errlen) snprintf(errbuf, errlen, "refusing to proxy back to NTcode TLS proxy");
+    (void)listen_port;
+    if (is_blocked_proxy_host_literal(host)) {
+        if (errbuf && errlen) snprintf(errbuf, errlen, "refusing to proxy to loopback/link-local host");
         return -1;
     }
 
@@ -358,6 +466,7 @@ struct NtTlsProxy {
     HANDLE h_thread;
     volatile LONG stop_flag;
     volatile LONG active_workers;
+    volatile LONG refcount;
     uint16_t port;
     uint32_t timeout_ms;
     int verify_tls;
@@ -416,9 +525,7 @@ static void send_simple_response(SOCKET s, int code, const char *content_type,
                   "HTTP/1.1 %d %s\r\n"
                   "Content-Type: %s\r\n"
                   "Content-Length: %lu\r\n"
-                  "Access-Control-Allow-Origin: *\r\n"
-                  "Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS\r\n"
-                  "Access-Control-Allow-Headers: *\r\n"
+                  "X-Content-Type-Options: nosniff\r\n"
                   "Connection: close\r\n\r\n",
                   code, http_reason_phrase(code),
                   content_type ? content_type : "text/plain",
@@ -469,7 +576,16 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         if (n <= 0) break;
         nt_sb_append(&raw, chunk, (size_t)n);
         if (!hdr_end) {
-            if (nt_proxy_find_header_end(raw.data, raw.len, &hdr_end, &cl_val, &has_cl)) {
+            int frc = nt_proxy_find_header_end(raw.data, raw.len, &hdr_end, &cl_val, &has_cl);
+            if (frc == -3) {
+                send_json_error(c, 501, "chunked request encoding is not supported");
+                nt_sb_free(&raw);
+                return;
+            } else if (frc < 0) {
+                send_json_error(c, 400, "invalid Content-Length header");
+                nt_sb_free(&raw);
+                return;
+            } else if (frc > 0) {
                 if (has_cl && cl_val > PROXY_MAX_BODY_BYTES) {
                     send_json_error(c, 413, "request body exceeds 4 MB limit");
                     nt_sb_free(&raw);
@@ -541,7 +657,7 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
                      "code{background:#F0ECE4;padding:1px 3px;}"
                      "ul{margin:6px 0 0 18px;padding:0;}"
                      "</style></head><body><div class=\"box\">\r\n"
-                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.8.1</h2>\r\n"
+                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.9.0</h2>\r\n"
                      "<table>\r\n"
                      "<tr><td class=\"k\">Listening</td><td><code>http://127.0.0.1:%u/</code> (loopback only)</td></tr>\r\n"
                      "<tr><td class=\"k\">Proxied Requests</td><td>%lu</td></tr>\r\n"
@@ -562,7 +678,7 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         }
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.8.1\","
+                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.9.0\","
                  "\"port\":%u,\"requests\":%lu,\"errors\":%lu,\"verify_tls\":%s,"
                  "\"usage\":\"http://127.0.0.1:%u/https://example.com/path\"}",
                  (unsigned)port, rc, ec, vt ? "true" : "false", (unsigned)port);
@@ -604,6 +720,31 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
     fwd_hdrs[n_hdr].value = "identity";
     n_hdr++;
 
+    /* DNS-based SSRF check: block resolved loopback, unspecified, and link-local metadata IPs. */
+    {
+        char rhost[256];
+        uint16_t rport = 0;
+        if (parse_url_host_port(req.target_url, rhost, sizeof(rhost), &rport, NULL) == 0) {
+            unsigned long ip = inet_addr(rhost);
+            if (ip == INADDR_NONE) {
+                struct hostent *he = gethostbyname(rhost);
+                if (he && he->h_addrtype == AF_INET && he->h_addr_list && he->h_addr_list[0]) {
+                    memcpy(&ip, he->h_addr_list[0], 4);
+                }
+            }
+            if (ip != INADDR_NONE) {
+                unsigned long host_ip = ntohl(ip);
+                unsigned int o0 = (unsigned int)((host_ip >> 24) & 0xFFu);
+                unsigned int o1 = (unsigned int)((host_ip >> 16) & 0xFFu);
+                if (o0 == 127u || o0 == 0u || (o0 == 169u && o1 == 254u)) {
+                    nt_sb_free(&raw);
+                    send_json_error(c, 403, "refusing to proxy to loopback/unspecified/link-local address");
+                    return;
+                }
+            }
+        }
+    }
+
     NtHttpResponse resp;
     char uerr[256] = {0};
     int hrc = nt_http_request(req.method, req.target_url, fwd_hdrs, n_hdr,
@@ -626,7 +767,6 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
     nt_sb_appendf(&out_hdr, "HTTP/1.1 %d %s\r\n",
                   resp.status_code, http_reason_phrase(resp.status_code));
 
-    int has_acao = 0;
     if (resp.headers.data && resp.headers.len > 0) {
         const char *hp = resp.headers.data;
         const char *he = hp + resp.headers.len;
@@ -638,8 +778,8 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
                 const char *col = memchr(hp, ':', ll);
                 if (col && col > hp) {
                     size_t klen = (size_t)(col - hp);
-                    if (!is_upstream_skip_header(hp, klen)) {
-                        if (hdr_eq_ci(hp, klen, "Access-Control-Allow-Origin")) has_acao = 1;
+                    if (!is_upstream_skip_header(hp, klen) &&
+                        !hdr_eq_ci(hp, klen, "Access-Control-Allow-Origin")) {
                         nt_sb_append(&out_hdr, hp, ll);
                         nt_sb_append(&out_hdr, "\r\n", 2);
                     }
@@ -650,9 +790,6 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         }
     }
 
-    if (!has_acao) {
-        nt_sb_append_str(&out_hdr, "Access-Control-Allow-Origin: *\r\n");
-    }
     if (resp.tls_proto[0]) {
         nt_sb_appendf(&out_hdr, "X-NTcode-TLS-Protocol: %s\r\n", resp.tls_proto);
     }
@@ -670,6 +807,13 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
     nt_http_response_free(&resp);
 }
 
+static void proxy_release(NtTlsProxy *p) {
+    if (InterlockedDecrement(&p->refcount) == 0) {
+        DeleteCriticalSection(&p->cs);
+        free(p);
+    }
+}
+
 static DWORD WINAPI proxy_worker_thread(LPVOID param) {
     ProxyWorkerArg *arg = (ProxyWorkerArg *)param;
     NtTlsProxy *p = arg->proxy;
@@ -678,6 +822,7 @@ static DWORD WINAPI proxy_worker_thread(LPVOID param) {
     handle_client_socket(p, c);
     closesocket(c);
     InterlockedDecrement(&p->active_workers);
+    proxy_release(p);
     return 0;
 }
 
@@ -715,10 +860,12 @@ static DWORD WINAPI proxy_listen_thread(LPVOID param) {
         }
         arg->proxy = p;
         arg->client = client;
+        InterlockedIncrement(&p->refcount);
         HANDLE ht = CreateThread(NULL, 0, proxy_worker_thread, arg, 0, NULL);
         if (!ht) {
             free(arg);
             InterlockedDecrement(&p->active_workers);
+            proxy_release(p);
             closesocket(client);
         } else {
             CloseHandle(ht);
@@ -742,8 +889,11 @@ NtTlsProxy *nt_tls_proxy_start(uint16_t port, uint32_t timeout_ms, int verify_tl
         return NULL;
     }
 
-    BOOL reuse = TRUE;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+#ifndef SO_EXCLUSIVEADDRUSE
+#define SO_EXCLUSIVEADDRUSE ((int)(~SO_REUSEADDR))
+#endif
+    BOOL excl = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&excl, sizeof(excl));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -778,6 +928,7 @@ NtTlsProxy *nt_tls_proxy_start(uint16_t port, uint32_t timeout_ms, int verify_tl
     p->port = port;
     p->timeout_ms = timeout_ms;
     p->verify_tls = verify_tls ? 1 : 0;
+    p->refcount = 1;
 
     p->h_thread = CreateThread(NULL, 0, proxy_listen_thread, p, 0, NULL);
     if (!p->h_thread) {
@@ -807,8 +958,7 @@ void nt_tls_proxy_stop(NtTlsProxy *p) {
            (int32_t)(deadline - GetTickCount()) > 0) {
         Sleep(25);
     }
-    DeleteCriticalSection(&p->cs);
-    free(p);
+    proxy_release(p);
 }
 
 int nt_tls_proxy_is_running(const NtTlsProxy *p) {

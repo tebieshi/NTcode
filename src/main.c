@@ -13,6 +13,7 @@
 
 #include "applets/applets.h"
 #include "core/agent_loop.h"
+#include "core/sec.h"
 #include "core/config.h"
 #include "net/tls_proxy.h"
 #include "net/tls_sock.h"
@@ -22,7 +23,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.8.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.9.0 (i686-nt5.0)"
 
 #ifdef _WIN32
 typedef DWORD (WINAPI *PFN_GetConsoleProcessList)(LPDWORD, DWORD);
@@ -110,9 +111,10 @@ static void print_usage(FILE *out) {
             "  ntcode --applet <rg|curl|jq> [args...]    Run built-in CLI applet\n"
             "  ntcode --version | --help\n\n"
             "Options:\n"
-            "  --config <path>            Config JSON path (default: ./ntcode.json or Documents\\NTcode\\config.json)\n"
+            "  --config <path>            Config JSON path (default: Documents\\NTcode\\config.json)\n"
             "  --cwd <dir>                Start in the specified workspace directory\n"
             "  --resume [session_id]      Resume a saved session (default: latest)\n"
+            "  --ephemeral                In-memory session (:memory:, zero disk history)\n"
             "  --base-url <url>           OpenAI-compatible API base URL\n"
             "  --api-key <key>            API key (or NTCODE_API_KEY / OPENAI_API_KEY)\n"
             "  --model <name>             Model identifier\n"
@@ -499,6 +501,9 @@ static int run_self_test(const char *tls_host, int skip_net) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    nt_sec_harden_dll_search();
+#endif
     if (argc > 1) {
         const char *cmd = argv[1];
         if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) {
@@ -572,6 +577,7 @@ int main(int argc, char **argv) {
     int cli_trust_cwd = -1;
     int cli_plain = -1;
     int cli_verify_tls = -1;
+    int cli_ephemeral = 0;
     int cli_gui = 0;
     int cli_force_cli = 0;
     int cli_keep_console = 0;
@@ -620,6 +626,8 @@ int main(int argc, char **argv) {
             cli_keep_console = 1;
         } else if (strcmp(argv[i], "--no-verify-tls") == 0) {
             cli_verify_tls = 0;
+        } else if (strcmp(argv[i], "--ephemeral") == 0) {
+            cli_ephemeral = 1;
         } else if (strcmp(argv[i], "--tls-proxy") == 0 || strcmp(argv[i], "--proxy-only") == 0) {
             int is_only = (strcmp(argv[i], "--proxy-only") == 0);
             cli_proxy = 1;
@@ -680,6 +688,10 @@ int main(int argc, char **argv) {
     if (cli_trust_cwd >= 0)  cfg.trust_cwd = cli_trust_cwd;
     if (cli_plain >= 0)      cfg.plain_ui = cli_plain;
     if (cli_verify_tls >= 0) cfg.verify_tls = cli_verify_tls;
+    if (cli_ephemeral) {
+        cfg.ephemeral_mode = 1;
+        snprintf(cfg.db_path, sizeof(cfg.db_path), ":memory:");
+    }
     if (cli_proxy > 0)       cfg.tls_proxy_enabled = 1;
     if (cli_proxy_port >= 1024u) cfg.tls_proxy_port = cli_proxy_port;
 

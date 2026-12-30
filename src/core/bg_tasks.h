@@ -69,7 +69,9 @@ typedef struct NtBgTaskMgr NtBgTaskMgr;
 NtBgTaskMgr *nt_bg_mgr_create(const NtOsCaps *caps, const char *default_cwd,
                               NtBgTaskEventCb on_event, void *user_ctx);
 void         nt_bg_mgr_destroy(NtBgTaskMgr *mgr);
+struct NtConfig;
 void         nt_bg_mgr_set_cwd(NtBgTaskMgr *mgr, const char *cwd);
+void         nt_bg_mgr_set_redact_config(NtBgTaskMgr *mgr, const struct NtConfig *cfg);
 void         nt_bg_mgr_set_callback(NtBgTaskMgr *mgr, NtBgTaskEventCb on_event, void *user_ctx);
 
 int  nt_bg_task_start(NtBgTaskMgr *mgr, const NtBgTaskStartOpts *opts,

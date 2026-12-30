@@ -12,6 +12,7 @@
 
 #include "yyjson.h"
 
+#include "core/sec.h"
 #include "core/strbuf.h"
 #include "net/http_sse.h"
 #include "net/tls_sock.h"
@@ -102,10 +103,25 @@ static int applet_curl(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) {
         if ((strcmp(argv[i], "-X") == 0 || strcmp(argv[i], "--request") == 0) && i + 1 < argc) {
             method = argv[++i];
+            if (!nt_sec_valid_method(method)) {
+                fprintf(stderr, "curl: invalid HTTP method: %s\n", method);
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
         } else if ((strcmp(argv[i], "-A") == 0 || strcmp(argv[i], "--user-agent") == 0) && i + 1 < argc) {
             user_agent = argv[++i];
+            if (nt_sec_has_ctl(user_agent, 0)) {
+                fprintf(stderr, "curl: invalid control character in user-agent\n");
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
         } else if (strncmp(argv[i], "--user-agent=", 13) == 0) {
             user_agent = argv[i] + 13;
+            if (nt_sec_has_ctl(user_agent, 0)) {
+                fprintf(stderr, "curl: invalid control character in user-agent\n");
+                for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                return 2;
+            }
         } else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--max-time") == 0) && i + 1 < argc) {
             const char *tv = argv[++i];
             if (parse_timeout_ms(tv, &timeout_ms) != 0) {
@@ -146,10 +162,16 @@ static int applet_curl(int argc, char **argv) {
                 if (copy) {
                     char *colon = strchr(copy, ':');
                     if (colon) {
-                        hdr_dups[dcount++] = copy;
                         *colon = '\0';
                         char *val = colon + 1;
                         while (*val == ' ' || *val == '\t') ++val;
+                        if (!nt_sec_valid_header_name(copy) || nt_sec_has_ctl(val, 1)) {
+                            fprintf(stderr, "curl: invalid header name or control character\n");
+                            free(copy);
+                            for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+                            return 2;
+                        }
+                        hdr_dups[dcount++] = copy;
                         headers[hcount].name = copy;
                         headers[hcount].value = val;
                         ++hcount;
