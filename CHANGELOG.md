@@ -2,6 +2,22 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.8.1] - 2026-12-29
+
+### Fixed
+- **CHM `hhctrl.ocx` crash (`scripts/gen_chm.py`):**
+  - Fixed `/#WINDOWS` 196-byte `HH_WINTYPE` layout to match exact 32-bit `<htmlhelp.h>` offsets (`iNavWidth` at `0x4C`, `pszToc`/`pszIndex`/`pszFile`/`pszHome` at `0x60`–`0x6C`, `fsToolBarFlags` at `0x70`, `fNotExpanded`/`curNavType`/`tabpos` at `0x74`–`0x7C`). Previously, `fsToolBarFlags` was written into `pszIndex`, causing `hhctrl.ocx` to dereference an out-of-bounds `#STRINGS` offset and crash at `00037d0a` on Windows XP SP3.
+  - Corrected `fsValidMembers` (`0x2772`), `fsWinProperties` (`0x00043120`, omitting Search tabs since `$FIftiMain` is absent), and `fsToolBarFlags` (`0x0000384E`).
+  - Set `/#TOPICS` `visibility` to `6`.
+  - Fixed `PMGL`/`PMGI` `free_space` to `CHUNK_SIZE - pos` (matching `itss.dll`/`chmlib`, which compute `entries_end = 4096 - free_space`) and `PMGL` `quickref_step` to `1 + (1 << density)` (`5` for density `2`).
+- **Out-of-process Help launcher (`src/platform/win32_help.c`):** Primary launch now invokes stock `hh.exe` via `ShellExecuteW` so any host `hhctrl.ocx` fault cannot crash NTcode; keeps dynamic `hhctrl.ocx!HtmlHelpW` as a fallback and avoids `FreeLibrary(g_hhctrl)` on teardown to prevent unload races.
+
+### Added
+- **Strict CHM metadata verifier (`scripts/gen_chm.py --verify`):** Now validates exact `PMGL` `free_space` and quickref footer offsets, `/#WINDOWS` header/flags/offsets against `/#STRINGS`, and `/#TOPICS` → `/#URLTBL` → `/#URLSTR` bounds and target existence.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.8.1`.
+
 ## [1.8.0] - 2026-12-29
 
 ### Added

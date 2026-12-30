@@ -10,13 +10,13 @@ import sys
 import uuid
 from typing import List, Tuple
 
-HELP_TITLE = "NTcode 1.8.0 Help"
+HELP_TITLE = "NTcode 1.8.1 Help"
 DEFAULT_TOPIC = "index.htm"
 WINDOW_NAME = "Main"
 
 # Table of contents entries: (title, local_path_or_None_for_book, children)
 TOC_TREE = [
-    ("Welcome to NTcode 1.8.0", "index.htm", []),
+    ("Welcome to NTcode 1.8.1", "index.htm", []),
     ("Getting Started & Configuration", "getting-started.htm", []),
     ("GUI Tour, Themes & Image Viewer", "gui.htm", []),
     ("Safety, Approval Modes & /undo", "safety.htm", []),
@@ -206,7 +206,7 @@ def build_system_and_metadata(topics: List[Tuple[str, str]]) -> dict:
         urltbl_off = len(urltbl)
         urltbl.extend(struct.pack("<III", 0, idx, url_rec_off))
         # TOPICS entry: toc_idx(4), title_off(4), urltbl_off(4), visibility(2), unknown(2)
-        topics_bin.extend(struct.pack("<IIIHH", 0, title_off, urltbl_off, 2, 0))
+        topics_bin.extend(struct.pack("<IIIHH", 0, title_off, urltbl_off, 6, 0))
 
     # /#WINDOWS: 1 window definition ("Main"), 196 bytes (0xC4) per entry
     w_name_off = strings.add(WINDOW_NAME)
@@ -216,38 +216,66 @@ def build_system_and_metadata(topics: List[Tuple[str, str]]) -> dict:
     w_def_off = strings.add(DEFAULT_TOPIC)
     w_home_off = strings.add(DEFAULT_TOPIC)
 
-    # Window flags: HHWIN_PROP_TAB_ADVSEARCH(off) | TRI_PANE(0x2) | AUTO_SYNC(0x100) |
-    # TAB_CONTENTS(0x10000) | TAB_INDEX(0x20000) | TAB_FAVORITES(0x100000)
-    nav_flags = 0x00000002 | 0x00000100 | 0x00010000 | 0x00020000 | 0x00100000 | 0x00000020 | 0x00000040 | 0x00000080
-    # Toolbar buttons: HIDE | BACK | FORWARD | HOME | PRINT | OPTIONS
-    tb_buttons = 0x000002 | 0x000004 | 0x000008 | 0x000040 | 0x002000 | 0x004000 | 0x001000
+    # Exact 32-bit <htmlhelp.h> / hhctrl.ocx HH_WINTYPE bitmasks
+    HHWIN_PARAM_PROPERTIES = 1 << 1
+    HHWIN_PARAM_RECT       = 1 << 4
+    HHWIN_PARAM_NAV_WIDTH  = 1 << 5
+    HHWIN_PARAM_SHOWSTATE  = 1 << 6
+    HHWIN_PARAM_TB_FLAGS   = 1 << 8
+    HHWIN_PARAM_EXPANSION  = 1 << 9
+    HHWIN_PARAM_TABPOS     = 1 << 10
+    HHWIN_PARAM_CUR_TAB    = 1 << 13
+    valid_members = (
+        HHWIN_PARAM_PROPERTIES
+        | HHWIN_PARAM_RECT
+        | HHWIN_PARAM_NAV_WIDTH
+        | HHWIN_PARAM_SHOWSTATE
+        | HHWIN_PARAM_TB_FLAGS
+        | HHWIN_PARAM_EXPANSION
+        | HHWIN_PARAM_TABPOS
+        | HHWIN_PARAM_CUR_TAB
+    )  # 0x2772 (no STYLES, INFOTYPES, or TABORDER)
+
+    HHWIN_PROP_TRI_PANE      = 1 << 5
+    HHWIN_PROP_AUTO_SYNC     = 1 << 8
+    HHWIN_PROP_TAB_FAVORITES = 1 << 12
+    HHWIN_PROP_CHANGE_TITLE  = 1 << 13
+    HHWIN_PROP_USER_POS      = 1 << 18
+    win_props = (
+        HHWIN_PROP_TRI_PANE
+        | HHWIN_PROP_AUTO_SYNC
+        | HHWIN_PROP_TAB_FAVORITES
+        | HHWIN_PROP_CHANGE_TITLE
+        | HHWIN_PROP_USER_POS
+    )  # 0x00043120 (no TAB_SEARCH / TAB_ADVSEARCH since $FIftiMain is omitted)
+
+    # Toolbar buttons: EXPAND | BACK | FORWARD | HOME | SYNC | OPTIONS | PRINT
+    tb_buttons = (
+        (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6)
+        | (1 << 11) | (1 << 12) | (1 << 13)
+    )  # 0x0000384E
 
     win_entry = bytearray(196)
-    struct.pack_into("<I", win_entry, 0x00, 196)         # dwSize
-    struct.pack_into("<I", win_entry, 0x04, 0)           # fNotInToolbar / flags
-    struct.pack_into("<I", win_entry, 0x08, w_name_off)  # pszType (window name)
-    struct.pack_into("<I", win_entry, 0x0C, nav_flags)   # fsValidMembers / properties
-    struct.pack_into("<I", win_entry, 0x10, nav_flags)   # fsWinProperties
-    struct.pack_into("<I", win_entry, 0x14, w_title_off) # pszCaption
-    struct.pack_into("<I", win_entry, 0x18, 0x00CF0000)  # dwStyles (WS_OVERLAPPEDWINDOW)
-    struct.pack_into("<I", win_entry, 0x1C, 0)           # dwExStyles
+    struct.pack_into("<I", win_entry, 0x00, 196)           # cbStruct
+    struct.pack_into("<I", win_entry, 0x04, 0)             # fUniCodeStrings
+    struct.pack_into("<I", win_entry, 0x08, w_name_off)    # pszType ("Main")
+    struct.pack_into("<I", win_entry, 0x0C, valid_members) # fsValidMembers
+    struct.pack_into("<I", win_entry, 0x10, win_props)     # fsWinProperties
+    struct.pack_into("<I", win_entry, 0x14, w_title_off)   # pszCaption
+    struct.pack_into("<I", win_entry, 0x18, 0)             # dwStyles
+    struct.pack_into("<I", win_entry, 0x1C, 0)             # dwExStyles
     # Initial window rect: left, top, right, bottom
     struct.pack_into("<iiii", win_entry, 0x20, 60, 40, 880, 620)
-    struct.pack_into("<I", win_entry, 0x30, 5)           # nShowState (SW_SHOW)
-    struct.pack_into("<I", win_entry, 0x38, 0)           # hwndHelp
-    struct.pack_into("<I", win_entry, 0x3C, 0)           # hwndCaller
-    struct.pack_into("<I", win_entry, 0x44, 0)           # hwndToolBar
-    struct.pack_into("<I", win_entry, 0x48, 0)           # hwndNavigation
-    struct.pack_into("<I", win_entry, 0x4C, 0)           # hwndHTML
-    struct.pack_into("<I", win_entry, 0x50, 230)         # iNavWidth
-    struct.pack_into("<I", win_entry, 0x64, tb_buttons)  # fsToolBarFlags
-    struct.pack_into("<I", win_entry, 0x68, 0)           # fNotExpanded (0 = show nav pane)
-    struct.pack_into("<I", win_entry, 0x6C, 0)           # curNavType (0 = Contents)
-    struct.pack_into("<I", win_entry, 0x70, 0)           # tabpos (top)
-    struct.pack_into("<I", win_entry, 0x78, w_toc_off)   # pszToc
-    struct.pack_into("<I", win_entry, 0x7C, w_idx_off)   # pszIndex
-    struct.pack_into("<I", win_entry, 0x80, w_def_off)   # pszFile (default topic)
-    struct.pack_into("<I", win_entry, 0x84, w_home_off)  # pszHome
+    struct.pack_into("<I", win_entry, 0x30, 5)             # nShowState (SW_SHOW)
+    struct.pack_into("<I", win_entry, 0x4C, 230)           # iNavWidth
+    struct.pack_into("<I", win_entry, 0x60, w_toc_off)     # pszToc ("toc.hhc")
+    struct.pack_into("<I", win_entry, 0x64, w_idx_off)     # pszIndex ("index.hhk")
+    struct.pack_into("<I", win_entry, 0x68, w_def_off)     # pszFile ("index.htm")
+    struct.pack_into("<I", win_entry, 0x6C, w_home_off)    # pszHome ("index.htm")
+    struct.pack_into("<I", win_entry, 0x70, tb_buttons)    # fsToolBarFlags
+    struct.pack_into("<I", win_entry, 0x74, 0)             # fNotExpanded (0 = show nav pane)
+    struct.pack_into("<I", win_entry, 0x78, 0)             # curNavType (0 = Contents)
+    struct.pack_into("<I", win_entry, 0x7C, 0)             # tabpos (0 = Top)
 
     windows_bin = struct.pack("<II", 1, 196) + bytes(win_entry)
 
@@ -281,6 +309,7 @@ def build_pmgl_chunks(entries: List[Tuple[str, int, int, int]]) -> Tuple[List[by
     CHUNK_SIZE = 4096
     PMGL_HDR_SIZE = 20
     QUICKREF_DENSITY = 2
+    quickref_step = 1 + (1 << QUICKREF_DENSITY)  # 5 when density == 2
 
     chunks: List[bytes] = []
     idx = 0
@@ -294,13 +323,14 @@ def build_pmgl_chunks(entries: List[Tuple[str, int, int, int]]) -> Tuple[List[by
             name, sec, off, length = entries[idx]
             nb = name.encode("utf-8")
             rec = encint(len(nb)) + nb + encint(sec) + encint(off) + encint(length)
-            next_qr_count = len(qr_offsets) + (1 if (count_in_chunk > 0 and count_in_chunk % (1 + QUICKREF_DENSITY) == 0) else 0)
+            need_qr = count_in_chunk > 0 and count_in_chunk % quickref_step == 0
+            next_qr_count = len(qr_offsets) + (1 if need_qr else 0)
             footer_need = 2 + next_qr_count * 2
             if pos + len(rec) + footer_need > CHUNK_SIZE:
                 if count_in_chunk == 0:
                     raise ValueError(f"CHM directory entry too large for chunk: {name}")
                 break
-            if count_in_chunk > 0 and count_in_chunk % (1 + QUICKREF_DENSITY) == 0:
+            if need_qr:
                 qr_offsets.append(pos - PMGL_HDR_SIZE)
             buf[pos:pos + len(rec)] = rec
             pos += len(rec)
@@ -314,7 +344,8 @@ def build_pmgl_chunks(entries: List[Tuple[str, int, int, int]]) -> Tuple[List[by
             footer_pos -= 2
             struct.pack_into("<H", buf, footer_pos, qoff)
 
-        free_space = footer_pos - pos
+        # In itss.dll / chmlib, entries_end = CHUNK_SIZE - free_space (must include footer)
+        free_space = CHUNK_SIZE - pos
         chunks.append((buf, free_space, entries[idx - count_in_chunk][0]))
 
     # Finalize PMGL headers with prev/next links
@@ -393,7 +424,7 @@ def build_chm(help_dir: str, out_path: str) -> List[Tuple[str, bytes]]:
             ppos += len(rec)
         fpos = 4096 - 2
         struct.pack_into("<H", pmgi, fpos, n_chunks)
-        struct.pack_into("<4sI", pmgi, 0, b"PMGI", fpos - ppos)
+        struct.pack_into("<4sI", pmgi, 0, b"PMGI", 4096 - ppos)
         dir_chunks.extend(pmgi)
         root_idx = n_chunks
 
@@ -469,6 +500,7 @@ def verify_chm(chm_path: str, expected_files: List[Tuple[str, bytes]]) -> None:
 
     found = {}
     prev_name = None
+    quickref_step = 1 + (1 << _qrd)
     for ci in range(first_pmgl, last_pmgl + 1):
         base = dir_off + 0x54 + ci * 4096
         chunk = data[base:base + 4096]
@@ -476,7 +508,9 @@ def verify_chm(chm_path: str, expected_files: List[Tuple[str, bytes]]) -> None:
         assert csig == b"PMGL", f"Chunk {ci} bad sig {csig}"
         num_entries, = struct.unpack_from("<H", chunk, 4096 - 2)
         pos = 20
+        entry_offsets: List[int] = []
         for _ in range(num_entries):
+            entry_offsets.append(pos - 20)
             nlen, pos = decint(chunk, pos)
             name = chunk[pos:pos + nlen].decode("utf-8")
             pos += nlen
@@ -489,12 +523,71 @@ def verify_chm(chm_path: str, expected_files: List[Tuple[str, bytes]]) -> None:
             assert sec == 0, f"Unexpected section {sec} for {name}"
             if name != "/":
                 found[name] = data[content_off + off:content_off + off + length]
-        assert pos <= 4096 - 2 - (free_sp if free_sp < 0 else 0)
+        assert 4096 - free_sp == pos, f"Chunk {ci} PMGL free_space mismatch: 4096 - {free_sp} != {pos}"
+        exp_qr_count = (num_entries - 1) // quickref_step if num_entries > 0 else 0
+        footer_need = 2 + exp_qr_count * 2
+        assert pos + footer_need <= 4096, f"Chunk {ci} PMGL entries collide with quickref footer"
+        for k in range(exp_qr_count):
+            qr_off, = struct.unpack_from("<H", chunk, 4096 - 4 - k * 2)
+            exp_off = entry_offsets[(k + 1) * quickref_step]
+            assert qr_off == exp_off, f"Chunk {ci} quickref[{k}] mismatch: {qr_off} != {exp_off}"
 
     assert len(found) == len(expected_files), f"Entry count mismatch: {len(found)} vs {len(expected_files)}"
     for name, exp_bytes in expected_files:
         assert name in found, f"Missing entry {name}"
         assert found[name] == exp_bytes, f"Content mismatch for {name}"
+
+    def read_cstr(pool: bytes, off: int, label: str) -> str:
+        assert 0 <= off < len(pool), f"{label} offset {off} out of bounds (len={len(pool)})"
+        nul = pool.find(b"\x00", off)
+        assert nul != -1, f"{label} string at {off} is not NUL-terminated"
+        return pool[off:nul].decode("utf-8")
+
+    # Validate /#STRINGS & /#WINDOWS (HH_WINTYPE 196-byte layout)
+    strings = found["/#STRINGS"]
+    windows = found["/#WINDOWS"]
+    assert len(windows) == 8 + 196, f"Unexpected /#WINDOWS length: {len(windows)}"
+    w_count, w_size = struct.unpack_from("<II", windows, 0)
+    assert (w_count, w_size) == (1, 196), f"Bad /#WINDOWS header: count={w_count} size={w_size}"
+    we = windows[8:]
+    cb_struct, = struct.unpack_from("<I", we, 0x00)
+    fs_valid, fs_props = struct.unpack_from("<II", we, 0x0C)
+    i_nav_width, = struct.unpack_from("<I", we, 0x4C)
+    fs_tb_flags, = struct.unpack_from("<I", we, 0x70)
+    assert cb_struct == 196, f"Bad cbStruct: {cb_struct}"
+    assert i_nav_width == 230, f"Bad iNavWidth: {i_nav_width}"
+    assert fs_valid == 0x2772, f"Bad fsValidMembers: {fs_valid:#x}"
+    assert fs_props == 0x00043120, f"Bad fsWinProperties: {fs_props:#x}"
+    assert fs_tb_flags == 0x0000384E, f"Bad fsToolBarFlags: {fs_tb_flags:#x}"
+    for field_off, expected, label in [
+        (0x08, WINDOW_NAME, "pszType"),
+        (0x14, HELP_TITLE, "pszCaption"),
+        (0x60, "toc.hhc", "pszToc"),
+        (0x64, "index.hhk", "pszIndex"),
+        (0x68, DEFAULT_TOPIC, "pszFile"),
+        (0x6C, DEFAULT_TOPIC, "pszHome"),
+    ]:
+        str_off, = struct.unpack_from("<I", we, field_off)
+        got = read_cstr(strings, str_off, f"#WINDOWS.{label}")
+        assert got == expected, f"#WINDOWS.{label} mismatch: {got!r} != {expected!r}"
+
+    # Validate /#TOPICS, /#URLTBL, and /#URLSTR
+    topics_bin = found["/#TOPICS"]
+    urltbl = found["/#URLTBL"]
+    urlstr = found["/#URLSTR"]
+    assert len(topics_bin) > 0 and len(topics_bin) % 16 == 0, f"Bad /#TOPICS len: {len(topics_bin)}"
+    assert len(urltbl) > 0 and len(urltbl) % 12 == 0, f"Bad /#URLTBL len: {len(urltbl)}"
+    for i in range(0, len(topics_bin), 16):
+        _toc_idx, title_off, urltbl_off, vis, _unk = struct.unpack_from("<IIIHH", topics_bin, i)
+        assert vis == 6, f"#TOPICS[{i // 16}] unexpected visibility: {vis}"
+        read_cstr(strings, title_off, f"#TOPICS[{i // 16}].title")
+        assert 0 <= urltbl_off <= len(urltbl) - 12 and urltbl_off % 12 == 0, (
+            f"#TOPICS[{i // 16}] bad urltbl_off: {urltbl_off}"
+        )
+        _u0, _tidx, urlstr_off = struct.unpack_from("<III", urltbl, urltbl_off)
+        assert 0 <= urlstr_off <= len(urlstr) - 9, f"#URLTBL[{urltbl_off // 12}] bad urlstr_off: {urlstr_off}"
+        url = read_cstr(urlstr, urlstr_off + 8, f"#URLSTR[{urlstr_off}]")
+        assert f"/{url}" in found, f"#URLSTR target /{url} missing from CHM entries"
 
     print(f"CHM Verify PASS: {chm_path} ({len(data)} bytes, {len(found)} entries, {num_chunks} dir chunk(s))")
 

@@ -106,24 +106,28 @@ void nt_help_open_topic(HWND owner, HINSTANCE hinst, const char *topic_htm) {
         snprintf(target, sizeof(target), "%s", chm_path);
     }
 
-    wchar_t *wtarget = nt_utf8_to_utf16(target);
-    if (!wtarget) return;
-
-    HWND hh_hwnd = NULL;
-    if (load_htmlhelp() == 0 && g_pfn_htmlhelp) {
-        hh_hwnd = g_pfn_htmlhelp(GetDesktopWindow(), wtarget, HH_DISPLAY_TOPIC, 0);
-    }
-    if (!hh_hwnd) {
-        /* Fallback to stock hh.exe if hhctrl.ocx could not open inline. */
-        char quoted[MAX_PATH * 2 + 168];
-        snprintf(quoted, sizeof(quoted), "\"%s\"", target);
-        wchar_t *wquoted = nt_utf8_to_utf16(quoted);
-        if (wquoted) {
-            ShellExecuteW(owner, L"open", L"hh.exe", wquoted, NULL, SW_SHOWNORMAL);
-            free(wquoted);
+    /* Primary launch: run stock hh.exe out-of-process so any host hhctrl.ocx quirk cannot crash NTcode. */
+    char quoted[MAX_PATH * 2 + 168];
+    snprintf(quoted, sizeof(quoted), "\"%s\"", target);
+    wchar_t *wquoted = nt_utf8_to_utf16(quoted);
+    int launched = 0;
+    if (wquoted) {
+        HINSTANCE sh = ShellExecuteW(NULL, L"open", L"hh.exe", wquoted, NULL, SW_SHOWNORMAL);
+        free(wquoted);
+        if ((INT_PTR)sh > 32) {
+            launched = 1;
         }
     }
-    free(wtarget);
+
+    if (!launched) {
+        /* Fallback: invoke hhctrl.ocx!HtmlHelpW in-process if hh.exe could not be launched. */
+        wchar_t *wtarget = nt_utf8_to_utf16(target);
+        if (!wtarget) return;
+        if (load_htmlhelp() == 0 && g_pfn_htmlhelp) {
+            g_pfn_htmlhelp(GetDesktopWindow(), wtarget, HH_DISPLAY_TOPIC, 0);
+        }
+        free(wtarget);
+    }
 }
 
 void nt_help_close_all(void) {
@@ -131,10 +135,7 @@ void nt_help_close_all(void) {
         g_pfn_htmlhelp(NULL, NULL, HH_CLOSE_ALL, 0);
         g_pfn_htmlhelp = NULL;
     }
-    if (g_hhctrl) {
-        FreeLibrary(g_hhctrl);
-        g_hhctrl = NULL;
-    }
+    /* Do not call FreeLibrary(g_hhctrl) during teardown to avoid Win2K/XP hhctrl.ocx unload races. */
 }
 
 #endif /* _WIN32 */

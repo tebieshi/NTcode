@@ -1811,7 +1811,7 @@ int main(void) {
     fails += test_md_lite_image_links();
     fails += test_md_display_glyphs();
     if (fails == 0) {
-        printf("All 38 v1.8.0 host tests PASSED.\n");
+        printf("All 38 v1.8.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);
