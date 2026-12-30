@@ -1,0 +1,125 @@
+name: Release Draft
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag to build and create a draft release for (e.g. v1.9.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-draft:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve release tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          case "$RELEASE_TAG" in
+            v*) ;;
+            *)
+              echo "Error: release tag must start with 'v' (got: '$RELEASE_TAG')" >&2
+              exit 1
+              ;;
+          esac
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "Target release tag: $RELEASE_TAG"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Verify tag matches NTCODE_VERSION
+        run: |
+          SRC_VER=$(python3 -c '
+          import re, sys
+          txt = open("src/main.c", "r", encoding="utf-8").read()
+          m = re.search(r"#define\s+NTCODE_VERSION\s+\"([0-9]+\.[0-9]+\.[0-9]+)", txt)
+          if not m:
+              sys.exit("Could not find NTCODE_VERSION in src/main.c")
+          print(m.group(1))
+          ')
+          echo "Source version: v${SRC_VER} | Tag: ${RELEASE_TAG}"
+          test "v${SRC_VER}" = "${RELEASE_TAG}"
+
+      - name: Install MinGW-w64 (win32 threads) and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 cmake make python3 curl unzip zip tar bzip2 ca-certificates
+          sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-win32
+          sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-win32
+          i686-w64-mingw32-gcc --version | head -n 2
+
+      - name: Cache third_party dependencies
+        uses: actions/cache@v4
+        with:
+          path: third_party
+          key: third-party-${{ hashFiles('scripts/fetch_deps.sh') }}
+
+      - name: Fetch dependencies and generate embedded CA bundle
+        run: |
+          make deps
+          make ca-bundle
+
+      - name: Run host unit tests
+        run: make test-host
+
+      - name: Cross-compile Windows 2000 binary
+        run: make build
+
+      - name: Verify PE subsystem 5.0 and Win2K SP4 import allowlist
+        run: make check
+
+      - name: Verify zero SSE (%xmm) instructions
+        run: |
+          SSE_COUNT=$(i686-w64-mingw32-objdump -d build/ntcode.exe | grep -c '%xmm' || true)
+          echo "SSE %xmm instruction count: $SSE_COUNT"
+          test "$SSE_COUNT" -eq 0
+
+      - name: Package release assets
+        run: |
+          rm -rf dist
+          PKG_DIR="dist/ntcode-${RELEASE_TAG}-win32-i686"
+          mkdir -p "$PKG_DIR"
+          cp build/ntcode.exe dist/ntcode.exe
+          cp build/ntcode.exe "$PKG_DIR/ntcode.exe"
+          cp README.md "$PKG_DIR/README.md"
+          cp THIRD_PARTY_LICENSES.md "$PKG_DIR/THIRD_PARTY_LICENSES.md"
+          if [ -f LICENSE ]; then
+            cp LICENSE "$PKG_DIR/LICENSE"
+          else
+            git show origin/main:LICENSE > "$PKG_DIR/LICENSE"
+          fi
+          (cd dist && zip -r "ntcode-${RELEASE_TAG}-win32-i686.zip" "ntcode-${RELEASE_TAG}-win32-i686")
+          rm -rf "$PKG_DIR"
+          (cd dist && sha256sum ntcode.exe "ntcode-${RELEASE_TAG}-win32-i686.zip" > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --draft \
+            --title "NTcode $RELEASE_TAG" \
+            --generate-notes \
+            "dist/ntcode.exe" \
+            "dist/ntcode-${RELEASE_TAG}-win32-i686.zip" \
+            "dist/SHA256SUMS.txt"
