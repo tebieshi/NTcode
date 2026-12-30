@@ -22,7 +22,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.7.2 (i686-nt5.0)"
+#define AGENT_VERSION "1.8.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -250,7 +250,7 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo. fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
         "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
         "- Job Object / GUI launch rule: foreground proc_exec terminates its Job Object on exit, closing any child windows it started. To launch persistent GUI apps (.hta, notepad.exe) or servers, use proc_exec(background=true, is_daemon=true) or com_eval WScript.Shell.Run.\n"
-        "- Inspect -> Act -> Verify: inspect current state before changing it; run scripts (cscript //nologo or proc_exec) and check exit code and output; re-query Registry/services (reg_query / sys_inspect) after changes; verify live GUI/HTA windows with win32_ui / a11y_tree and a cropped screen_capture(hwnd=...) when layout matters. Never report unmeasured values as observed facts.\n"
+        "- Inspect -> Act -> Verify: inspect current state before changing it; run scripts (cscript //nologo or proc_exec) and check exit code and output; re-query Registry/services (reg_query / sys_inspect) after changes; verify live GUI/HTA windows with win32_ui / a11y_tree and a cropped screen_capture(hwnd=...) when layout matters. screen_capture(hwnd=...) automatically captures occluded windows (no need to call win32_ui(focus) first). Never report unmeasured values as observed facts.\n"
         "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
         "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Inspect with task_list / task_output / task_stop.\n"
         "- Subagents: delegate broad read-only surveys to subagent_spawn(role='research', ...) to keep main context focused (research runs locked in audit mode). Set notify_on_done=true only when finishing your turn to be woken later; omit it if calling subagent_wait in the same turn.\n"

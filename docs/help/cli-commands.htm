@@ -1,0 +1,60 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>CLI Flags, Slash Commands &amp; Applets</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<div class="banner">
+  <div class="banner-kicker">NTcode 1.8.0 Help</div>
+  <h1>CLI Flags, Slash Commands &amp; Applets</h1>
+</div>
+<div class="content">
+  <h2>Command-Line Flags</h2>
+  <table>
+    <tr><th style="width:210px;">Flag</th><th>Description</th></tr>
+    <tr><td><code>--gui</code></td><td>Launch the native Windows GUI (automatic on Explorer double-click).</td></tr>
+    <tr class="alt"><td><code>--cli</code></td><td>Force console mode even when launched with no arguments.</td></tr>
+    <tr><td><code>--setup [--gui]</code></td><td>Run the first-time setup wizard.</td></tr>
+    <tr class="alt"><td><code>--config &lt;path&gt;</code></td><td>Use a specific config JSON file.</td></tr>
+    <tr><td><code>--cwd &lt;dir&gt;</code></td><td>Start in the specified workspace directory.</td></tr>
+    <tr class="alt"><td><code>--resume [session_id]</code></td><td>Resume a saved session (defaults to latest).</td></tr>
+    <tr><td><code>-p "&lt;prompt&gt;"</code></td><td>Run a single non-interactive prompt and exit.</td></tr>
+    <tr class="alt"><td><code>--mode &lt;audit|confirm|yolo&gt;</code></td><td>Set Stage-1 approval mode (shortcut: <code>--yolo</code>).</td></tr>
+    <tr><td><code>--trust-cwd</code></td><td>Auto-allow edits inside the current workspace directory.</td></tr>
+    <tr class="alt"><td><code>--tls-proxy [port]</code></td><td>Enable loopback TLS 1.3 proxy bridge (default <code>8088</code>).</td></tr>
+    <tr><td><code>--proxy-only [port]</code></td><td>Run only the standalone TLS 1.3 proxy until <code>Ctrl+C</code>.</td></tr>
+    <tr class="alt"><td><code>--caps [--json]</code></td><td>Print detected OS capabilities (<code>OsCaps</code>).</td></tr>
+    <tr><td><code>--init-config [path]</code></td><td>Write a starter config JSON file.</td></tr>
+    <tr class="alt"><td><code>--self-test [--skip-net]</code></td><td>Run built-in runtime self-tests (TLS, SQLite, PCRE2, COM).</td></tr>
+    <tr><td><code>--applet &lt;rg|curl|jq&gt; [args]</code></td><td>Invoke a built-in CLI applet directly.</td></tr>
+    <tr class="alt"><td><code>--keep-console</code> / <code>--plain</code></td><td>Keep console attached with <code>--gui</code> / disable ANSI-free console colors.</td></tr>
+    <tr><td><code>--no-verify-tls</code></td><td>Disable TLS certificate verification (self-signed testing only).</td></tr>
+  </table>
+
+  <h2>Interactive Slash Commands</h2>
+  <ul>
+    <li><code>/help</code> &mdash; Show available slash commands.</li>
+    <li><code>/undo</code> &mdash; Revert file and Registry mutations from the last turn.</li>
+    <li><code>/sessions</code>, <code>/resume [id]</code>, <code>/new</code> &mdash; Browse, resume, or start sessions.</li>
+    <li><code>/compact</code> &mdash; Summarize older turns to free context window space.</li>
+    <li><code>/mode &lt;audit|confirm|yolo&gt;</code>, <code>/judge [on|off|status]</code> &mdash; Change safety mode or Stage-2 judge.</li>
+    <li><code>/tasks</code>, <code>/subagents</code> &mdash; Inspect running background tasks and subagents.</li>
+    <li><code>/skills [list|install [all|name] [global]]</code> &mdash; Manage skills and built-in playbooks.</li>
+    <li><code>/proxy [start [port]|stop|status]</code> &mdash; Control the loopback TLS 1.3 proxy bridge.</li>
+    <li><code>/caps</code>, <code>/thinking [on|off]</code>, <code>/clear</code>, <code>/quit</code>.</li>
+  </ul>
+
+  <h2>Built-in CLI Applets (Auto-Shimmed on PATH)</h2>
+  <table>
+    <tr><th style="width:90px;">Applet</th><th>Key Flags &amp; Notes</th></tr>
+    <tr><td><b><code>rg</code></b></td><td>PCRE2 recursive regex grep: <code>-i</code>, <code>-g &lt;glob&gt;</code>, <code>-n</code>.</td></tr>
+    <tr class="alt"><td><b><code>curl</code></b></td><td>Modern TLS 1.3 HTTP/1.1 client: <code>-X</code>, <code>-A/--user-agent</code>, <code>-H</code>, <code>-d</code>, <code>-o</code>, <code>-m/--max-time</code>, <code>--connect-timeout</code>, <code>-i</code>, <code>-k</code>, <code>-f</code>, <code>-s</code>, <code>-S</code>, <code>-L</code> (accepted no-op; redirects not followed).</td></tr>
+    <tr><td><b><code>jq</code></b></td><td>JSON pretty-printer and dotted/indexed path extractor.</td></tr>
+  </table>
+
+  <div class="footer">See also: <a href="getting-started.htm">Getting Started</a> &bull; <a href="tls-proxy.htm">TLS 1.3 Proxy Bridge</a></div>
+</div>
+</body>
+</html>

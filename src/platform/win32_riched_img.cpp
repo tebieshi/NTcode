@@ -104,7 +104,7 @@ static HBITMAP create_thumb_hbitmap(const unsigned char *rgba, int sw, int sh,
     return hbmp;
 }
 
-class StaticBmpDataObject : public IDataObject {
+class StaticBmpDataObject final : public IDataObject {
 public:
     static void *operator new(size_t sz) { return malloc(sz); }
     static void operator delete(void *p) { free(p); }
@@ -135,7 +135,10 @@ public:
 
     STDMETHODIMP_(ULONG) Release() {
         LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
+        if (r == 0) {
+            this->~StaticBmpDataObject();
+            free(this);
+        }
         return (ULONG)r;
     }
 

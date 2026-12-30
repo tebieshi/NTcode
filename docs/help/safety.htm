@@ -1,0 +1,40 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>Safety, Approval Modes &amp; /undo</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<div class="banner">
+  <div class="banner-kicker">NTcode 1.8.0 Help</div>
+  <h1>Safety, Approval Modes &amp; /undo</h1>
+</div>
+<div class="content">
+  <h2>Stage-1 Approval Modes</h2>
+  <table>
+    <tr><th style="width:110px;">Mode</th><th>Behavior</th></tr>
+    <tr><td><b><code>audit</code></b></td><td>Strictly read-only. Allows inspection tools (<code>fs_read</code>, <code>fs_glob</code>, <code>fs_grep</code>, <code>reg_query</code>, <code>sys_inspect</code>, <code>com_inspect</code>, <code>win32_ui</code> read actions, <code>a11y_tree</code>, <code>screen_capture</code>) and blocks all writes, shell commands, and COM eval.</td></tr>
+    <tr class="alt"><td><b><code>confirm</code></b></td><td>Default safe mode. Read-only calls run immediately; mutating or shell calls prompt you for approval (with optional Stage-2 LLM Judge assistance).</td></tr>
+    <tr><td><b><code>yolo</code></b></td><td>Auto-approves tool calls for fast prototyping and demos while still recording every file and Registry backup into SQLite for <code>/undo</code>.</td></tr>
+  </table>
+  <p><b>Always trust workspace (<code>--trust-cwd</code>):</b> In <code>confirm</code> mode, automatically approves file edits inside the current workspace directory without prompting on each edit.</p>
+
+  <h2>Stage-2 LLM Approval Judge (Opt-in)</h2>
+  <p>When enabled via <b>Mode &rarr; Stage-2 LLM Approval Judge (Confirm)</b> or <code>/judge on</code>, NTcode sends gray-area <code>confirm</code>-mode calls to a fast evaluator model returning structured <code>allow</code>, <code>ask</code>, or <code>deny</code> with rationale.</p>
+  <div class="warn">
+    <b>Hard-Danger Floor:</b> Destructive shell commands, system directory writes, sensitive Registry keys, and <code>worker</code> subagents <b>always bypass the judge</b> and escalate directly to human confirmation. If the judge times out or returns unparseable output, NTcode fails safe to <code>ask</code>.
+  </div>
+  <p>Select a dedicated judge model from <b>Capabilities &rarr; Providers &amp; Models &rarr; right-click model &rarr; Use for Approval Judge</b> (falls back to subagent model &rarr; active model).</p>
+
+  <h2>Atomic SQLite SHA-256 /undo Ledger</h2>
+  <p>Every mutation performed by <code>fs_write</code>, <code>fs_edit</code>, and <code>reg_write</code> saves a content-addressed SHA-256 snapshot in <code>.ntcode\ntcode.db</code> (safe for large files &gt;16 MB).</p>
+  <ul>
+    <li><b>Quick Undo:</b> Click <b>Undo</b>, choose <b>Tools &rarr; Undo Last Turn</b>, or type <code>/undo</code> to revert all file and Registry mutations from the previous turn.</li>
+    <li><b>Undo / Mutations Inspector:</b> Choose <b>Tools &rarr; Undo / Mutations Inspector...</b> (press <b>F1</b> there to open this topic) to browse backups grouped by turn, preview <b>unified diffs</b>, and restore individual items or entire turns selectively.</li>
+  </ul>
+
+  <div class="footer">See also: <a href="getting-started.htm">Configuration</a> &bull; <a href="tasks-subagents.htm">Subagents</a></div>
+</div>
+</body>
+</html>

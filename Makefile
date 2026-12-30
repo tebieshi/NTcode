@@ -4,7 +4,7 @@ CMAKE_BUILD_TYPE ?= Release
 TOOLCHAIN := cmake/toolchain-win2k-i686.cmake
 JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
-.PHONY: all deps ca-bundle configure build check test-host clean
+.PHONY: all deps ca-bundle chm configure build check test-host clean
 
 all: build check
 
@@ -12,6 +12,9 @@ deps:
 	./scripts/fetch_deps.sh
 
 ca-bundle: src/net/ca_bundle_data.c
+
+chm:
+	python3 scripts/gen_chm.py --src docs/help --out $(BUILD_DIR)/ntcode.chm --verify
 
 src/net/ca_bundle_data.c: scripts/gen_ca_bundle.py
 	python3 scripts/gen_ca_bundle.py

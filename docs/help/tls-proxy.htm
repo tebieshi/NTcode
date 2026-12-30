@@ -1,0 +1,56 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>TLS 1.3 Proxy Bridge</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<div class="banner">
+  <div class="banner-kicker">NTcode 1.8.0 Help</div>
+  <h1>TLS 1.3 Proxy Bridge (127.0.0.1)</h1>
+</div>
+<div class="content">
+  <p>Stock Windows 2000 SP4 and XP SP3 lack modern TLS 1.2/1.3 cipher suites. NTcode includes a safe, <b>loopback-only</b> HTTP-to-TLS 1.3 gateway (default <code>127.0.0.1:8088</code>) that touches <b>zero</b> certificate stores and <b>zero</b> system Registry proxy settings.</p>
+
+  <h2>Starting the Bridge</h2>
+  <ul>
+    <li><b>GUI menu:</b> <b>Tools &rarr; TLS 1.3 Proxy Bridge (127.0.0.1)</b> (shows live <code>TLS:8088</code> badge on the status bar).</li>
+    <li><b>Slash command:</b> <code>/proxy start [port]</code>, <code>/proxy stop</code>, <code>/proxy status</code>.</li>
+    <li><b>CLI flags:</b> <code>ntcode.exe --tls-proxy [port]</code> or standalone <code>ntcode.exe --proxy-only [port]</code>.</li>
+    <li><b>Auto-start:</b> Enable in <b>Settings &rarr; Agent</b> (global-only <code>tls_proxy_enabled</code> / <code>tls_proxy_port</code>).</li>
+  </ul>
+
+  <h2>Request Modes</h2>
+  <ul>
+    <li><b>Path prefix:</b> <code>http://127.0.0.1:8088/https://api.github.com/zen</code></li>
+    <li><b>Header target:</b> Send plain HTTP to <code>http://127.0.0.1:8088/zen</code> with header <code>X-NTcode-Target: https://api.github.com</code>.</li>
+    <li><b>Status page:</b> Open <code>http://127.0.0.1:8088/</code> in IE5/IE6 for a live HTML status page, or fetch <code>/_ntcode/status</code> (returns <code>text/plain</code> to IE5 to avoid its File Download dialog, and <code>application/json</code> to API callers).</li>
+  </ul>
+
+  <h2>Response Headers &amp; Limits</h2>
+  <ul>
+    <li>Adds <code>X-NTcode-TLS-Protocol</code> and <code>X-NTcode-TLS-Cipher</code> headers so scripts can confirm the negotiated TLS version.</li>
+    <li>Forces <code>Accept-Encoding: identity</code> for legacy clients and adds CORS headers for HTA/browser use.</li>
+    <li>Blocks self-loops, strips hop-by-hop headers, caps concurrency at 8 workers, and returns <code>501</code> for <code>CONNECT</code> tunneling.</li>
+  </ul>
+
+  <h2>VBScript Example (Win2K SP4-Safe)</h2>
+<pre>Option Explicit
+Dim req
+On Error Resume Next
+Set req = CreateObject("MSXML2.XMLHTTP")
+If Err.Number &lt;&gt; 0 Then
+    Err.Clear
+    Set req = CreateObject("Microsoft.XMLHTTP")
+End If
+On Error GoTo 0
+req.Open "GET", "http://127.0.0.1:8088/https://api.github.com/zen", False
+req.Send
+WScript.Echo req.Status &amp; " " &amp; req.getResponseHeader("X-NTcode-TLS-Protocol")
+WScript.Echo req.responseText</pre>
+
+  <div class="footer">See also: <a href="troubleshooting.htm">Legacy Windows Tips</a> &bull; <a href="cli-commands.htm">CLI Flags</a></div>
+</div>
+</body>
+</html>

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.7.2 LANGUAGES C CXX)
+project(ntcode VERSION 1.8.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -82,6 +82,7 @@ add_executable(ntcode
     src/platform/os_caps.c
     src/platform/console_ui.c
     src/platform/win32_gui.c
+    src/platform/win32_help.c
     src/platform/win32_imgview.c
     src/platform/win32_riched_img.cpp
     src/platform/install_helper.cpp
@@ -119,11 +120,29 @@ set_source_files_properties(src/tools/wmi_query.cpp src/tools/com_tools.cpp src/
     COMPILE_OPTIONS "-fno-exceptions;-fno-rtti;-nostdinc++"
 )
 
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# Build embedded compiled HTML Help (.chm) before compiling assets/ntcode.rc
+set(NTCODE_CHM "${CMAKE_BINARY_DIR}/ntcode.chm")
+file(GLOB NTCODE_HELP_FILES "${CMAKE_SOURCE_DIR}/docs/help/*")
+add_custom_command(OUTPUT "${NTCODE_CHM}"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/gen_chm.py"
+            --src "${CMAKE_SOURCE_DIR}/docs/help"
+            --out "${NTCODE_CHM}"
+            --verify
+    DEPENDS "${CMAKE_SOURCE_DIR}/scripts/gen_chm.py" ${NTCODE_HELP_FILES}
+    COMMENT "Generating and verifying embedded ntcode.chm..."
+)
+set_source_files_properties(assets/ntcode.rc PROPERTIES
+    OBJECT_DEPENDS "${NTCODE_CHM}"
+)
+
 target_include_directories(ntcode PRIVATE
     src
     "${TP_DIR}/pcre2/src"
     "${TP_DIR}/stb"
     "${TP_DIR}/fonts"
+    "${CMAKE_BINARY_DIR}"
     "${CMAKE_BINARY_DIR}/pcre2"
 )
 
@@ -163,7 +182,6 @@ target_link_options(ntcode PRIVATE
 )
 
 # Ensure post-build PE Win2K import gate runs on every build
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_custom_command(TARGET ntcode POST_BUILD
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_win2k_imports.py" "$<TARGET_FILE:ntcode>"
     COMMENT "Checking NT 5.0 (Windows 2000 SP4) PE import table gate..."

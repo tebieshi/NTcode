@@ -1,0 +1,150 @@
+body {
+    font-family: Tahoma, Arial, Helvetica, sans-serif;
+    font-size: 11px;
+    line-height: 1.45;
+    color: #1A1A1A;
+    background-color: #FFFFFF;
+    margin: 0;
+    padding: 0;
+}
+
+.banner {
+    background-color: #003399;
+    color: #FFFFFF;
+    padding: 10px 14px 9px 14px;
+    border-bottom: 3px solid #6699CC;
+}
+
+.banner-kicker {
+    font-size: 10px;
+    color: #CCDDF5;
+    letter-spacing: 0.4px;
+    margin-bottom: 2px;
+}
+
+.banner h1 {
+    font-size: 16px;
+    font-weight: bold;
+    margin: 0;
+    padding: 0;
+    color: #FFFFFF;
+}
+
+.content {
+    padding: 12px 16px 18px 16px;
+}
+
+h2 {
+    font-size: 13px;
+    font-weight: bold;
+    color: #003399;
+    border-bottom: 1px solid #C6D3E7;
+    padding-bottom: 2px;
+    margin: 14px 0 6px 0;
+}
+
+h3 {
+    font-size: 11px;
+    font-weight: bold;
+    color: #222222;
+    margin: 10px 0 4px 0;
+}
+
+p {
+    margin: 4px 0 8px 0;
+}
+
+ul, ol {
+    margin: 4px 0 8px 20px;
+    padding: 0;
+}
+
+li {
+    margin: 2px 0;
+}
+
+a {
+    color: #0033CC;
+    text-decoration: underline;
+}
+
+a:visited {
+    color: #660099;
+}
+
+code {
+    font-family: "Courier New", Courier, monospace;
+    font-size: 11px;
+    background-color: #F4F2EC;
+    padding: 0 2px;
+    color: #7A003C;
+}
+
+pre {
+    font-family: "Courier New", Courier, monospace;
+    font-size: 11px;
+    background-color: #F4F2EC;
+    border: 1px solid #ACA899;
+    padding: 7px 9px;
+    margin: 6px 0 10px 0;
+    overflow: auto;
+    color: #111111;
+}
+
+table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 6px 0 10px 0;
+    font-size: 11px;
+}
+
+th {
+    background-color: #ECE9D8;
+    border: 1px solid #ACA899;
+    padding: 4px 6px;
+    text-align: left;
+    font-weight: bold;
+    color: #111111;
+}
+
+td {
+    border: 1px solid #CFCBC0;
+    padding: 4px 6px;
+    vertical-align: top;
+    background-color: #FFFFFF;
+}
+
+tr.alt td {
+    background-color: #FAF9F5;
+}
+
+.note {
+    background-color: #F4F7FC;
+    border: 1px solid #99B4D1;
+    border-left: 4px solid #003399;
+    padding: 6px 9px;
+    margin: 8px 0 10px 0;
+}
+
+.warn {
+    background-color: #FFF9E6;
+    border: 1px solid #D9B85B;
+    border-left: 4px solid #B8860B;
+    padding: 6px 9px;
+    margin: 8px 0 10px 0;
+}
+
+.card {
+    background-color: #FAF9F5;
+    border: 1px solid #ACA899;
+    padding: 7px 10px;
+    margin: 6px 0 10px 0;
+}
+
+.footer {
+    margin-top: 16px;
+    padding-top: 6px;
+    border-top: 1px solid #CCCCCC;
+    font-size: 10px;
+    color: #666666;
+}

@@ -1,0 +1,43 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>Background Tasks &amp; Subagents</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<div class="banner">
+  <div class="banner-kicker">NTcode 1.8.0 Help</div>
+  <h1>Background Tasks &amp; Subagents</h1>
+</div>
+<div class="content">
+  <h2>Background Tasks</h2>
+  <p>Run long-lived commands or local servers without blocking your active conversation:</p>
+  <ul>
+    <li><b><code>background: true</code></b> &mdash; Runs the command inside a dedicated Win2K-safe Job Object, streaming stdout/stderr to a 64 KB ring buffer and <code>.ntcode\tasks\task_&lt;id&gt;.log</code>.</li>
+    <li><b><code>is_daemon: true</code></b> &mdash; Disables timeouts and completion wakeups (ideal for HTTP servers, TLS proxy bridges, or GUI apps).</li>
+    <li><b><code>notify_on_exit: true</code></b> &mdash; Automatically wakes the agent when a finite background job finishes, even if NTcode is idle.</li>
+    <li><b>Management tools:</b> <code>task_list</code>, <code>task_output</code>, <code>task_stop</code> (and slash command <code>/tasks</code>).</li>
+  </ul>
+
+  <h2>Subagents</h2>
+  <p>Delegate isolated surveys or multi-step work to concurrent child agent sessions running on background threads (serialized SQLite + MCP access):</p>
+  <table>
+    <tr><th style="width:120px;">Role</th><th>Permissions &amp; Use Case</th></tr>
+    <tr><td><b><code>research</code></b></td><td>Locked in read-only <code>audit</code> mode. Ideal for broad codebase, Registry, service, or port surveys without polluting your main context window.</td></tr>
+    <tr class="alt"><td><b><code>worker</code></b></td><td>Inherits your active approval policy (with serialized GUI confirmation prompts when needed). Cannot spawn nested subagents.</td></tr>
+  </table>
+  <ul>
+    <li><b>Tools:</b> <code>subagent_spawn</code>, <code>subagent_list</code>, <code>subagent_output</code>, <code>subagent_wait</code> (returns final output directly and suppresses duplicate wakeups), and <code>subagent_stop</code> (plus <code>/subagents</code>).</li>
+    <li><b>Model override:</b> Right-click any model under <b>Capabilities &rarr; Providers &amp; Models</b> and choose <b>Use for Sub-agent(s)</b>.</li>
+    <li><b>Concurrency cap:</b> Set global <code>max_subagents</code> (1&ndash;4, default 2) in <b>Settings &rarr; Agent</b> to keep 512 MB Windows 2000 machines responsive.</li>
+  </ul>
+
+  <h2>GUI Activity Panel &amp; Live Log Viewer</h2>
+  <p>Press <b><code>Ctrl+Shift+T</code></b> (or <b>View &rarr; Activity Panel</b>, or double-click the status bar) to toggle the right-side panel showing live <b>Subagents</b> (top) and <b>Background Tasks</b> (bottom).</p>
+  <p>Double-click any entry to open a modeless 500ms auto-refreshing <b>Live Log / Transcript Viewer</b> with <b>Stop</b>, <b>Refresh</b>, and <b>Open Log in Notepad</b>. Right-click to stop items or clear finished rows.</p>
+
+  <div class="footer">See also: <a href="tools.htm">24 Built-in Tools</a> &bull; <a href="safety.htm">Safety &amp; /undo</a></div>
+</div>
+</body>
+</html>

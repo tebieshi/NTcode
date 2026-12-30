@@ -1,0 +1,43 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>Legacy Windows Tips &amp; Troubleshooting</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+<div class="banner">
+  <div class="banner-kicker">NTcode 1.8.0 Help</div>
+  <h1>Legacy Windows Tips &amp; Troubleshooting</h1>
+</div>
+<div class="content">
+  <h2>Stock Windows 2000 SP4 Quirks</h2>
+  <ul>
+    <li><b>Missing CLI binaries:</b> Stock Win2K lacks <code>timeout.exe</code>, <code>tasklist.exe</code>, <code>taskkill.exe</code>, <code>wmic.exe</code>, <code>reg.exe</code>, <code>sc.exe</code>, and PowerShell. Prefer NTcode's built-in tools (<code>sys_inspect</code>, <code>reg_query</code>, <code>svc_manage</code>) and use <code>ping -n &lt;sec+1&gt; 127.0.0.1 &gt;nul</code> or <code>WScript.Sleep</code> for delays.</li>
+    <li><b>XMLHTTP ProgID:</b> Stock Win2K SP4 lacks <code>MSXML2.XMLHTTP</code>; fall back to <code>Microsoft.XMLHTTP</code>.</li>
+    <li><b>IE5 &amp; JSON:</b> IE5 (1999) predates <code>application/json</code> and prompts to download it. NTcode's TLS proxy automatically returns <code>text/plain</code> to <code>MSIE</code> user agents on <code>/_ntcode/status</code>.</li>
+    <li><b>Occluded window screenshots:</b> Windows 2000 lacks <code>PrintWindow</code>, so <code>screen_capture(hwnd=...)</code> briefly brings the target window forward, captures via <code>BitBlt</code>, and restores focus back to NTcode.</li>
+    <li><b>Job Object cleanup:</b> Foreground <code>proc_exec</code> calls <code>TerminateJobObject</code> on exit (required on NT 5.0). Always launch persistent GUI apps with <code>proc_exec(background=true, is_daemon=true)</code> or <code>WScript.Shell.Run</code>.</li>
+  </ul>
+
+  <h2>Windows XP SP3 &amp; Windows 7 SP1 Notes</h2>
+  <ul>
+    <li><b>Zero-flicker capture:</b> On XP SP3 and Win7, <code>screen_capture(hwnd=...)</code> uses dynamic <code>user32.dll!PrintWindow</code> first, capturing occluded windows cleanly without stealing focus.</li>
+    <li><b>Port ownership PIDs:</b> Dynamic <code>GetExtendedTcpTable</code> provides owning PIDs on XP SP2+ and Win7+.</li>
+    <li><b>WoW64 &amp; UAC:</b> On 64-bit Windows 7, <code>reg_query</code>/<code>reg_write</code> handle Registry views safely, and <code>OsCaps</code> reports admin/UAC/elevation status.</li>
+    <li><b>HTML Help blocking:</b> NTcode extracts <code>ntcode.chm</code> locally from its embedded resource without an Internet <code>Zone.Identifier</code> stream, avoiding XP SP2+ / Win7 "Navigation to the webpage was canceled" warnings.</li>
+  </ul>
+
+  <h2>Common Fixes</h2>
+  <ul>
+    <li><b>Self-update over HTTP:</b>
+<pre>ntcode.exe --applet curl -o "%USERPROFILE%\My Documents\NTcode\ntcode_new.exe" http://HOST:8080/ntcode.exe &amp;&amp; move /Y "%USERPROFILE%\My Documents\NTcode\ntcode_new.exe" "%USERPROFILE%\My Documents\NTcode\ntcode.exe"</pre>
+    </li>
+    <li><b>Force console mode:</b> Run <code>ntcode.exe --cli</code> if a shortcut launches the GUI unexpectedly.</li>
+    <li><b>Run built-in diagnostics:</b> <code>ntcode.exe --self-test</code> verifies SQLite, PCRE2, COM, and TLS connectivity.</li>
+  </ul>
+
+  <div class="footer">NTcode 1.8.0 &bull; <a href="index.htm">Back to Welcome</a></div>
+</div>
+</body>
+</html>

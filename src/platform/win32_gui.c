@@ -24,6 +24,7 @@
 #include "net/mcp_client.h"
 #include "platform/install_helper.h"
 #include "platform/utf.h"
+#include "platform/win32_help.h"
 #include "platform/win32_imgview.h"
 #include "platform/win32_riched_img.h"
 #include "tools/fs_tools.h"
@@ -169,6 +170,7 @@ enum {
     IDM_TOOLS_ACTIVITY,
     IDM_TOOLS_TLS_PROXY,
 
+    IDM_HELP_TOPICS,
     IDM_HELP_COMMANDS,
     IDM_HELP_ABOUT,
 
@@ -3125,6 +3127,10 @@ static void show_settings_dialog(GuiState *g) {
             ss.done = 1;
             break;
         }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) {
+            nt_help_open_topic(dlg, g->hinst, "getting-started.htm");
+            continue;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
             int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
             int next_tab = (ss.active_tab + dir + 3) % 3;
@@ -3670,6 +3676,10 @@ static void show_inspector_dialog(GuiState *g) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             is.done = 1;
             break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) {
+            nt_help_open_topic(dlg, g->hinst, "safety.htm");
+            continue;
         }
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
@@ -5557,6 +5567,8 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_tools, L"&Tools");
 
     HMENU m_help = CreatePopupMenu();
+    AppendMenuW(m_help, MF_STRING, IDM_HELP_TOPICS, L"&Help Topics...\tF1");
+    AppendMenuW(m_help, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_help, MF_STRING, IDM_HELP_COMMANDS, L"&Slash Commands (/help)");
     AppendMenuW(m_help, MF_STRING, IDM_HELP_ABOUT, L"&About NTcode...");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_help, L"&Help");
@@ -6450,6 +6462,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         start_worker(g, "/caps", 1);
                     }
                     return 0;
+                case IDM_HELP_TOPICS:
+                    nt_help_open_topic(g->hwnd, g->hinst, "index.htm");
+                    return 0;
                 case IDM_HELP_COMMANDS:
                     if (!g->is_busy) {
                         append_transcript_line(g, NT_COL_CYAN, "\n> /help");
@@ -6773,6 +6788,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DESTROY:
             KillTimer(hwnd, IDT_ACTIVITY_TIMER);
             nt_imgview_close_all();
+            nt_help_close_all();
             remove_tray_icon(g);
             PostQuitMessage(0);
             return 0;
@@ -7068,6 +7084,10 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
         if (msg.message == WM_KEYDOWN && msg.wParam == 'T' &&
             (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
             toggle_activity_panel(&g);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) {
+            nt_help_open_topic(g.hwnd, g.hinst, "index.htm");
             continue;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F3) {

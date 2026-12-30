@@ -2,6 +2,22 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.8.0] - 2026-12-29
+
+### Added
+- **Embedded Compiled HTML Help (`.chm`) Rich Help (`scripts/gen_chm.py`, `docs/help/*`, `src/platform/win32_help.h/.c`):**
+  - Pure-Python ITSF v3 `.chm` compiler with built-in `--verify` roundtrip validator (zero third-party build deps, zero binary blobs checked into git).
+  - 10 classic MSDN / Win2K Resource Kit-styled HTML 4.01 help topics (IE5/IE6/IE8-safe CSS), collapsible Contents tree, 50-entry alphabetical Index, and Favorites tab (no broken Search tab).
+  - Embedded as `RCDATA` resource `202` and extracted on demand to `Documents\NTcode\ntcode.chm` (without `Zone.Identifier` blocking on XP SP2+/Win7). Launches via dynamic `hhctrl.ocx!HtmlHelpW` with `hh.exe` fallback, zero new static DLL imports, and `HH_CLOSE_ALL` on exit.
+  - Wired to **Help → Help Topics... (`F1`)**, main window **`F1`**, context-sensitive **`F1`** in **Settings** (`getting-started.htm`) and **Undo / Mutations Inspector** (`safety.htm`).
+
+### Fixed
+- **Capture prompt hint (`src/core/agent_loop.c`):** Added explicit guidance that `screen_capture(hwnd=...)` handles occluded windows automatically so the model skips redundant `win32_ui(focus)` calls.
+- **Zero compiler warnings (`src/platform/win32_riched_img.cpp`):** Marked `StaticBmpDataObject final` and invoked explicit destructor + `free(this)` in `Release()` to eliminate `-Wdelete-non-virtual-dtor`.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.8.0`.
+
 ## [1.7.2] - 2026-12-29
 
 ### Added
