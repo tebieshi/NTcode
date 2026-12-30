@@ -2,6 +2,15 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.9.3] - 2026-12-30
+
+### Security & Dependencies
+- **Upgraded mbedTLS `3.6.3` → `3.6.8` LTS (`scripts/fetch_deps.sh`):** Updated to the latest 3.6 LTS security and bug-fix release. Made `fetch_deps.sh` version-aware via `third_party/mbedtls/.ntcode-version` so existing checkouts re-extract cleanly on upgrades.
+- **Win2K SP4 / XP Compatibility Verified:** Clean cross-compile passes with `0` warnings in `src/`, `pei-i386` Subsystem `5.0`, the exact same `10` stock Win2K SP4 DLLs (`435` imported symbols, zero `bcrypt.dll`/`getaddrinfo`/`GetTickCount64`), and `0` `%xmm` SSE instructions.
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.9.3`, and updated active `mbedTLS 3.6.8` references in `README.md`, `THIRD_PARTY_LICENSES.md`, and embedded `.chm` help pages.
+
 ## [1.9.2] - 2026-12-30
 
 ### Added

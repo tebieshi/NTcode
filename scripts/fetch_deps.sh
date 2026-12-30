@@ -12,7 +12,7 @@ YYJSON_VER="0.10.0"
 SQLITE_AMALG="sqlite-amalgamation-3490100"
 SQLITE_YEAR="2025"
 PCRE2_VER="10.45"
-MBEDTLS_VER="3.6.3"
+MBEDTLS_VER="3.6.8"
 DEJAVU_VER="2.37"
 
 fetch() {
@@ -64,15 +64,16 @@ else
 fi
 
 # 4. mbedTLS 3.6 LTS (official release tarball with pre-generated files)
-if [[ ! -f "$TP_DIR/mbedtls/CMakeLists.txt" ]]; then
+if [[ ! -f "$TP_DIR/mbedtls/CMakeLists.txt" ]] || [[ "$(cat "$TP_DIR/mbedtls/.ntcode-version" 2>/dev/null || true)" != "$MBEDTLS_VER" ]]; then
     TAR="$DL_DIR/mbedtls-${MBEDTLS_VER}.tar.bz2"
     fetch "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VER}/mbedtls-${MBEDTLS_VER}.tar.bz2" "$TAR"
     rm -rf "$TP_DIR/mbedtls"
     mkdir -p "$TP_DIR/mbedtls"
     tar -xjf "$TAR" -C "$TP_DIR/mbedtls" --strip-components=1
+    printf '%s\n' "$MBEDTLS_VER" > "$TP_DIR/mbedtls/.ntcode-version"
     echo "Extracted mbedTLS ${MBEDTLS_VER}"
 else
-    echo "mbedtls already present"
+    echo "mbedtls ${MBEDTLS_VER} already present"
 fi
 
 # 5. stb_image_write.h & stb_image.h (public-domain single-header PNG/BMP/JPEG codec)

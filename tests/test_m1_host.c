@@ -2104,7 +2104,7 @@ int main(void) {
     fails += test_md_gif_image_target();
     fails += test_http_redirect_helpers();
     if (fails == 0) {
-        printf("All 47 v1.9.2 host tests PASSED.\n");
+        printf("All 47 v1.9.3 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

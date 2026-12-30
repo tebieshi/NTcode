@@ -6,7 +6,7 @@ NTcode statically links or embeds the following third-party components. Source a
 
 | Component | Version | License | Role in NTcode |
 | :--- | :--- | :--- | :--- |
-| [mbedTLS](https://github.com/Mbed-TLS/mbedtls) | 3.6.3 | Apache-2.0 (elected from dual Apache-2.0 OR GPL-2.0-or-later) | TLS 1.3/1.2 client, X.509 verification, SHA-256 |
+| [mbedTLS](https://github.com/Mbed-TLS/mbedtls) | 3.6.8 | Apache-2.0 (elected from dual Apache-2.0 OR GPL-2.0-or-later) | TLS 1.3/1.2 client, X.509 verification, SHA-256 |
 | ↳ `everest` (bundled in mbedTLS) | — | Apache-2.0 | Verified Curve25519 implementation (Project Everest / HACL*) |
 | ↳ `p256-m` (bundled in mbedTLS) | — | Apache-2.0 (elected from dual Apache-2.0 OR GPL-2.0-or-later) | Compact NIST P-256 ECDH/ECDSA (Manuel Pégourié-Gonnard) |
 | [PCRE2](https://github.com/PCRE2Project/pcre2) | 10.45 | BSD-3-Clause WITH PCRE2-exception | UTF-8 regular expressions (`fs_grep`, `rg` applet) |
@@ -21,7 +21,7 @@ NTcode statically links or embeds the following third-party components. Source a
 
 ## Notices
 
-### mbedTLS 3.6.3 (Apache-2.0)
+### mbedTLS 3.6.8 (Apache-2.0)
 
 Mbed TLS is dual-licensed under Apache-2.0 OR GPL-2.0-or-later. NTcode elects the **Apache License, Version 2.0**: <https://www.apache.org/licenses/LICENSE-2.0>.
 

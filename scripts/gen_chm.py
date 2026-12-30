@@ -10,13 +10,13 @@ import sys
 import uuid
 from typing import List, Tuple
 
-HELP_TITLE = "NTcode 1.9.2 Help"
+HELP_TITLE = "NTcode 1.9.3 Help"
 DEFAULT_TOPIC = "index.htm"
 WINDOW_NAME = "Main"
 
 # Table of contents entries: (title, local_path_or_None_for_book, children)
 TOC_TREE = [
-    ("Welcome to NTcode 1.9.2", "index.htm", []),
+    ("Welcome to NTcode 1.9.3", "index.htm", []),
     ("Getting Started & Configuration", "getting-started.htm", []),
     ("GUI Tour, Themes & Image Viewer", "gui.htm", []),
     ("Safety, Approval Modes & /undo", "safety.htm", []),
