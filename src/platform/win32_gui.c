@@ -375,6 +375,7 @@ typedef struct GuiState {
     HCURSOR cur_hsplit;
     HCURSOR cur_hand;
     HIMAGELIST h_cap_iml;
+    HANDLE h_sym_font;
 
     int side_w;
     int ws_pane_h;
@@ -914,6 +915,10 @@ static LRESULT CALLBACK transcript_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
     return CallWindowProcW(g->orig_transcript_proc, hwnd, msg, wp, lp);
 }
 
+static int is_sym_fallback_wchar(wchar_t ch) {
+    return (ch >= 0x2190 && ch <= 0x27BF) || ch == 0x2139;
+}
+
 static void riched_append_fmt_link(GuiState *g, const char *utf8, size_t len,
                                    COLORREF fg, int has_bg, COLORREF bg,
                                    int bold, int italic, int underline,
@@ -921,13 +926,17 @@ static void riched_append_fmt_link(GuiState *g, const char *utf8, size_t len,
                                    const char *link_url, size_t link_url_len,
                                    int link_is_titled) {
     if (!g || !g->h_transcript || !utf8 || len == 0) return;
-    char *tmp = (char *)malloc(len + 1);
-    if (!tmp) return;
-    memcpy(tmp, utf8, len);
-    tmp[len] = '\0';
-    wchar_t *w = nt_utf8_to_utf16(tmp);
-    free(tmp);
+    int has_sym = (g->h_sym_font != NULL);
+    NtStrBuf norm;
+    nt_sb_init(&norm);
+    nt_md_normalize_display_glyphs(utf8, len, has_sym, &norm);
+    wchar_t *w = nt_utf8_to_utf16(norm.data ? norm.data : "");
+    nt_sb_free(&norm);
     if (!w) return;
+    if (w[0] == L'\0') {
+        free(w);
+        return;
+    }
 
     CHARRANGE cr = { -1, -1 };
     SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
@@ -948,9 +957,27 @@ static void riched_append_fmt_link(GuiState *g, const char *utf8, size_t len,
                    (underline ? CFE_UNDERLINE : 0) |
                    (has_bg ? 0 : CFE_AUTOBACKCOLOR);
     cf.yHeight = y_height;
-    wcscpy(cf.szFaceName, mono ? L"Courier New" : L"Tahoma");
-    SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
-    SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
+
+    const wchar_t *base_face = mono ? L"Courier New" : L"Tahoma";
+    if (!has_sym) {
+        wcscpy(cf.szFaceName, base_face);
+        SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
+        SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)w);
+    } else {
+        size_t pos = 0;
+        while (w[pos]) {
+            int want_sym = is_sym_fallback_wchar(w[pos]);
+            size_t end = pos + 1;
+            while (w[end] && is_sym_fallback_wchar(w[end]) == want_sym) ++end;
+            wchar_t saved = w[end];
+            w[end] = L'\0';
+            wcscpy(cf.szFaceName, want_sym ? L"DejaVu Sans" : base_face);
+            SendMessageW(g->h_transcript, EM_SETCHARFORMAT, (WPARAM)SCF_SELECTION, (LPARAM)&cf);
+            SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)(w + pos));
+            w[end] = saved;
+            pos = end;
+        }
+    }
     free(w);
 
     if (link_url && link_url_len > 0) {
@@ -2887,7 +2914,7 @@ static void show_settings_dialog(GuiState *g) {
     else if (nt_stricmp(g->cfg->reasoning_effort, "xhigh") == 0) esel = 4;
     SendMessageW(ss.h_effort, CB_SETCURSEL, (WPARAM)esel, 0);
 
-    ss.h_trust = CreateWindowExW(0, L"BUTTON", L"Trust current directory (auto-allow edits inside CWD)",
+    ss.h_trust = CreateWindowExW(0, L"BUTTON", L"Always trust workspace (auto-allow edits inside CWD)",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                                  12, 166, pw - 24, 20, p0, (HMENU)(intptr_t)ID_SET_TRUST_CWD, g->hinst, NULL);
     SendMessageW(ss.h_trust, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
@@ -5498,7 +5525,7 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_CONFIRM, L"&Confirm (ask on mutations)");
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_YOLO, L"&YOLO (auto-approve + /undo)");
     AppendMenuW(m_mode, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_mode, MF_STRING, IDM_MODE_TRUST_CWD, L"&Trust Current Directory");
+    AppendMenuW(m_mode, MF_STRING, IDM_MODE_TRUST_CWD, L"Always &Trust Workspace");
     AppendMenuW(m_mode, MF_STRING, IDM_MODE_JUDGE, L"Stage-2 LLM Approval &Judge (Confirm)");
     AppendMenuW(mbar, MF_POPUP, (UINT_PTR)m_mode, L"&Mode");
 
@@ -6771,6 +6798,16 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     GuiState g;
     memset(&g, 0, sizeof(g));
     g.hinst = GetModuleHandleW(NULL);
+    HRSRC hres_f = FindResourceW(g.hinst, MAKEINTRESOURCEW(201), MAKEINTRESOURCEW(10)); /* RT_RCDATA */
+    if (hres_f) {
+        HGLOBAL hglob_f = LoadResource(g.hinst, hres_f);
+        DWORD sz_f = SizeofResource(g.hinst, hres_f);
+        void *ptr_f = hglob_f ? LockResource(hglob_f) : NULL;
+        if (ptr_f && sz_f > 0) {
+            DWORD nfonts = 0;
+            g.h_sym_font = AddFontMemResourceEx(ptr_f, sz_f, 0, &nfonts);
+        }
+    }
     g.cfg = cfg;
     g.caps = caps;
     g.side_w = 210;
@@ -7116,6 +7153,10 @@ cleanup:
     UnregisterClassW(NTCODE_PROVIDER_CLASS, g.hinst);
     UnregisterClassW(NTCODE_INSPECTOR_CLASS, g.hinst);
     UnregisterClassW(NTCODE_SESSIONS_CLASS, g.hinst);
+    if (g.h_sym_font) {
+        RemoveFontMemResourceEx(g.h_sym_font);
+        g.h_sym_font = NULL;
+    }
     if (g.h_riched) FreeLibrary(g.h_riched);
     if (SUCCEEDED(hr_ole)) OleUninitialize();
     g_state = NULL;
@@ -7610,7 +7651,7 @@ int nt_gui_run_setup_wizard(NtConfig *cfg, const NtOsCaps *caps,
     SendMessageW(ws.h_mode, CB_SETCURSEL, (WPARAM)msel, 0);
     y += 38;
 
-    ws.h_trust = CreateWindowExW(0, L"BUTTON", L"Trust current directory (auto-allow edits inside CWD)",
+    ws.h_trust = CreateWindowExW(0, L"BUTTON", L"Always trust workspace (auto-allow edits inside CWD)",
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 126, y, 354, 20, hwnd, NULL, hinst, NULL);
     SendMessageW(ws.h_trust, BM_SETCHECK, cfg->trust_cwd ? BST_CHECKED : BST_UNCHECKED, 0);
     for (int i = 0; i < 12; ++i) SendMessageW(ws.p1[i], WM_SETFONT, (WPARAM)ws.font_ui, TRUE);

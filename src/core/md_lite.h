@@ -63,6 +63,12 @@ void nt_md_free_cells(char **cells, size_t count);
 /* Local image link detection (.png, .bmp, .jpg, .jpeg) with file:// and %XX handling. */
 int  nt_md_is_local_image_target(const char *url, size_t url_len, char *path_out, size_t path_cap);
 
+/* Normalize UTF-8 text for Win2K/XP RichEdit display without mutating stored history.
+ * When has_sym_font != 0, preserves BMP symbol glyphs (arrows/math/dingbats/box drawing)
+ * and upgrades common emoji equivalents (e.g. U+2705 -> U+2713); when 0, maps them to ASCII.
+ * Always normalizes sneaky spaces/hyphens, strips VS16/ZWJ/ZWSP, and maps non-BMP emojis. */
+int  nt_md_normalize_display_glyphs(const char *utf8, size_t len, int has_sym_font, NtStrBuf *out);
+
 #ifdef __cplusplus
 }
 #endif

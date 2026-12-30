@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.7.1 LANGUAGES C CXX)
+project(ntcode VERSION 1.7.2 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -21,6 +21,7 @@ foreach(req
     "${TP_DIR}/mbedtls/CMakeLists.txt"
     "${TP_DIR}/stb/stb_image_write.h"
     "${TP_DIR}/stb/stb_image.h"
+    "${TP_DIR}/fonts/DejaVuSans.ttf"
     "${CMAKE_SOURCE_DIR}/src/net/ca_bundle_data.c"
 )
     if(NOT EXISTS "${req}")
@@ -122,6 +123,7 @@ target_include_directories(ntcode PRIVATE
     src
     "${TP_DIR}/pcre2/src"
     "${TP_DIR}/stb"
+    "${TP_DIR}/fonts"
     "${CMAKE_BINARY_DIR}/pcre2"
 )
 

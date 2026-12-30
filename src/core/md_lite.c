@@ -568,3 +568,200 @@ int nt_md_is_local_image_target(const char *url, size_t url_len, char *path_out,
     }
     return 1;
 }
+
+static size_t md_decode_utf8_cp(const char *s, size_t len, unsigned *cp_out) {
+    unsigned char c0 = (unsigned char)s[0];
+    if (c0 < 0x80u) {
+        *cp_out = c0;
+        return 1;
+    }
+    if ((c0 & 0xE0u) == 0xC0u && len >= 2) {
+        unsigned char c1 = (unsigned char)s[1];
+        if ((c1 & 0xC0u) == 0x80u) {
+            unsigned cp = ((unsigned)(c0 & 0x1Fu) << 6) | (unsigned)(c1 & 0x3Fu);
+            if (cp >= 0x80u) { *cp_out = cp; return 2; }
+        }
+    } else if ((c0 & 0xF0u) == 0xE0u && len >= 3) {
+        unsigned char c1 = (unsigned char)s[1];
+        unsigned char c2 = (unsigned char)s[2];
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            unsigned cp = ((unsigned)(c0 & 0x0Fu) << 12) |
+                          ((unsigned)(c1 & 0x3Fu) << 6) |
+                          (unsigned)(c2 & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                *cp_out = cp;
+                return 3;
+            }
+        }
+    } else if ((c0 & 0xF8u) == 0xF0u && len >= 4) {
+        unsigned char c1 = (unsigned char)s[1];
+        unsigned char c2 = (unsigned char)s[2];
+        unsigned char c3 = (unsigned char)s[3];
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+            unsigned cp = ((unsigned)(c0 & 0x07u) << 18) |
+                          ((unsigned)(c1 & 0x3Fu) << 12) |
+                          ((unsigned)(c2 & 0x3Fu) << 6) |
+                          (unsigned)(c3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                *cp_out = cp;
+                return 4;
+            }
+        }
+    }
+    return 0;
+}
+
+int nt_md_normalize_display_glyphs(const char *utf8, size_t len, int has_sym_font, NtStrBuf *out) {
+    if (!out) return -1;
+    nt_sb_clear(out);
+    if (!utf8 || len == 0) return 0;
+
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c0 = (unsigned char)utf8[i];
+        if (c0 < 0x80u) {
+            nt_sb_append_char(out, (char)c0);
+            ++i;
+            continue;
+        }
+        unsigned cp = 0;
+        size_t adv = md_decode_utf8_cp(utf8 + i, len - i, &cp);
+        if (adv == 0) {
+            nt_sb_append_char(out, utf8[i]);
+            ++i;
+            continue;
+        }
+
+        /* Always strip invisible tofu-makers & skin-tone modifiers. */
+        if ((cp >= 0x200Bu && cp <= 0x200Fu) ||
+            cp == 0x2060u || cp == 0xFE0Eu || cp == 0xFE0Fu || cp == 0xFEFFu ||
+            (cp >= 0x1F3FBu && cp <= 0x1F3FFu)) {
+            i += adv;
+            continue;
+        }
+
+        /* Always normalize sneaky hyphens and narrow/hair spaces. */
+        if (cp == 0x2010u || cp == 0x2011u || cp == 0x2012u) {
+            nt_sb_append_char(out, '-');
+            i += adv;
+            continue;
+        }
+        if ((cp >= 0x2000u && cp <= 0x200Au) || cp == 0x202Fu || cp == 0x205Fu) {
+            nt_sb_append_char(out, ' ');
+            i += adv;
+            continue;
+        }
+
+        /* Color-emoji BMP/SMP equivalents -> real BMP symbol (or ASCII fallback). */
+        switch (cp) {
+            case 0x2705u: /* white heavy check mark */
+                nt_sb_append_str(out, has_sym_font ? "\xE2\x9C\x93" : "[OK]");
+                i += adv; continue;
+            case 0x274Cu: /* cross mark */
+            case 0x274Eu:
+                nt_sb_append_str(out, has_sym_font ? "\xE2\x9C\x97" : "[X]");
+                i += adv; continue;
+            case 0x2B50u: /* star */
+                nt_sb_append_str(out, has_sym_font ? "\xE2\x98\x85" : "*");
+                i += adv; continue;
+            case 0x2757u:
+            case 0x2755u:
+                nt_sb_append_char(out, '!');
+                i += adv; continue;
+            case 0x2753u:
+            case 0x2754u:
+                nt_sb_append_char(out, '?');
+                i += adv; continue;
+            case 0x26AAu:
+            case 0x26ABu:
+            case 0x1F534u:
+            case 0x1F535u:
+            case 0x1F7E0u:
+            case 0x1F7E1u:
+            case 0x1F7E2u:
+            case 0x1F7E3u:
+            case 0x1F7E4u:
+                nt_sb_append_str(out, "\xE2\x80\xA2"); /* Tahoma-native bullet */
+                i += adv; continue;
+            default:
+                break;
+        }
+
+        /* When no embedded symbol font is loaded, degrade common BMP symbols to ASCII. */
+        if (!has_sym_font) {
+            const char *asc = NULL;
+            switch (cp) {
+                case 0x2192u: asc = "->"; break;
+                case 0x2190u: asc = "<-"; break;
+                case 0x2194u: asc = "<->"; break;
+                case 0x2191u: asc = "^"; break;
+                case 0x2193u: asc = "v"; break;
+                case 0x21D2u: asc = "=>"; break;
+                case 0x21D0u: asc = "<="; break;
+                case 0x21D4u: asc = "<=>"; break;
+                case 0x2212u: asc = "-"; break;
+                case 0x2260u: asc = "!="; break;
+                case 0x2264u: asc = "<="; break;
+                case 0x2265u: asc = ">="; break;
+                case 0x2248u: asc = "~="; break;
+                case 0x221Eu: asc = "inf"; break;
+                case 0x2713u:
+                case 0x2714u: asc = "[OK]"; break;
+                case 0x2717u:
+                case 0x2718u: asc = "[X]"; break;
+                case 0x26A0u: asc = "[!]"; break;
+                case 0x2139u: asc = "[i]"; break;
+                case 0x2610u: asc = "[ ]"; break;
+                case 0x2611u: asc = "[x]"; break;
+                case 0x2612u: asc = "[X]"; break;
+                case 0x2605u:
+                case 0x2606u: asc = "*"; break;
+                case 0x23F1u:
+                case 0x23F3u:
+                case 0x231Bu: asc = "[wait]"; break;
+                default: break;
+            }
+            if (asc) {
+                nt_sb_append_str(out, asc);
+                i += adv;
+                continue;
+            }
+        }
+
+        /* Non-BMP emojis (U+1F000..U+1FAFF): Win2K cmap format 4 cannot render these. */
+        if (cp >= 0x1F000u && cp <= 0x1FAFFu) {
+            const char *tag = NULL;
+            switch (cp) {
+                case 0x1F50Du: case 0x1F50Eu: tag = "[search]"; break;
+                case 0x1F4C1u: case 0x1F4C2u: tag = "[dir]"; break;
+                case 0x1F4C4u: case 0x1F4DDu: case 0x1F4CBu: tag = "[file]"; break;
+                case 0x1F527u: case 0x1F528u: case 0x1F6E0u: tag = "[tool]"; break;
+                case 0x1F4A1u: tag = "[tip]"; break;
+                case 0x1F512u: tag = "[lock]"; break;
+                case 0x1F513u: tag = "[unlock]"; break;
+                case 0x1F4E6u: tag = "[pkg]"; break;
+                case 0x1F4F7u: case 0x1F4F8u: case 0x1F5BCu: tag = "[img]"; break;
+                case 0x1F41Bu: tag = "[bug]"; break;
+                case 0x1F4CCu: case 0x1F4CDu: tag = "[pin]"; break;
+                case 0x1F517u: tag = "[link]"; break;
+                case 0x1F680u: tag = "[go]"; break;
+                case 0x1F389u: case 0x1F38Au: tag = "[!]"; break;
+                case 0x1F5A5u: case 0x1F4BBu: tag = "[pc]"; break;
+                case 0x1F310u: tag = "[web]"; break;
+                case 0x1F525u: tag = "[hot]"; break;
+                default:
+                    if (cp >= 0x1F550u && cp <= 0x1F567u) tag = "[wait]";
+                    else tag = "[*]";
+                    break;
+            }
+            nt_sb_append_str(out, tag);
+            i += adv;
+            continue;
+        }
+
+        /* Preserve all other BMP characters (including symbols for DejaVu Sans). */
+        nt_sb_append(out, utf8 + i, adv);
+        i += adv;
+    }
+    return 0;
+}

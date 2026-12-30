@@ -2,6 +2,18 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.7.2] - 2026-12-29
+
+### Added
+- **Hybrid Unicode Symbol & Emoji Display (`src/core/md_lite.h/.c`, `src/platform/win32_gui.c`, `assets/ntcode.rc`):** Embedded `DejaVuSans.ttf` (2.37) as an `RCDATA` resource loaded purely in-memory via stock Win2K `AddFontMemResourceEx`. Normal transcript runs stay in hand-hinted `Tahoma`/`Courier New`, while BMP symbols (`→ ← ✓ ✗ ⚠ ☐ ☑ ★ ≠ ≤ ≥ ≈`, math, box drawing) switch seamlessly to `DejaVu Sans`. `nt_md_normalize_display_glyphs()` strips invisible variation selectors/ZWSP/ZWJ, normalizes sneaky narrow spaces/hyphens, upgrades `✅`/`❌`/`⭐`, and maps non-BMP emojis to concise tags (`[*]` for unmapped) without mutating stored history.
+- **Smart `screen_capture(hwnd=...)` (`src/tools/vision_tools.c`, `src/core/tools_dispatch.c`):** Tries dynamic `user32.dll!PrintWindow` first on XP/Vista/Win7 to capture occluded windows cleanly without stealing focus or flickering; falls back to automatic focus-capture-restore `BitBlt` on Windows 2000 SP4 (or iconic windows / blank `PrintWindow`). Added optional `bring_to_front` (default `true`) and `"capture_method"` in the JSON response.
+- **Auto-Launch GUI on Explorer Double-Click (`src/main.c`):** Automatically launches the native GUI (and Setup Wizard on first run) when double-clicked from Explorer (`GetConsoleProcessList == 1` on XP+; fresh `(0,0)` console / `explorer.exe` parent fallback on Win2K). Added `--cli` override to force console mode.
+
+### Changed
+- Renamed **"Trust current directory"** → **"Always trust workspace (auto-allow edits inside CWD)"** in Setup Wizard and Settings, and **Mode → Always Trust Workspace** in the menu bar.
+- Updated `scripts/fetch_deps.sh`, `CMakeLists.txt`, and `THIRD_PARTY_LICENSES.md` for `DejaVuSans.ttf`.
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, and Win32 `VS_VERSION_INFO` to `1.7.2`.
+
 ## [1.7.1] - 2026-12-29
 
 ### Added

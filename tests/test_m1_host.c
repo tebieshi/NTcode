@@ -1746,6 +1746,30 @@ static int test_md_lite_image_links(void) {
     return 0;
 }
 
+static int test_md_display_glyphs(void) {
+    NtStrBuf out;
+    nt_sb_init(&out);
+
+    /* With embedded symbol font: preserve BMP symbols, upgrade emoji equivalents,
+     * strip VS16/ZWSP/ZWJ, normalize spaces/hyphens, map non-BMP emojis. */
+    const char *s1 = "Help \xE2\x86\x92 About \xE2\x9C\x93 \xE2\x9A\xA0\xEF\xB8\x8F \xE2\x9C\x85 \xE2\x9D\x8C "
+                     "5:42\xE2\x80\xAF" "PM read\xE2\x80\x91only\xE2\x80\x8B\xE2\x80\x8D "
+                     "\xF0\x9F\x94\x8D \xF0\x9F\x9A\x80 \xF0\x9F\xA6\x84";
+    CHECK(nt_md_normalize_display_glyphs(s1, strlen(s1), 1, &out) == 0, "norm sym=1");
+    const char *exp1 = "Help \xE2\x86\x92 About \xE2\x9C\x93 \xE2\x9A\xA0 \xE2\x9C\x93 \xE2\x9C\x97 "
+                       "5:42 PM read-only [search] [go] [*]";
+    CHECK(out.data && strcmp(out.data, exp1) == 0, "sym=1 output exact");
+
+    /* Without embedded symbol font: ASCII fallback for BMP symbols. */
+    const char *s2 = "Help \xE2\x86\x92 About \xE2\x9A\xA0\xEF\xB8\x8F \xE2\x9C\x85 \xE2\x98\x90 \xE2\x98\x91";
+    CHECK(nt_md_normalize_display_glyphs(s2, strlen(s2), 0, &out) == 0, "norm sym=0");
+    CHECK(out.data && strcmp(out.data, "Help -> About [!] [OK] [ ] [x]") == 0, "sym=0 output exact");
+
+    nt_sb_free(&out);
+    printf("[PASS] md_display_glyphs\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -1785,8 +1809,9 @@ int main(void) {
     fails += test_judge_response_parser_and_config();
     fails += test_builtin_playbooks();
     fails += test_md_lite_image_links();
+    fails += test_md_display_glyphs();
     if (fails == 0) {
-        printf("All 37 v1.7.1 host tests PASSED.\n");
+        printf("All 38 v1.7.2 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

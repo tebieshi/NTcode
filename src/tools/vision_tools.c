@@ -97,6 +97,52 @@ static unsigned char *downscale_rgb(const unsigned char *src, int sw, int sh,
     return dst;
 }
 
+typedef BOOL (WINAPI *PFN_PrintWindow)(HWND, HDC, UINT);
+
+static void force_foreground_win(HWND target) {
+    if (!target || !IsWindow(target)) return;
+    if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+    HWND fg = GetForegroundWindow();
+    DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    DWORD cur_tid = GetCurrentThreadId();
+    if (fg_tid && fg_tid != cur_tid) AttachThreadInput(cur_tid, fg_tid, TRUE);
+    BringWindowToTop(target);
+    SetForegroundWindow(target);
+    if (fg_tid && fg_tid != cur_tid) AttachThreadInput(cur_tid, fg_tid, FALSE);
+}
+
+static int is_dib_all_black(const unsigned char *bgra, int w, int h) {
+    if (!bgra || w <= 0 || h <= 0) return 1;
+    size_t npix = (size_t)w * (size_t)h;
+    size_t step = (npix > 4096u) ? (npix / 4096u) : 1u;
+    for (size_t i = 0; i < npix; i += step) {
+        if (bgra[i * 4 + 0] != 0 || bgra[i * 4 + 1] != 0 || bgra[i * 4 + 2] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int read_hbitmap_bgra(HDC hMem, HBITMAP hBmp, int w, int h, unsigned char **out_bgra) {
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    unsigned char *bgra = (unsigned char *)malloc((size_t)w * (size_t)h * 4u);
+    if (!bgra) return -1;
+    int lines = GetDIBits(hMem, hBmp, 0, (UINT)h, bgra, &bi, DIB_RGB_COLORS);
+    if (lines != h) {
+        free(bgra);
+        return -1;
+    }
+    *out_bgra = bgra;
+    return 0;
+}
+
 char *nt_tool_screen_capture(const char *args_json,
                              NtStrBuf *attached_image_url_out,
                              char *attached_label_out,
@@ -127,28 +173,14 @@ char *nt_tool_screen_capture(const char *args_json,
     yyjson_val *av = yyjson_obj_get(root, "attach_image");
     int attach = yyjson_is_bool(av) ? (yyjson_get_bool(av) ? 1 : 0) : 1;
 
+    yyjson_val *bfv = yyjson_obj_get(root, "bring_to_front");
+    int bring_to_front = yyjson_is_bool(bfv) ? (yyjson_get_bool(bfv) ? 1 : 0) : 1;
+
     int scr_w = GetSystemMetrics(SM_CXSCREEN);
     int scr_h = GetSystemMetrics(SM_CYSCREEN);
     if (scr_w <= 0 || scr_h <= 0) {
         yyjson_doc_free(doc);
         return make_vis_error("GetSystemMetrics failed");
-    }
-
-    int cap_x = 0, cap_y = 0, cap_w = scr_w, cap_h = scr_h;
-    if (target) {
-        RECT rc;
-        if (GetWindowRect(target, &rc)) {
-            if (rc.left < 0) rc.left = 0;
-            if (rc.top < 0) rc.top = 0;
-            if (rc.right > scr_w) rc.right = scr_w;
-            if (rc.bottom > scr_h) rc.bottom = scr_h;
-            if (rc.right > rc.left && rc.bottom > rc.top) {
-                cap_x = rc.left;
-                cap_y = rc.top;
-                cap_w = rc.right - rc.left;
-                cap_h = rc.bottom - rc.top;
-            }
-        }
     }
 
     HDC hScreen = GetDC(NULL);
@@ -157,59 +189,118 @@ char *nt_tool_screen_capture(const char *args_json,
         return make_vis_error("GetDC(NULL) failed");
     }
     HDC hMem = CreateCompatibleDC(hScreen);
-    HBITMAP hBmp = CreateCompatibleBitmap(hScreen, cap_w, cap_h);
-    if (!hMem || !hBmp) {
-        if (hBmp) DeleteObject(hBmp);
-        if (hMem) DeleteDC(hMem);
+    if (!hMem) {
         ReleaseDC(NULL, hScreen);
         yyjson_doc_free(doc);
-        return make_vis_error("CreateCompatibleBitmap failed");
+        return make_vis_error("CreateCompatibleDC failed");
     }
 
-    HGDIOBJ old = SelectObject(hMem, hBmp);
-    BOOL blt_ok = BitBlt(hMem, 0, 0, cap_w, cap_h, hScreen, cap_x, cap_y, SRCCOPY | CAPTUREBLT);
-    SelectObject(hMem, old);
+    const char *method = "bitblt";
+    int cap_x = 0, cap_y = 0, cap_w = scr_w, cap_h = scr_h;
+    unsigned char *bgra = NULL;
 
-    if (!blt_ok) {
+    /* Path 1: On XP/Vista/Win7, try PrintWindow(hwnd) first so occluded windows capture cleanly
+     * without stealing focus or flickering. */
+    if (target && !IsIconic(target)) {
+        RECT rc;
+        if (GetWindowRect(target, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            int pw_w = rc.right - rc.left;
+            int pw_h = rc.bottom - rc.top;
+            HMODULE h_u32 = GetModuleHandleW(L"user32.dll");
+            union { FARPROC fp; PFN_PrintWindow fn; } u;
+            u.fp = h_u32 ? GetProcAddress(h_u32, "PrintWindow") : NULL;
+            if (u.fn) {
+                HBITMAP hBmp = CreateCompatibleBitmap(hScreen, pw_w, pw_h);
+                if (hBmp) {
+                    HGDIOBJ old = SelectObject(hMem, hBmp);
+                    BOOL pw_ok = u.fn(target, hMem, 0);
+                    SelectObject(hMem, old);
+                    if (pw_ok) {
+                        unsigned char *try_bgra = NULL;
+                        if (read_hbitmap_bgra(hMem, hBmp, pw_w, pw_h, &try_bgra) == 0 &&
+                            !is_dib_all_black(try_bgra, pw_w, pw_h)) {
+                            bgra = try_bgra;
+                            cap_w = pw_w;
+                            cap_h = pw_h;
+                            method = "print_window";
+                        } else {
+                            free(try_bgra);
+                        }
+                    }
+                    DeleteObject(hBmp);
+                }
+            }
+        }
+    }
+
+    /* Path 2: Win2K SP4 (no PrintWindow), iconic window, or fallback -> focus-capture-restore BitBlt. */
+    if (!bgra) {
+        HWND prev_fg = NULL;
+        int did_focus = 0;
+        if (target && bring_to_front) {
+            prev_fg = GetForegroundWindow();
+            if (prev_fg != target || IsIconic(target)) {
+                force_foreground_win(target);
+                RedrawWindow(target, NULL, NULL, RDW_UPDATENOW);
+                Sleep(140);
+                did_focus = 1;
+            }
+        }
+
+        if (target) {
+            RECT rc;
+            if (GetWindowRect(target, &rc)) {
+                if (rc.left < 0) rc.left = 0;
+                if (rc.top < 0) rc.top = 0;
+                if (rc.right > scr_w) rc.right = scr_w;
+                if (rc.bottom > scr_h) rc.bottom = scr_h;
+                if (rc.right > rc.left && rc.bottom > rc.top) {
+                    cap_x = rc.left;
+                    cap_y = rc.top;
+                    cap_w = rc.right - rc.left;
+                    cap_h = rc.bottom - rc.top;
+                }
+            }
+        }
+
+        HBITMAP hBmp = CreateCompatibleBitmap(hScreen, cap_w, cap_h);
+        if (!hBmp) {
+            if (did_focus && prev_fg && prev_fg != target && IsWindow(prev_fg)) {
+                force_foreground_win(prev_fg);
+            }
+            DeleteDC(hMem);
+            ReleaseDC(NULL, hScreen);
+            yyjson_doc_free(doc);
+            return make_vis_error("CreateCompatibleBitmap failed");
+        }
+
+        HGDIOBJ old = SelectObject(hMem, hBmp);
+        BOOL blt_ok = BitBlt(hMem, 0, 0, cap_w, cap_h, hScreen, cap_x, cap_y, SRCCOPY | CAPTUREBLT);
+        SelectObject(hMem, old);
+
+        if (did_focus && prev_fg && prev_fg != target && IsWindow(prev_fg)) {
+            force_foreground_win(prev_fg);
+        }
+
+        if (!blt_ok || read_hbitmap_bgra(hMem, hBmp, cap_w, cap_h, &bgra) != 0) {
+            DeleteObject(hBmp);
+            DeleteDC(hMem);
+            ReleaseDC(NULL, hScreen);
+            yyjson_doc_free(doc);
+            return make_vis_error(blt_ok ? "GetDIBits failed" : "BitBlt failed");
+        }
         DeleteObject(hBmp);
-        DeleteDC(hMem);
-        ReleaseDC(NULL, hScreen);
-        yyjson_doc_free(doc);
-        return make_vis_error("BitBlt failed");
+        method = did_focus ? "bitblt_focus" : "bitblt";
     }
 
-    /* Extract top-down 32-bit BGRA DIB (always DWORD-aligned rows on Win2K). */
-    BITMAPINFO bi;
-    memset(&bi, 0, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = cap_w;
-    bi.bmiHeader.biHeight = -cap_h; /* top-down */
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    unsigned char *bgra = (unsigned char *)malloc((size_t)cap_w * (size_t)cap_h * 4u);
-    unsigned char *rgb = (unsigned char *)malloc((size_t)cap_w * (size_t)cap_h * 3u);
-    if (!bgra || !rgb) {
-        free(bgra);
-        free(rgb);
-        DeleteObject(hBmp);
-        DeleteDC(hMem);
-        ReleaseDC(NULL, hScreen);
-        yyjson_doc_free(doc);
-        return make_vis_error("out of memory capturing screen");
-    }
-
-    int lines = GetDIBits(hMem, hBmp, 0, (UINT)cap_h, bgra, &bi, DIB_RGB_COLORS);
-    DeleteObject(hBmp);
     DeleteDC(hMem);
     ReleaseDC(NULL, hScreen);
 
-    if (lines != cap_h) {
+    unsigned char *rgb = (unsigned char *)malloc((size_t)cap_w * (size_t)cap_h * 3u);
+    if (!rgb) {
         free(bgra);
-        free(rgb);
         yyjson_doc_free(doc);
-        return make_vis_error("GetDIBits failed");
+        return make_vis_error("out of memory capturing screen");
     }
 
     size_t npix = (size_t)cap_w * (size_t)cap_h;
@@ -272,6 +363,7 @@ char *nt_tool_screen_capture(const char *args_json,
     yyjson_mut_obj_add_int(mdoc, mroot, "src_height", cap_h);
     yyjson_mut_obj_add_uint(mdoc, mroot, "bytes", (uint64_t)png.len);
     yyjson_mut_obj_add_bool(mdoc, mroot, "attached", attached != 0);
+    yyjson_mut_obj_add_str(mdoc, mroot, "capture_method", method);
     nt_sb_free(&png);
 
     char *res = yyjson_mut_write(mdoc, 0, NULL);

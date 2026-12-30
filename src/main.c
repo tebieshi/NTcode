@@ -3,6 +3,7 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -21,7 +22,69 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.7.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.7.2 (i686-nt5.0)"
+
+#ifdef _WIN32
+typedef DWORD (WINAPI *PFN_GetConsoleProcessList)(LPDWORD, DWORD);
+
+static int launched_by_double_click(int argc) {
+    if (argc != 1) return 0;
+    DWORD cm_in = 0, cm_out = 0;
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!GetConsoleMode(hin, &cm_in) || !GetConsoleMode(hout, &cm_out)) return 0;
+
+    /* XP / Vista / Win7: single process attached to console == Explorer double-click. */
+    HMODULE h_k32 = GetModuleHandleW(L"kernel32.dll");
+    union { FARPROC fp; PFN_GetConsoleProcessList fn; } u;
+    u.fp = h_k32 ? GetProcAddress(h_k32, "GetConsoleProcessList") : NULL;
+    if (u.fn) {
+        DWORD pids[4] = {0};
+        DWORD n = u.fn(pids, 4);
+        return (n == 1) ? 1 : 0;
+    }
+
+    /* Windows 2000 fallback: fresh (0,0) cursor or explorer.exe parent process. */
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(hout, &csbi) &&
+        csbi.dwCursorPosition.X == 0 && csbi.dwCursorPosition.Y == 0) {
+        return 1;
+    }
+    DWORD self_pid = GetCurrentProcessId();
+    DWORD parent_pid = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == self_pid) {
+                    parent_pid = pe.th32ParentProcessID;
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        if (parent_pid != 0) {
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID == parent_pid) {
+                        const wchar_t *base = wcsrchr(pe.szExeFile, L'\\');
+                        base = base ? (base + 1) : pe.szExeFile;
+                        if (_wcsicmp(base, L"explorer.exe") == 0) {
+                            CloseHandle(snap);
+                            return 1;
+                        }
+                        break;
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+        }
+        CloseHandle(snap);
+    }
+    return 0;
+}
+#endif
 
 #ifdef _WIN32
 static volatile LONG g_proxy_only_stop = 0;
@@ -38,6 +101,7 @@ static void print_usage(FILE *out) {
             "Usage:\n"
             "  ntcode [options]                          Start interactive chat/coding session\n"
             "  ntcode --gui [options]                    Launch native Windows 2000 GUI\n"
+            "  ntcode --cli [options]                    Force CLI mode (skip auto-GUI on double-click)\n"
             "  ntcode --setup [--gui]                    Run first-time setup wizard\n"
             "  ntcode [options] -p \"<prompt>\"            Run one-shot prompt\n"
             "  ntcode --init-config [path]               Write starter ntcode.json\n"
@@ -509,6 +573,7 @@ int main(int argc, char **argv) {
     int cli_plain = -1;
     int cli_verify_tls = -1;
     int cli_gui = 0;
+    int cli_force_cli = 0;
     int cli_keep_console = 0;
     int cli_setup = 0;
     int cli_proxy = -1;
@@ -544,6 +609,8 @@ int main(int argc, char **argv) {
             cli_plain = 1;
         } else if (strcmp(argv[i], "--gui") == 0) {
             cli_gui = 1;
+        } else if (strcmp(argv[i], "--cli") == 0) {
+            cli_force_cli = 1;
         } else if (strcmp(argv[i], "--setup") == 0) {
             cli_setup = 1;
         } else if (strcmp(argv[i], "--yolo") == 0 || strcmp(argv[i], "--cowboy") == 0) {
@@ -647,6 +714,13 @@ int main(int argc, char **argv) {
 
     NtOsCaps caps;
     nt_os_caps_probe(&caps);
+
+#ifdef _WIN32
+    if (!cli_gui && !cli_force_cli && !cli_setup && !one_shot && !cli_proxy_only &&
+        launched_by_double_click(argc)) {
+        cli_gui = 1;
+    }
+#endif
 
     int had_config_file = (cfg.config_path[0] != '\0');
     int had_explicit_conn = (cli_base_url != NULL || cli_api_key != NULL ||

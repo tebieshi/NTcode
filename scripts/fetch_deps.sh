@@ -13,6 +13,7 @@ SQLITE_AMALG="sqlite-amalgamation-3490100"
 SQLITE_YEAR="2025"
 PCRE2_VER="10.45"
 MBEDTLS_VER="3.6.3"
+DEJAVU_VER="2.37"
 
 fetch() {
     local url="$1"
@@ -88,6 +89,20 @@ if [[ ! -f "$TP_DIR/stb/stb_image.h" ]]; then
     echo "Fetched stb_image.h"
 else
     echo "stb_image.h already present"
+fi
+
+# 6. DejaVu Sans (hinted BMP symbol fallback font for Win2K/XP RichEdit)
+if [[ ! -f "$TP_DIR/fonts/DejaVuSans.ttf" ]]; then
+    TAR="$DL_DIR/dejavu-fonts-ttf-${DEJAVU_VER}.tar.bz2"
+    fetch "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-${DEJAVU_VER}.tar.bz2" "$TAR"
+    mkdir -p "$TP_DIR/fonts"
+    tar -xjf "$TAR" -C "$TP_DIR/fonts" --strip-components=2 \
+        "dejavu-fonts-ttf-${DEJAVU_VER}/ttf/DejaVuSans.ttf"
+    tar -xjf "$TAR" -C "$TP_DIR/fonts" --strip-components=1 \
+        "dejavu-fonts-ttf-${DEJAVU_VER}/LICENSE"
+    echo "Extracted DejaVuSans.ttf (${DEJAVU_VER})"
+else
+    echo "DejaVuSans.ttf already present"
 fi
 
 echo "All dependencies ready in $TP_DIR"
