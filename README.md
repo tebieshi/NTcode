@@ -131,7 +131,9 @@ ntcode.exe --applet jq [-r] [-e] [query] [file]
 
 *(Note: `curl -L` is accepted as a compatibility no-op; redirects are not followed.)*
 
-## Third-Party Licenses
+## License
+
+NTcode is licensed under the [Blue Oak Model License 1.0.0](LICENSE).
 
 See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for licenses and notices of vendored dependencies and embedded CA certificates.
 
