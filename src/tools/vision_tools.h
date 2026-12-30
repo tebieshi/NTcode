@@ -18,7 +18,7 @@ char *nt_tool_screen_capture(const char *args_json,
                              size_t attached_label_sz);
 
 /*
- * Decode raw PNG/BMP/JPEG bytes from disk and attach as data:image/png;base64,...
+ * Decode raw PNG/BMP/JPEG/GIF bytes from disk and attach as data:image/png;base64,...
  * (compositing alpha over white and downscaling if > 1024px or > 1 MB).
  */
 char *nt_vision_attach_image_bytes(const char *path,

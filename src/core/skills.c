@@ -258,6 +258,38 @@ static const NtBuiltinPlaybook BUILTIN_PLAYBOOKS[] = {
         "- Built-in `rg`, `curl` (modern TLS 1.2/1.3), and `jq` shims are automatically on `PATH` inside `proc_exec`.\r\n"
         "- Test scripts via `cscript //nologo script.vbs` or `proc_exec` and check exit code + output; re-read edited files/registry keys when correctness matters.\r\n"
         "- Use background jobs (`proc_exec(background=true, notify_on_exit=true)`) for long builds/checks and `is_daemon=true` for servers or watchers.\r\n"
+    },
+    {
+        "wayback-archive",
+        "Wayback Machine / Archive.org",
+        "Fetch raw archived pages, docs, and assets from web.archive.org via CDX and curl -L",
+        "---\r\n"
+        "name: wayback-archive\r\n"
+        "description: Fetch raw archived pages, docs, and assets from web.archive.org via CDX and curl -L\r\n"
+        "---\r\n\r\n"
+        "# Wayback Machine / Archive.org Retrieval Playbook\r\n\r\n"
+        "- Query the CDX JSON API first to locate clean HTTP 200 captures and exact `original` URLs:\r\n"
+        "  `curl -sSL -A \"NTcode/1.9.2\" \"https://web.archive.org/cdx/search/cdx?url=<target>&output=json&filter=statuscode:200&collapse=digest&limit=10\" | jq`\r\n"
+        "- Fetch raw unmodified HTML/CSS/JS using the `id_` flag (strips Wayback `wm-ipp` toolbar and rewritten URLs): `https://web.archive.org/web/<timestamp>id_/<original>`.\r\n"
+        "- Fetch raw original images using the `im_` flag: `https://web.archive.org/web/<timestamp>im_/<asset-url>`.\r\n"
+        "- Built-in `curl -sSL -A \"NTcode/1.9.2\" -o <file>` speaks modern TLS 1.3 and follows up to 5 HTTP 3xx redirects automatically (stripping auth/cookies cross-origin).\r\n"
+        "- Be polite to `web.archive.org`: pause 1-2 seconds (`ping -n 2 127.0.0.1 >nul`) between multi-asset downloads to avoid HTTP 429 rate limits.\r\n"
+        "- Save reference screenshots and downloaded `.png`/`.jpg`/`.bmp`/`.gif` assets into the workspace and inspect them visually with `fs_read`.\r\n"
+    },
+    {
+        "retro-web-dev",
+        "Retro Web & Classic Stacks",
+        "IE5/IE6 HTML 4.01 layouts, Classic ASP/ColdFusion, Jet .mdb databases, and live IE6 visual diffing",
+        "---\r\n"
+        "name: retro-web-dev\r\n"
+        "description: IE5/IE6 HTML 4.01 layouts, Classic ASP/ColdFusion, Jet .mdb databases, and live IE6 visual diffing\r\n"
+        "---\r\n\r\n"
+        "# Retro Web & Classic Server Stacks Playbook (IE5 / IE6)\r\n\r\n"
+        "- Target IE5/IE6 HTML 4.01 Quirks Mode: nested `<table>` grids (`cellpadding=\"0\" cellspacing=\"0\" border=\"0\"`), web-safe hex palettes, stock fonts (`Verdana`, `Tahoma`, `Arial`, `Times New Roman`), and strict ES3 JScript (`var`, no `let`/`const`/arrow functions/`fetch`).\r\n"
+        "- Prefer `.gif` and `.jpg` assets — IE6 lacks native 24-bit PNG alpha translucency without `DXImageTransform.Microsoft.AlphaImageLoader`.\r\n"
+        "- For Classic ASP, ColdFusion, or IIS apps needing a local database without Microsoft Access installed, create and seed a Jet 4.0 `.mdb` via `com_eval` using `ADOX.Catalog` and `ADODB.Connection` (`Provider=Microsoft.Jet.OLEDB.4.0`).\r\n"
+        "- Route live modern HTTPS API calls from Classic ASP, ColdFusion, or IE6 `Microsoft.XMLHTTP` through NTcode's loopback TLS 1.3 proxy (`http://127.0.0.1:8088/https://...`).\r\n"
+        "- Verify layouts live in `iexplore.exe`: launch detached via `proc_exec(background=true, is_daemon=true)`, inspect reference screenshots via `fs_read`, capture the IE6 window with `win32_ui` + `screen_capture(hwnd=..., attach_image=true)`, and iterate until the render matches.\r\n"
     }
 };
 
@@ -435,7 +467,7 @@ int nt_skills_install_playbook(const char *cwd, const char *name_or_all, int glo
         installed++;
     }
     if (installed == 0) {
-        if (errbuf && errlen) snprintf(errbuf, errlen, "unknown playbook '%s' (use all, win2k-hardening, hta-and-scripting, sys-diagnostics, or retro-dev-workflow)", name_or_all ? name_or_all : "");
+        if (errbuf && errlen) snprintf(errbuf, errlen, "unknown playbook '%s' (use all, win2k-hardening, hta-and-scripting, sys-diagnostics, retro-dev-workflow, wayback-archive, or retro-web-dev)", name_or_all ? name_or_all : "");
         return -1;
     }
     if (installed_count_out) *installed_count_out = installed;

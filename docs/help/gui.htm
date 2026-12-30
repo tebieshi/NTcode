@@ -7,7 +7,7 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.9.1 Help</div>
+  <div class="banner-kicker">NTcode 1.9.2 Help</div>
   <h1>GUI Tour, Themes &amp; Image Viewer</h1>
 </div>
 <div class="content">
@@ -29,7 +29,7 @@
   <p>NTcode embeds <b>DejaVu Sans 2.37</b> purely in memory via <code>AddFontMemResourceEx</code>. Regular text remains in hand-hinted <code>Tahoma</code> / <code>Courier New</code>, while missing BMP Unicode symbols (arrows, checkmarks, warning/star icons, math operators (~=, !=, &lt;=, &gt;=), and box drawing) render cleanly as real vector glyphs inside NTcode. Non-BMP emojis display as concise tags (<code>[search]</code>, <code>[dir]</code>, <code>[tool]</code>, <code>[*]</code>) without altering saved transcript text.</p>
 
   <h2>Built-in Native Image Viewer &amp; Inline Thumbnails</h2>
-  <p>Stock Windows 2000 SP4 lacks GDI+ and PNG viewing. NTcode includes a fast, zero-DLL <b>PNG / BMP / JPEG</b> viewer powered by <code>stb_image.h</code>:</p>
+  <p>Stock Windows 2000 SP4 lacks GDI+ and PNG viewing. NTcode includes a fast, zero-DLL <b>PNG / BMP / JPEG / GIF</b> viewer powered by <code>stb_image.h</code>:</p>
   <ul>
     <li><b>Entry points:</b> Click <code>[View &lt;file&gt;]</code> on any <code>screen_capture</code> or image <code>fs_read</code> line, click an inline thumbnail or local image link, or double-click / right-click <b>View Image</b> in the Workspace tree.</li>
     <li><b>Viewer controls:</b> <b>Fit</b> (<code>0</code>), <b>1:1</b> (<code>1</code>), Zoom (<code>+</code>/<code>-</code>/wheel, 25%&ndash;400%), drag-panning &amp; scrollbars, double-click canvas to toggle Fit/1:1, <b>Copy (<code>CF_DIB</code>)</b> (<code>Ctrl+C</code>), <b>Save BMP...</b>, <b>Reveal</b>, <b>Reload (<code>F5</code>)</b>, and <code>Esc</code> to close.</li>

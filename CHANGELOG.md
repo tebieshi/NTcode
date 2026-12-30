@@ -2,6 +2,18 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.9.2] - 2026-12-30
+
+### Added
+- **2 New Built-in Playbooks (`src/core/skills.c`):** Added **`wayback-archive`** (CDX JSON lookup via `curl -sSL | jq`, raw `id_`/`im_` Wayback fetches, polite delays, and `fs_read` review) and **`retro-web-dev`** (IE5/IE6 HTML 4.01 `<table>` layouts, Classic ASP/ColdFusion, Jet 4.0 `.mdb` via `ADOX.Catalog`, TLS 1.3 loopback proxy APIs, and live IE6 visual diffing), bringing the built-in collection to **6 playbooks** with dynamic menu counts (`src/platform/win32_gui.c`).
+- **Real `curl -L` Redirect Following (`src/net/http_sse.h/.c`, `src/applets/applets.c`):** Added `nt_http_extract_header()`, `nt_http_resolve_redirect_url()`, and `nt_http_same_origin()`. `curl -L` / `--location` (including short clusters like `-sSL`) now follows up to 5 HTTP `301`/`302`/`303`/`307`/`308` redirects across `http://`/`https://` only, strips `Authorization`/`Cookie`/`Proxy-Authorization` cross-origin, and handles `303` / `301`/`302` POST-to-GET conversion.
+- **GIF Image Support (`src/platform/win32_imgview.c`, `src/core/md_lite.h/.c`, `src/tools/fs_tools.c`, `src/core/tools_dispatch.c`):** Enabled `STBI_ONLY_GIF` (first-frame decode) in `stb_image.h` and `GIF87a`/`GIF89a` detection across `fs_read`, the built-in Image Viewer, inline transcript thumbnails, and local Markdown image links.
+- **3 New Host Unit Tests (`tests/test_m1_host.c`):** `builtin_playbooks_v192`, `md_gif_image_target`, and `http_redirect_helpers` (`47/47` total).
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.9.2`.
+- Updated `README.md`, `THIRD_PARTY_LICENSES.md`, and embedded `.chm` help pages (`docs/help/`) for the 6 playbooks, `curl -L` redirect support, and `.gif` viewing.
+
 ## [1.9.1] - 2026-12-29
 
 ### Fixed

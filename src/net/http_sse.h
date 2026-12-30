@@ -49,6 +49,13 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len);
 /* Signal EOF on transport. Flushes trailing SSE event if present. Returns 0=ok, -1=error. */
 int nt_http_parser_finish(NtHttpParser *p);
 
+/* Extract a response header value (case-insensitive) from raw header lines. Returns 0 if found, -1 otherwise. */
+int nt_http_extract_header(const char *headers_raw, const char *name, char *val_out, size_t val_cap);
+/* Resolve an HTTP Location redirect target against base_url (http/https only, strips #fragment). Returns 0 on success. */
+int nt_http_resolve_redirect_url(const char *base_url, const char *location, char *out, size_t out_cap);
+/* Return 1 if url_a and url_b share scheme, host (case-insensitive), and effective port; 0 otherwise. */
+int nt_http_same_origin(const char *url_a, const char *url_b);
+
 #ifdef _WIN32
 typedef struct NtHttpHeader {
     const char *name;

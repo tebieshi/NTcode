@@ -336,6 +336,218 @@ int nt_http_parser_finish(NtHttpParser *p) {
     return 0;
 }
 
+static int http_split_url_parts(const char *url,
+                                char *scheme_out, size_t scheme_cap,
+                                char *host_out, size_t host_cap,
+                                char *auth_out, size_t auth_cap,
+                                int *port_out,
+                                const char **path_out) {
+    if (!url || !*url) return -1;
+    const char *p = NULL;
+    int is_tls = 0;
+    if (nt_strnicmp(url, "https://", 8) == 0) {
+        is_tls = 1;
+        p = url + 8;
+        if (scheme_out && scheme_cap) snprintf(scheme_out, scheme_cap, "https");
+    } else if (nt_strnicmp(url, "http://", 7) == 0) {
+        is_tls = 0;
+        p = url + 7;
+        if (scheme_out && scheme_cap) snprintf(scheme_out, scheme_cap, "http");
+    } else {
+        return -1;
+    }
+
+    const char *auth_end = p;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') ++auth_end;
+    if (auth_end == p) return -1;
+
+    size_t auth_len = (size_t)(auth_end - p);
+    if (auth_out && auth_cap) {
+        if (auth_len >= auth_cap) return -1;
+        memcpy(auth_out, p, auth_len);
+        auth_out[auth_len] = '\0';
+    }
+
+    const char *host_start = p;
+    const char *host_end = auth_end;
+    int port = is_tls ? 443 : 80;
+    if (*p == '[') {
+        const char *rb = (const char *)memchr(p, ']', auth_len);
+        if (!rb) return -1;
+        host_end = rb + 1;
+        if (host_end < auth_end) {
+            if (*host_end != ':') return -1;
+            const char *ps = host_end + 1;
+            if (ps >= auth_end) return -1;
+            int pv = 0;
+            for (const char *c = ps; c < auth_end; ++c) {
+                if (*c < '0' || *c > '9') return -1;
+                pv = pv * 10 + (*c - '0');
+                if (pv > 65535) return -1;
+            }
+            if (pv < 1) return -1;
+            port = pv;
+        }
+    } else {
+        const char *colon = (const char *)memchr(p, ':', auth_len);
+        if (colon) {
+            host_end = colon;
+            const char *ps = colon + 1;
+            if (ps >= auth_end) return -1;
+            int pv = 0;
+            for (const char *c = ps; c < auth_end; ++c) {
+                if (*c < '0' || *c > '9') return -1;
+                pv = pv * 10 + (*c - '0');
+                if (pv > 65535) return -1;
+            }
+            if (pv < 1) return -1;
+            port = pv;
+        }
+    }
+    size_t host_len = (size_t)(host_end - host_start);
+    if (host_len == 0) return -1;
+    if (host_out && host_cap) {
+        if (host_len >= host_cap) return -1;
+        memcpy(host_out, host_start, host_len);
+        host_out[host_len] = '\0';
+    }
+    if (port_out) *port_out = port;
+    if (path_out) *path_out = auth_end;
+    return 0;
+}
+
+int nt_http_extract_header(const char *headers_raw, const char *name, char *val_out, size_t val_cap) {
+    if (!headers_raw || !name || !*name || !val_out || val_cap == 0) return -1;
+    val_out[0] = '\0';
+    size_t name_len = strlen(name);
+    const char *p = headers_raw;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+        while (line_len > 0 && p[line_len - 1] == '\r') --line_len;
+        if (line_len > name_len && p[name_len] == ':' && nt_strnicmp(p, name, name_len) == 0) {
+            const char *v = p + name_len + 1;
+            const char *ve = p + line_len;
+            while (v < ve && (*v == ' ' || *v == '\t')) ++v;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) --ve;
+            size_t vlen = (size_t)(ve - v);
+            if (vlen == 0 || vlen >= val_cap) return -1;
+            memcpy(val_out, v, vlen);
+            val_out[vlen] = '\0';
+            if (nt_sec_has_ctl(val_out, 1)) {
+                val_out[0] = '\0';
+                return -1;
+            }
+            return 0;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return -1;
+}
+
+int nt_http_resolve_redirect_url(const char *base_url, const char *location, char *out, size_t out_cap) {
+    if (!base_url || !location || !out || out_cap == 0) return -1;
+    out[0] = '\0';
+    if (nt_sec_has_ctl(location, 0)) return -1;
+
+    const char *ls = location;
+    while (*ls == ' ' || *ls == '\t') ++ls;
+    size_t llen = strlen(ls);
+    while (llen > 0 && (ls[llen - 1] == ' ' || ls[llen - 1] == '\t')) --llen;
+    if (llen == 0) return -1;
+
+    /* Strip #fragment */
+    const char *hash = (const char *)memchr(ls, '#', llen);
+    if (hash) llen = (size_t)(hash - ls);
+    if (llen == 0) return -1;
+
+    char loc_clean[2048];
+    if (llen >= sizeof(loc_clean)) return -1;
+    memcpy(loc_clean, ls, llen);
+    loc_clean[llen] = '\0';
+
+    char bscheme[16], bhost[256], bauth[280];
+    int bport = 0;
+    const char *bpath = NULL;
+    if (http_split_url_parts(base_url, bscheme, sizeof(bscheme), bhost, sizeof(bhost),
+                             bauth, sizeof(bauth), &bport, &bpath) != 0) {
+        return -1;
+    }
+
+    /* 1. Absolute http:// or https:// */
+    if (nt_strnicmp(loc_clean, "http://", 7) == 0 || nt_strnicmp(loc_clean, "https://", 8) == 0) {
+        if (http_split_url_parts(loc_clean, NULL, 0, NULL, 0, NULL, 0, NULL, NULL) != 0) return -1;
+        if (llen >= out_cap) return -1;
+        memcpy(out, loc_clean, llen + 1);
+        return 0;
+    }
+
+    /* 2. Reject any other explicit scheme (file:, ftp:, javascript:, etc.) */
+    for (size_t i = 0; i < llen; ++i) {
+        char c = loc_clean[i];
+        if (c == ':') return -1;
+        if (c == '/' || c == '?' || c == '#') break;
+    }
+
+    /* 3. Scheme-relative //host[:port]/... */
+    if (llen >= 2 && loc_clean[0] == '/' && loc_clean[1] == '/') {
+        int n = snprintf(out, out_cap, "%s:%s", bscheme, loc_clean);
+        if (n <= 0 || (size_t)n >= out_cap) return -1;
+        if (http_split_url_parts(out, NULL, 0, NULL, 0, NULL, 0, NULL, NULL) != 0) return -1;
+        return 0;
+    }
+
+    /* 4. Root-relative /... */
+    if (loc_clean[0] == '/') {
+        int n = snprintf(out, out_cap, "%s://%s%s", bscheme, bauth, loc_clean);
+        return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+    }
+
+    /* 5. Query-only ?... */
+    if (loc_clean[0] == '?') {
+        size_t plen = 0;
+        const char *q = strchr(bpath, '?');
+        const char *h = strchr(bpath, '#');
+        const char *end = bpath + strlen(bpath);
+        if (q && q < end) end = q;
+        if (h && h < end) end = h;
+        plen = (size_t)(end - bpath);
+        if (plen == 0) {
+            int n = snprintf(out, out_cap, "%s://%s/%s", bscheme, bauth, loc_clean);
+            return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+        }
+        int n = snprintf(out, out_cap, "%s://%s%.*s%s", bscheme, bauth, (int)plen, bpath, loc_clean);
+        return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+    }
+
+    /* 6. Directory-relative */
+    const char *q = strchr(bpath, '?');
+    const char *h = strchr(bpath, '#');
+    const char *end = bpath + strlen(bpath);
+    if (q && q < end) end = q;
+    if (h && h < end) end = h;
+    const char *last_slash = NULL;
+    for (const char *s = bpath; s < end; ++s) {
+        if (*s == '/') last_slash = s;
+    }
+    if (last_slash) {
+        int dir_len = (int)(last_slash - bpath + 1);
+        int n = snprintf(out, out_cap, "%s://%s%.*s%s", bscheme, bauth, dir_len, bpath, loc_clean);
+        return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+    }
+    int n = snprintf(out, out_cap, "%s://%s/%s", bscheme, bauth, loc_clean);
+    return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+}
+
+int nt_http_same_origin(const char *url_a, const char *url_b) {
+    char sa[16], sb[16], ha[256], hb[256];
+    int pa = 0, pb = 0;
+    if (http_split_url_parts(url_a, sa, sizeof(sa), ha, sizeof(ha), NULL, 0, &pa, NULL) != 0) return 0;
+    if (http_split_url_parts(url_b, sb, sizeof(sb), hb, sizeof(hb), NULL, 0, &pb, NULL) != 0) return 0;
+    return (pa == pb && nt_stricmp(sa, sb) == 0 && nt_stricmp(ha, hb) == 0) ? 1 : 0;
+}
+
 #ifdef _WIN32
 
 void nt_http_response_init(NtHttpResponse *r) {
@@ -404,7 +616,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.9.1\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.9.2\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }

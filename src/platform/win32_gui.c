@@ -4806,11 +4806,14 @@ static void on_cap_tree_rclick(GuiState *g) {
         case CAP_CAT_SKILLS: {
             AppendMenuW(pm, MF_STRING, 1, L"&New Workspace Skill...");
             HMENU pbm = CreatePopupMenu();
-            AppendMenuW(pbm, MF_STRING, 10, L"Install &All 4 Playbooks (Workspace)");
-            AppendMenuW(pbm, MF_STRING, 11, L"Install All 4 Playbooks (&Global)");
-            AppendMenuW(pbm, MF_SEPARATOR, 0, NULL);
             size_t pb_count = 0;
             const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&pb_count);
+            wchar_t w_all_ws[80], w_all_gl[80];
+            swprintf(w_all_ws, 80, L"Install &All %u Playbooks (Workspace)", (unsigned)pb_count);
+            swprintf(w_all_gl, 80, L"Install All %u Playbooks (&Global)", (unsigned)pb_count);
+            AppendMenuW(pbm, MF_STRING, 10, w_all_ws);
+            AppendMenuW(pbm, MF_STRING, 11, w_all_gl);
+            AppendMenuW(pbm, MF_SEPARATOR, 0, NULL);
             for (size_t i = 0; i < pb_count && i < 16; ++i) {
                 wchar_t *wt = nt_utf8_to_utf16(pbs[i].title);
                 wchar_t *wesc = wt ? escape_menu_ampersands_w(wt) : NULL;

@@ -1671,7 +1671,7 @@ static int test_judge_response_parser_and_config(void) {
 static int test_builtin_playbooks(void) {
     size_t count = 0;
     const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&count);
-    CHECK(pbs != NULL && count == 4, "4 built-in playbooks");
+    CHECK(pbs != NULL && count == 6, "6 built-in playbooks");
     for (size_t i = 0; i < count; ++i) {
         NtSkill sk;
         char fname[96];
@@ -1989,6 +1989,71 @@ static int test_tls_proxy_security_hardening(void) {
     return 0;
 }
 
+static int test_builtin_playbooks_v192(void) {
+    size_t count = 0;
+    const NtBuiltinPlaybook *pbs = nt_skills_builtin_playbooks(&count);
+    CHECK(pbs != NULL && count == 6, "6 built-in playbooks in v1.9.2");
+    int saw_wb = 0, saw_rw = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(pbs[i].name, "wayback-archive") == 0) saw_wb = 1;
+        if (strcmp(pbs[i].name, "retro-web-dev") == 0) saw_rw = 1;
+        NtSkill sk;
+        char fname[96];
+        snprintf(fname, sizeof(fname), "%s.md", pbs[i].name);
+        CHECK(nt_skill_parse_markdown(fname, pbs[i].markdown, strlen(pbs[i].markdown), &sk) == 0, "parse v1.9.2 playbook");
+        CHECK(sk.body.len > 100, "playbook body non-trivial");
+        nt_sb_free(&sk.body);
+    }
+    CHECK(saw_wb && saw_rw, "wayback-archive and retro-web-dev present");
+    printf("[PASS] builtin_playbooks_v192\n");
+    return 0;
+}
+
+static int test_md_gif_image_target(void) {
+    char out[256];
+    CHECK(nt_md_is_local_image_target("banner.gif", 10, out, sizeof(out)) == 1, "local .gif accepted");
+    CHECK(strcmp(out, "banner.gif") == 0, "banner.gif norm");
+    CHECK(nt_md_is_local_image_target("assets/LOGO.GIF", 15, out, sizeof(out)) == 1, "local .GIF accepted");
+    CHECK(nt_md_is_local_image_target("https://example.com/a.gif", 25, out, sizeof(out)) == 0, "remote .gif rejected");
+    printf("[PASS] md_gif_image_target\n");
+    return 0;
+}
+
+static int test_http_redirect_helpers(void) {
+    const char *raw = "Content-Type: text/html\r\n  Location:   /web/20010405id_/http://example.com/  \r\nX-Foo: bar\r\n";
+    char val[512];
+    /* Leading spaces before header name aren't valid RFC 7230 field names; test normal header line. */
+    const char *raw2 = "Content-Type: text/html\r\nlocation: /web/20010405id_/http://example.com/ \r\nX-Foo: bar\r\n";
+    CHECK(nt_http_extract_header(raw, "Location", val, sizeof(val)) != 0, "indented header ignored");
+    CHECK(nt_http_extract_header(raw2, "Location", val, sizeof(val)) == 0, "case-insensitive Location found");
+    CHECK(strcmp(val, "/web/20010405id_/http://example.com/") == 0, "Location trimmed");
+    CHECK(nt_http_extract_header(raw2, "X-Missing", val, sizeof(val)) != 0, "missing header returns -1");
+
+    char out[512];
+    const char *base = "https://web.archive.org:443/web/2001/index.html?a=1#frag";
+    CHECK(nt_http_resolve_redirect_url(base, "http://other.example/p#top", out, sizeof(out)) == 0, "abs redirect");
+    CHECK(strcmp(out, "http://other.example/p") == 0, "abs fragment stripped");
+    CHECK(nt_http_resolve_redirect_url(base, "//cdn.example/img.gif#x", out, sizeof(out)) == 0, "scheme-rel redirect");
+    CHECK(strcmp(out, "https://cdn.example/img.gif") == 0, "scheme-rel resolved");
+    CHECK(nt_http_resolve_redirect_url(base, "/new/page.htm", out, sizeof(out)) == 0, "root-rel redirect");
+    CHECK(strcmp(out, "https://web.archive.org:443/new/page.htm") == 0, "root-rel resolved");
+    CHECK(nt_http_resolve_redirect_url(base, "next.htm", out, sizeof(out)) == 0, "dir-rel redirect");
+    CHECK(strcmp(out, "https://web.archive.org:443/web/2001/next.htm") == 0, "dir-rel resolved");
+    CHECK(nt_http_resolve_redirect_url(base, "?b=2#z", out, sizeof(out)) == 0, "query-only redirect");
+    CHECK(strcmp(out, "https://web.archive.org:443/web/2001/index.html?b=2") == 0, "query-only resolved");
+    CHECK(nt_http_resolve_redirect_url(base, "file:///C:/boot.ini", out, sizeof(out)) != 0, "file:// rejected");
+    CHECK(nt_http_resolve_redirect_url(base, "javascript:alert(1)", out, sizeof(out)) != 0, "javascript: rejected");
+    CHECK(nt_http_resolve_redirect_url(base, "/ok\r\nX-Inject: 1", out, sizeof(out)) != 0, "CRLF rejected");
+
+    CHECK(nt_http_same_origin("https://web.archive.org/a", "HTTPS://WEB.ARCHIVE.ORG:443/b") == 1, "same origin default port");
+    CHECK(nt_http_same_origin("https://web.archive.org/a", "http://web.archive.org/a") == 0, "diff scheme");
+    CHECK(nt_http_same_origin("https://web.archive.org/a", "https://web.archive.org:8443/a") == 0, "diff port");
+    CHECK(nt_http_same_origin("https://web.archive.org/a", "https://example.com/a") == 0, "diff host");
+
+    printf("[PASS] http_redirect_helpers\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2035,8 +2100,11 @@ int main(void) {
     fails += test_policy_security_hardening();
     fails += test_judge_parser_hardening();
     fails += test_tls_proxy_security_hardening();
+    fails += test_builtin_playbooks_v192();
+    fails += test_md_gif_image_target();
+    fails += test_http_redirect_helpers();
     if (fails == 0) {
-        printf("All 44 v1.9.1 host tests PASSED.\n");
+        printf("All 47 v1.9.2 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

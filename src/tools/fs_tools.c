@@ -308,6 +308,8 @@ static int is_supported_image_buffer(const char *path, const unsigned char *buf,
     if (len >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') return 1;
     if (len >= 2 && buf[0] == 'B' && buf[1] == 'M') return 1;
     if (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) return 1;
+    if (len >= 6 && buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8' &&
+        (buf[4] == '7' || buf[4] == '9') && buf[5] == 'a') return 1;
     if (path && nt_md_is_local_image_target(path, strlen(path), NULL, 0)) return 1;
     return 0;
 }

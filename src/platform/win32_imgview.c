@@ -14,6 +14,7 @@
 #define STBI_ONLY_PNG
 #define STBI_ONLY_BMP
 #define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
 #define STBI_FAILURE_USERMSG
 #define STB_IMAGE_IMPLEMENTATION
 #if defined(__GNUC__)
@@ -143,6 +144,8 @@ static const char *detect_img_format(const unsigned char *buf, size_t len) {
     if (len >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') return "PNG";
     if (len >= 2 && buf[0] == 'B' && buf[1] == 'M') return "BMP";
     if (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) return "JPEG";
+    if (len >= 6 && buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8' &&
+        (buf[4] == '7' || buf[4] == '9') && buf[5] == 'a') return "GIF";
     return "Image";
 }
 

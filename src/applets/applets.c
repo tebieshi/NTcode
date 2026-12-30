@@ -93,6 +93,7 @@ static int applet_curl(int argc, char **argv) {
     const char *user_agent = NULL;
     int include_headers = 0;
     int verify_tls = 1;
+    int follow_redirects = 0;
     int timeout_ms = 30000;
     int has_max_time = 0;
     NtHttpHeader headers[16];
@@ -191,17 +192,18 @@ static int applet_curl(int argc, char **argv) {
             include_headers = 1;
         } else if (strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--insecure") == 0) {
             verify_tls = 0;
+        } else if (strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
+            follow_redirects = 1;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0 ||
                    strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--fail") == 0 ||
-                   strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--show-error") == 0 ||
-                   strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
+                   strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--show-error") == 0) {
             /* Already quiet by default; HTTP >= 400 returns exit 22. */
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: curl [-X METHOD] [-A UA] [-H \"K: V\"] [-d DATA] [-o FILE] [-m SEC] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
                    "  -A, --user-agent UA   Set User-Agent request header.\n"
                    "  -m, --max-time SEC    Request timeout in seconds (1..600; default 30).\n"
                    "  --connect-timeout SEC Accepted for compatibility (used if -m is unset).\n"
-                   "  -L is accepted for compatibility (redirects are not followed).\n");
+                   "  -L, --location        Follow HTTP 3xx redirects (up to 5 hops).\n");
             for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
             return 0;
         } else if (argv[i][0] == '-' && argv[i][1] != '-' && argv[i][1] != '\0') {
@@ -218,6 +220,7 @@ static int applet_curl(int argc, char **argv) {
                 for (const char *c = fp; *c; ++c) {
                     if (*c == 'i') include_headers = 1;
                     else if (*c == 'k') verify_tls = 0;
+                    else if (*c == 'L') follow_redirects = 1;
                 }
             } else {
                 fprintf(stderr, "curl: unsupported flag: %s\n", argv[i]);
@@ -251,11 +254,67 @@ static int applet_curl(int argc, char **argv) {
         }
     }
 
+    NtHttpHeader active_headers[16];
+    size_t active_hcount = hcount;
+    for (size_t k = 0; k < hcount; ++k) active_headers[k] = headers[k];
+
+    char cur_url[2048];
+    snprintf(cur_url, sizeof(cur_url), "%s", url);
+    const char *cur_method = method;
+    const char *cur_data = data;
+    size_t cur_data_len = data ? strlen(data) : 0;
+
     NtHttpResponse resp;
     char err[256] = {0};
-    int rc = nt_http_request(method, url, headers, hcount,
-                             data, data ? strlen(data) : 0,
+    int rc = 0;
+    for (int hops = 0; ; ++hops) {
+        rc = nt_http_request(cur_method, cur_url, active_headers, active_hcount,
+                             cur_data, cur_data_len,
                              timeout_ms, verify_tls, &resp, err, sizeof(err));
+        if (rc != 0 || !follow_redirects) break;
+        if (resp.status_code != 301 && resp.status_code != 302 && resp.status_code != 303 &&
+            resp.status_code != 307 && resp.status_code != 308) {
+            break;
+        }
+        char loc[2048];
+        if (nt_http_extract_header(resp.headers.data, "Location", loc, sizeof(loc)) != 0) {
+            break;
+        }
+        if (hops >= 5) {
+            nt_http_response_free(&resp);
+            snprintf(err, sizeof(err), "too many redirects (max 5)");
+            rc = -1;
+            break;
+        }
+        char next_url[2048];
+        if (nt_http_resolve_redirect_url(cur_url, loc, next_url, sizeof(next_url)) != 0) {
+            nt_http_response_free(&resp);
+            snprintf(err, sizeof(err), "invalid or unsupported redirect Location");
+            rc = -1;
+            break;
+        }
+        if (!nt_http_same_origin(cur_url, next_url)) {
+            size_t out_n = 0;
+            for (size_t k = 0; k < active_hcount; ++k) {
+                const char *hn = active_headers[k].name;
+                if (ascii_eq_ci(hn, "Authorization") ||
+                    ascii_eq_ci(hn, "Cookie") ||
+                    ascii_eq_ci(hn, "Proxy-Authorization")) {
+                    continue;
+                }
+                active_headers[out_n++] = active_headers[k];
+            }
+            active_hcount = out_n;
+        }
+        if ((resp.status_code == 303 && !ascii_eq_ci(cur_method, "HEAD")) ||
+            ((resp.status_code == 301 || resp.status_code == 302) && ascii_eq_ci(cur_method, "POST"))) {
+            cur_method = "GET";
+            cur_data = NULL;
+            cur_data_len = 0;
+        }
+        nt_http_response_free(&resp);
+        snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+    }
     nt_net_cleanup();
     for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
 

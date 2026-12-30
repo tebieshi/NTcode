@@ -13,7 +13,7 @@ Live-verified on **Windows 2000 SP4 (build 2195)** and **Windows XP SP3 (build 2
 - **Native Windows 2000 GUI & Console REPL:** Era-authentic `Tahoma 8pt` Win32 interface (`--gui` or Explorer double-click) and 16-color Console REPL (`--cli`) sharing one `NtAgentSession` engine. Features a split **Workspace** / **Capabilities** sidebar (Providers & Models, Tools, MCP Servers, Skills), Markdown-lite `RichEdit` transcript with **Classic Paper**, **CRT Green**, and **CRT Amber** themes, embedded `DejaVu Sans` BMP symbol fallback, built-in native Image Viewer + inline transcript thumbnails, collapsible **Background Tasks & Subagents** Activity Panel, `Ctrl+F` Find, drag-and-drop, First-Run Setup Wizard (`--setup`), and embedded `.chm` Help (`F1`).
 - **Modern TLS 1.3 & Loopback TLS Proxy Bridge:** Embedded `mbedTLS 3.6.3` with bundled root CAs for streaming OpenAI-compatible `/v1/chat/completions` (reasoning streams, tool calls, prompt caching, multimodal `image_url`), plus an opt-in loopback-only HTTP→TLS 1.3 gateway (`127.0.0.1:8088`, `--tls-proxy` / `--proxy-only`) so legacy `.hta`, VBScript/JScript, and `curl` apps can call modern HTTPS APIs without modifying system certificates or the Registry.
 - **24 Built-in Tools & 4-Tier Legacy Windows Automation:** Filesystem (`fs_read` for UTF-8 text and local images, `fs_edit`, `fs_write`, `fs_glob`, `PCRE2` `fs_grep`), Job Object shell (`proc_exec` with auto-shimmed `rg`, `curl`, `jq`), background tasks & `research`/`worker` subagents, Registry/SCM/WMI administration, plus 4-tier GUI automation: COM (`ITypeInfo`/`IActiveScript`), Win32 UI (`HWND`/menus/dialogs), Accessibility (MSAA/UIA), and Vision/Input (`screen_capture` + `SendInput`).
-- **Remote Hosted MCP, Skills & Starter Playbooks:** Native Streamable HTTP and HTTP+SSE JSON-RPC 2.0 MCP client (1-click presets for **Microsoft Learn MCP**, **grep.app**, and **You.com Search MCP**), workspace/global Markdown agent skills, and 4 built-in legacy Windows playbooks (`win2k-hardening`, `hta-and-scripting`, `sys-diagnostics`, `retro-dev-workflow`).
+- **Remote Hosted MCP, Skills & Starter Playbooks:** Native Streamable HTTP and HTTP+SSE JSON-RPC 2.0 MCP client (1-click presets for **Microsoft Learn MCP**, **grep.app**, and **You.com Search MCP**), workspace/global Markdown agent skills, and 6 built-in legacy Windows playbooks (`win2k-hardening`, `hta-and-scripting`, `sys-diagnostics`, `retro-dev-workflow`, `wayback-archive`, `retro-web-dev`).
 - **Defense-in-Depth Safety, Undo & Secret Hardening:** Transactional `SQLite 3.49.1` SHA-256 backup ledger (`/undo` + visual diff/restore inspector for files and Registry), `audit` / `confirm` / `yolo` modes + optional Stage-2 LLM Approval Judge, dynamic Win2K+ DPAPI secret encryption (`config.json` + opt-in encrypted SQLite session history), owner-only NTFS ACLs, active secret redaction, `--ephemeral` in-memory mode, and untrusted workspace config isolation.
 
 ## Building on macOS & Linux
@@ -129,7 +129,7 @@ ntcode.exe --applet curl [-X METHOD] [-H "K: V"] [-d DATA] [-o FILE] [-f] [-s] [
 ntcode.exe --applet jq [-r] [-e] [query] [file]
 ```
 
-*(Note: `curl -L` is accepted as a compatibility no-op; redirects are not followed.)*
+*(Note: `curl -L` / `--location` follows up to 5 HTTP 3xx redirects and strips `Authorization`, `Cookie`, and `Proxy-Authorization` headers on cross-origin hops.)*
 
 ## License
 

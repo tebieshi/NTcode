@@ -20,7 +20,7 @@ static const char *const TOOLS_SCHEMA_JSON =
 "    \"type\": \"function\","
 "    \"function\": {"
 "      \"name\": \"fs_read\","
-"      \"description\": \"Read a text file with 1-based line numbers (UTF-8 safe, capped at 32 KB), or read a local image (.png, .bmp, .jpg, .jpeg) to attach it for visual inspection.\","
+"      \"description\": \"Read a text file with 1-based line numbers (UTF-8 safe, capped at 32 KB), or read a local image (.png, .bmp, .jpg, .jpeg, .gif) to attach it for visual inspection.\","
 "      \"parameters\": {"
 "        \"type\": \"object\","
 "        \"properties\": {"

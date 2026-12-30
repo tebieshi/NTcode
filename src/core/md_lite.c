@@ -480,7 +480,7 @@ static int md_hex_val(char ch) {
 }
 
 static int md_has_image_ext(const char *p, size_t len) {
-    static const char *const exts[] = { ".png", ".bmp", ".jpg", ".jpeg" };
+    static const char *const exts[] = { ".png", ".bmp", ".jpg", ".jpeg", ".gif" };
     for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
         size_t el = strlen(exts[i]);
         if (len > el && md_starts_with_ci(p + (len - el), el, exts[i])) return 1;
