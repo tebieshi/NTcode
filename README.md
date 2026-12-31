@@ -7,6 +7,14 @@ Portable, zero-dependency `x86` Win32 (NT 5.0+) AI coding &amp; legacy OS automa
 
 Live-verified on **Windows 2000 SP4 (build 2195)** and **Windows XP SP3 (build 2600)** — single stripped ~4.5 MB `pei-i386` binary linking only 10 stock system DLLs (`0` SSE instructions).
 
+## Screenshots
+
+| **Windows 2000 SP4 — `you.com` MCP, Wayback CNN.com & Inline Preview** | **Windows XP SP3 — CRT Amber, Subagents, Background Tasks & Tray Balloon** |
+| :---: | :---: |
+| [![NTcode transcript showing you.com MCP and CNN preview thumbnail](docs/assets/shot-win2k-cnn-ntcode.png)](docs/assets/shot-win2k-cnn-ntcode.png) | [![Windows XP SP3 CRT Amber with Subagents, Background Tasks panel, piped rg, and tray balloon](docs/assets/shot-xp-crt-tasks-balloon.jpg)](docs/assets/shot-xp-crt-tasks-balloon.jpg) |
+| **Windows XP SP3 — Live Calculator Automation, Inline Thumbnail & Turn Balloon** | **Windows 2000 SP4 — Wayback 2001 Google™ GIF in Native Image Viewer** |
+| [![Windows XP SP3 live Calculator automation with deduped inline thumbnail and turn complete balloon](docs/assets/shot-xp-calc-automation.jpg)](docs/assets/shot-xp-calc-automation.jpg) | [![2001 Google GIF in NTcode built-in Win2K Image Viewer](docs/assets/shot-win2k-google-gif.png)](docs/assets/shot-win2k-google-gif.png) |
+
 ## Key Features
 
 - **Zero-Dependency NT 5.0 Single Binary:** Cross-compiled with `i686-w64-mingw32` (`-march=pentiumpro`, `0` SSE instructions, PE subsystem `5.0`, `-mcrtdll=msvcrt-os` and `-no-pthread` when supported by the toolchain) and enforced by an automated PE import-table gate ([check_win2k_imports.py](scripts/check_win2k_imports.py)). Links only 10 stock Win2K system DLLs — no C++ redistributables, Node, or Python required.
