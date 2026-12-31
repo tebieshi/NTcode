@@ -7,7 +7,7 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.11.1 Help</div>
+  <div class="banner-kicker">NTcode 1.12.0 Help</div>
   <h1>CLI Flags, Slash Commands &amp; Applets</h1>
 </div>
 <div class="content">
@@ -39,6 +39,9 @@
     <li><code>/undo</code> &mdash; Revert file and Registry mutations from the last turn.</li>
     <li><code>/sessions</code>, <code>/resume [id]</code>, <code>/new</code> &mdash; Browse, resume, or start sessions.</li>
     <li><code>/compact</code> &mdash; Summarize older turns to free context window space.</li>
+    <li><code>/remember [global] &lt;note&gt;</code> &mdash; Save a durable Markdown memory note and index it for cross-thread recall.</li>
+    <li><code>/recall &lt;query&gt;</code> &mdash; Search cross-thread memory (SQLite FTS5 + optional hybrid <code>int8</code> vectors).</li>
+    <li><code>/memory [status|reindex]</code> &mdash; Show memory index stats or reindex the current workspace.</li>
     <li><code>/mode &lt;audit|confirm|yolo&gt;</code>, <code>/judge [on|off|status]</code> &mdash; Change safety mode or Stage-2 judge.</li>
     <li><code>/tasks</code>, <code>/subagents</code> &mdash; Inspect running background tasks and subagents.</li>
     <li><code>/skills [list|install [all|name] [global]]</code> &mdash; Manage skills and built-in playbooks.</li>

@@ -104,6 +104,13 @@ typedef struct NtConfig {
     int notify_sound_approval;
     int notify_flash_taskbar;
     NtNotifySound notify_sound_style;
+    int  memory_enabled;          /* default 1 */
+    int  memory_index_workspace;  /* default 1 */
+    int  memory_auto_distill;     /* default 1 */
+    char embed_mode[16];          /* "none" (default), "api", "static" */
+    char embed_provider[64];      /* optional named provider; empty = active provider */
+    char embed_model[128];        /* e.g. "nomic-embed-text" */
+    char embed_static_path[512];  /* optional path to .nte1/.bin in Documents\NTcode\models\ */
     NtMcpServerConfig *mcp_servers;
     size_t mcp_server_count;
 

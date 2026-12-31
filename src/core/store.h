@@ -12,6 +12,10 @@ extern "C" {
 #endif
 
 typedef struct NtStore NtStore;
+struct sqlite3;
+
+struct sqlite3 *nt_store_raw_db(NtStore *s);
+int nt_store_is_encrypted(const NtStore *s);
 
 /* Callback invoked by nt_store_undo_last_turn() to restore/delete a file or registry value. */
 typedef int (*NtRestoreMutationCb)(const char *kind,

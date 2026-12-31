@@ -1,4 +1,6 @@
 #include "core/tools_dispatch.h"
+#include "core/embed.h"
+#include "core/memory.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -415,6 +417,55 @@ static const char *const TOOLS_SCHEMA_JSON =
 "        \"required\": [\"action\"]"
 "      }"
 "    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"memory_search\","
+"      \"description\": \"Search persistent NTcode memory across past sessions, saved workspace/global notes, and indexed workspace files.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"query\": {\"type\": \"string\", \"description\": \"Search query text.\"},"
+"          \"scope\": {\"type\": \"string\", \"enum\": [\"all\", \"session\", \"notes\", \"workspace\"], \"description\": \"Optional scope filter (default: all).\"},"
+"          \"limit\": {\"type\": \"integer\", \"description\": \"Optional maximum hits to return (1..20, default: 8).\"}"
+"        },"
+"        \"required\": [\"query\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"memory_save\","
+"      \"description\": \"Save or update a persistent Markdown memory note in workspace (.ntcode\\\\memory) or global memory storage.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"slug\": {\"type\": \"string\", \"description\": \"Short unique identifier/slug for the note.\"},"
+"          \"title\": {\"type\": \"string\", \"description\": \"Optional human-readable title.\"},"
+"          \"content\": {\"type\": \"string\", \"description\": \"Note content in Markdown or plain text.\"},"
+"          \"scope\": {\"type\": \"string\", \"enum\": [\"workspace\", \"global\"], \"description\": \"Optional storage scope (default: workspace).\"},"
+"          \"tags\": {\"type\": \"string\", \"description\": \"Optional comma-separated tags.\"}"
+"        },"
+"        \"required\": [\"slug\", \"content\"]"
+"      }"
+"    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"memory_forget\","
+"      \"description\": \"Delete a previously saved persistent memory note by slug from workspace or global storage.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"slug\": {\"type\": \"string\", \"description\": \"Slug of the note to delete.\"},"
+"          \"scope\": {\"type\": \"string\", \"enum\": [\"workspace\", \"global\"], \"description\": \"Optional storage scope (default: workspace).\"}"
+"        },"
+"        \"required\": [\"slug\"]"
+"      }"
+"    }"
 "  }"
 "]";
 
@@ -427,7 +478,8 @@ static const char *const BUILTIN_TOOL_NAMES[] = {
     "screen_capture", "input_send",
     "task_list", "task_output", "task_stop",
     "subagent_spawn", "subagent_list", "subagent_output", "subagent_wait", "subagent_stop",
-    "tls_proxy"
+    "tls_proxy",
+    "memory_search", "memory_save", "memory_forget"
 };
 
 const char *nt_tools_schema_json(void) {
@@ -937,6 +989,181 @@ static char *handle_subagent_stop(NtToolExecCtx *ctx, const char *args_json) {
     return s;
 }
 
+static char *handle_memory_search(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->store) return make_simple_error("memory store unavailable");
+    yyjson_doc *doc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("arguments must be a JSON object");
+    }
+    yyjson_val *qv = yyjson_obj_get(root, "query");
+    if (!qv || !yyjson_is_str(qv) || !yyjson_get_str(qv)[0]) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: query");
+    }
+    const char *query = yyjson_get_str(qv);
+    yyjson_val *sv = yyjson_obj_get(root, "scope");
+    const char *scope = (sv && yyjson_is_str(sv) && yyjson_get_str(sv)[0]) ? yyjson_get_str(sv) : "all";
+    size_t limit = 8;
+    yyjson_val *lv = yyjson_obj_get(root, "limit");
+    if (lv && yyjson_is_int(lv)) {
+        int64_t rl = yyjson_get_int(lv);
+        if (rl < 1) rl = 1;
+        if (rl > 20) rl = 20;
+        limit = (size_t)rl;
+    }
+
+    if (ctx->cfg && ctx->cfg->memory_enabled) {
+        nt_memory_sync_notes(ctx->store, ctx->cfg, ctx->embed_cache, ctx->workspace_cwd, ctx->global_dir, NULL);
+    }
+
+    NtMemoryHit *hits = NULL;
+    size_t count = 0;
+    const char *mode = "fts5";
+    char err[256] = {0};
+    int rc = nt_memory_search(ctx->store, ctx->cfg, ctx->embed_cache,
+                              query, scope, limit,
+                              &hits, &count,
+                              &mode,
+                              err, sizeof(err));
+    yyjson_doc_free(doc);
+    if (rc != 0) {
+        free(hits);
+        return make_simple_error(err[0] ? err : "memory search failed");
+    }
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_str(od, r, "mode", mode);
+    yyjson_mut_obj_add_uint(od, r, "count", (uint64_t)count);
+    yyjson_mut_val *arr = yyjson_mut_arr(od);
+    for (size_t i = 0; i < count; ++i) {
+        yyjson_mut_val *o = yyjson_mut_obj(od);
+        yyjson_mut_obj_add_str(od, o, "source", hits[i].source);
+        yyjson_mut_obj_add_str(od, o, "doc_key", hits[i].doc_key);
+        yyjson_mut_obj_add_str(od, o, "title", hits[i].title);
+        yyjson_mut_obj_add_str(od, o, "session_id", hits[i].session_id);
+        yyjson_mut_obj_add_str(od, o, "file_path", hits[i].file_path);
+        yyjson_mut_obj_add_real(od, o, "score", hits[i].score);
+        yyjson_mut_obj_add_str(od, o, "snippet", hits[i].snippet);
+        yyjson_mut_arr_add_val(arr, o);
+    }
+    yyjson_mut_obj_add_val(od, r, "hits", arr);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
+    yyjson_mut_doc_free(od);
+    free(hits);
+    return s;
+}
+
+static char *handle_memory_save(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->store) return make_simple_error("memory store unavailable");
+    yyjson_doc *doc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("arguments must be a JSON object");
+    }
+    yyjson_val *slugv = yyjson_obj_get(root, "slug");
+    if (!slugv || !yyjson_is_str(slugv) || !yyjson_get_str(slugv)[0]) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: slug");
+    }
+    yyjson_val *cv = yyjson_obj_get(root, "content");
+    if (!cv || !yyjson_is_str(cv) || !yyjson_get_str(cv)[0]) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: content");
+    }
+    const char *slug = yyjson_get_str(slugv);
+    const char *content = yyjson_get_str(cv);
+    yyjson_val *tv = yyjson_obj_get(root, "title");
+    const char *title = (tv && yyjson_is_str(tv)) ? yyjson_get_str(tv) : NULL;
+    yyjson_val *tgv = yyjson_obj_get(root, "tags");
+    const char *tags = (tgv && yyjson_is_str(tgv)) ? yyjson_get_str(tgv) : NULL;
+    yyjson_val *sv = yyjson_obj_get(root, "scope");
+    const char *scope = (sv && yyjson_is_str(sv) && yyjson_get_str(sv)[0]) ? yyjson_get_str(sv) : "workspace";
+    int is_global = 0;
+    if (strcmp(scope, "global") == 0) {
+        is_global = 1;
+    } else if (strcmp(scope, "workspace") != 0) {
+        yyjson_doc_free(doc);
+        return make_simple_error("invalid scope (expected workspace or global)");
+    }
+
+    char saved_path[520] = {0};
+    char err[256] = {0};
+    int rc = nt_memory_save_note(ctx->store, ctx->cfg, ctx->embed_cache,
+                                 ctx->workspace_cwd, ctx->global_dir,
+                                 is_global, slug, title, tags, content,
+                                 saved_path, sizeof(saved_path),
+                                 err, sizeof(err));
+    if (rc != 0) {
+        yyjson_doc_free(doc);
+        return make_simple_error(err[0] ? err : "failed to save memory note");
+    }
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_str(od, r, "scope", scope);
+    yyjson_mut_obj_add_str(od, r, "path", saved_path);
+    yyjson_mut_obj_add_str(od, r, "slug", slug);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
+    yyjson_mut_doc_free(od);
+    yyjson_doc_free(doc);
+    return s;
+}
+
+static char *handle_memory_forget(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->store) return make_simple_error("memory store unavailable");
+    yyjson_doc *doc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return make_simple_error("arguments must be a JSON object");
+    }
+    yyjson_val *slugv = yyjson_obj_get(root, "slug");
+    if (!slugv || !yyjson_is_str(slugv) || !yyjson_get_str(slugv)[0]) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: slug");
+    }
+    const char *slug = yyjson_get_str(slugv);
+    yyjson_val *sv = yyjson_obj_get(root, "scope");
+    const char *scope = (sv && yyjson_is_str(sv) && yyjson_get_str(sv)[0]) ? yyjson_get_str(sv) : "workspace";
+    int is_global = 0;
+    if (strcmp(scope, "global") == 0) {
+        is_global = 1;
+    } else if (strcmp(scope, "workspace") != 0) {
+        yyjson_doc_free(doc);
+        return make_simple_error("invalid scope (expected workspace or global)");
+    }
+
+    char err[256] = {0};
+    int rc = nt_memory_forget_note(ctx->store, ctx->workspace_cwd, ctx->global_dir,
+                                   is_global, slug, err, sizeof(err));
+    if (rc != 0) {
+        yyjson_doc_free(doc);
+        return make_simple_error(err[0] ? err : "failed to forget memory note");
+    }
+
+    yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *r = yyjson_mut_obj(od);
+    yyjson_mut_doc_set_root(od, r);
+    yyjson_mut_obj_add_bool(od, r, "ok", true);
+    yyjson_mut_obj_add_str(od, r, "scope", scope);
+    yyjson_mut_obj_add_str(od, r, "slug", slug);
+    char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
+    yyjson_mut_doc_free(od);
+    yyjson_doc_free(doc);
+    return s;
+}
+
 char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_json) {
     if (!name) return NULL;
     NtStore *store = ctx ? ctx->store : NULL;
@@ -980,6 +1207,9 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
     if (strcmp(name, "subagent_wait") == 0)   return handle_subagent_wait(ctx, args_json);
     if (strcmp(name, "subagent_stop") == 0)   return handle_subagent_stop(ctx, args_json);
     if (strcmp(name, "tls_proxy") == 0)       return handle_tls_proxy(ctx, args_json);
+    if (strcmp(name, "memory_search") == 0)   return handle_memory_search(ctx, args_json);
+    if (strcmp(name, "memory_save") == 0)     return handle_memory_save(ctx, args_json);
+    if (strcmp(name, "memory_forget") == 0)   return handle_memory_forget(ctx, args_json);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);

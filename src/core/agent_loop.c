@@ -8,7 +8,9 @@
 
 #include "yyjson.h"
 
+#include "core/embed.h"
 #include "core/judge.h"
+#include "core/memory.h"
 #include "core/policy.h"
 #include "core/sec.h"
 #include "core/skills.h"
@@ -18,12 +20,13 @@
 #include "net/llm_client.h"
 #include "net/mcp_client.h"
 #include "platform/console_ui.h"
+#include "platform/install_helper.h"
 #include "platform/utf.h"
 #include "tools/fs_tools.h"
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.11.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.12.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -58,6 +61,8 @@ struct NtAgentSession {
     NtBgTaskMgr *bg_mgr;
     NtSubagentMgr *sub_mgr;
     NtTlsProxy *tls_proxy;
+    NtStaticEmbedModel *embed_cache;
+    char global_dir[MAX_PATH * 2];
     int owns_managers;
     int is_subagent;
     char subagent_role[16];
@@ -276,6 +281,7 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
         "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Omit -s on curl -L -o and echo step progress milestones so task_output and the Background Task monitor show live progress. Inspect or wait with task_list / task_output(task_id=..., wait_ms=...) / task_stop (prefer wait_ms over ping sleep loops).\n"
         "- Loopback TLS 1.3 proxy bridge: use tls_proxy(action='status'|'start'|'stop') to inspect or control http://127.0.0.1:<port>/ for legacy Win2K/XP apps.\n"
+        "- Cross-thread memory: use memory_search to recall past sessions, durable notes (.ntcode\\memory\\*.md / global), and workspace code; use memory_save / memory_forget to persist or remove concise project decisions and fixes.\n"
         "- Subagents: delegate broad read-only surveys to subagent_spawn(role='research', ...) to keep main context focused (research runs locked in audit mode). Set notify_on_done=true only when finishing your turn to be woken later; omit it if calling subagent_wait in the same turn.\n"
         "- If remote MCP tools (mcp_*) are available, use them for up-to-date external docs, code search, or web search.\n"
         "- Be concise and avoid destructive actions unless explicitly requested.\n",
@@ -443,6 +449,25 @@ static void print_tool_result_summary(NtAgentSession *s, const char *name, const
         } else {
             snprintf(line, sizeof(line), "  -> OK (stopped)");
         }
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "memory_search") == 0) {
+        yyjson_val *ct = yyjson_obj_get(root, "count");
+        yyjson_val *mv = yyjson_obj_get(root, "mode");
+        snprintf(line, sizeof(line), "  -> OK (%llu hit(s), %s)",
+                 yyjson_is_uint(ct) ? (unsigned long long)yyjson_get_uint(ct) : 0ULL,
+                 yyjson_is_str(mv) ? yyjson_get_str(mv) : "fts5");
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "memory_save") == 0) {
+        yyjson_val *sc = yyjson_obj_get(root, "scope");
+        yyjson_val *sl = yyjson_obj_get(root, "slug");
+        snprintf(line, sizeof(line), "  -> OK (saved %s note: %s)",
+                 yyjson_is_str(sc) ? yyjson_get_str(sc) : "workspace",
+                 yyjson_is_str(sl) ? yyjson_get_str(sl) : "");
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "memory_forget") == 0) {
+        yyjson_val *sl = yyjson_obj_get(root, "slug");
+        snprintf(line, sizeof(line), "  -> OK (forgot note: %s)",
+                 yyjson_is_str(sl) ? yyjson_get_str(sl) : "");
         emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "subagent_spawn") == 0) {
         yyjson_val *idv = yyjson_obj_get(root, "subagent_id");
@@ -667,6 +692,7 @@ NtAgentSession *nt_session_create_subagent(NtAgentSession *parent,
     s->sub_mgr = NULL;
     s->owns_managers = 0;
     s->is_subagent = 1;
+    snprintf(s->global_dir, sizeof(s->global_dir), "%s", parent->global_dir);
     snprintf(s->subagent_role, sizeof(s->subagent_role), "%s", (role && role[0]) ? role : "research");
     snprintf(s->session_id, sizeof(s->session_id), "%s", parent->session_id);
     snprintf(s->cwd, sizeof(s->cwd), "%s", parent->cwd);
@@ -687,6 +713,7 @@ void nt_session_destroy(NtAgentSession *s) {
     }
     if (s->owns_store && s->store) { nt_store_close(s->store); s->store = NULL; }
     if (s->owns_managers) {
+        if (s->embed_cache) { nt_static_embed_free(s->embed_cache); s->embed_cache = NULL; }
         nt_skill_list_free(&s->skills);
         nt_mcp_registry_free(&s->mcp);
         DeleteCriticalSection(&s->mcp_cs);
@@ -1320,6 +1347,15 @@ int nt_session_compact(NtAgentSession *s) {
         nt_sb_append_str(&logged, "[Compacted conversation summary]\n\n");
         nt_sb_append(&logged, summary_msg.content.data, summary_msg.content.len);
         log_msg_redacted_ex(s, "user", logged.data ? logged.data : "", NULL, NULL, NULL);
+        if (s->cfg->memory_enabled && s->cfg->memory_auto_distill && !nt_store_is_encrypted(s->store)) {
+            char dkey[96];
+            snprintf(dkey, sizeof(dkey), "sess:%s:summary:%d", s->session_id, s->user_turn);
+            nt_memory_upsert_doc(s->store, s->cfg, &s->embed_cache,
+                                 dkey, "session", "Compacted session summary",
+                                 s->session_id, NULL, 0, 0,
+                                 summary_msg.content.data ? summary_msg.content.data : "",
+                                 NULL, 0);
+        }
         nt_sb_free(&logged);
         log_msg_redacted_ex(s, "assistant",
                             "Understood. Continuing from the compacted context.", NULL, NULL, NULL);
@@ -1429,6 +1465,11 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     tctx.proxy_start = session_proxy_start_cb;
     tctx.proxy_stop = session_proxy_stop_cb;
     tctx.proxy_ctx = s;
+    if (!s->global_dir[0]) {
+        nt_install_get_global_dir(s->global_dir, sizeof(s->global_dir));
+    }
+    tctx.global_dir = s->global_dir;
+    tctx.embed_cache = &s->embed_cache;
     nt_sb_init(&tctx.attached_image_url);
 
     auto_connect_idle_mcp(s);
@@ -1732,6 +1773,9 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
             "  /sessions [delete <id>|purge|vacuum]  Manage SQLite sessions\n"
             "  /resume [id]           Resume a saved session (default: latest)\n"
             "  /compact               Summarize older turns to shrink context\n"
+            "  /remember [global] <note>  Save a Markdown memory note\n"
+            "  /recall <query>        Hybrid search across past sessions, notes & workspace\n"
+            "  /memory [status|reindex]   Show memory index stats or reindex workspace\n"
             "  /mcp [refresh [name]]  List or connect remote hosted MCP servers\n"
             "  /skills [reload|install [all|<name>] [global]]\n"
             "  /judge [on|off|status] Toggle Stage-2 LLM approval judge (confirm mode)\n"
@@ -1844,6 +1888,114 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
     }
     if (strcmp(line, "/compact") == 0) {
         nt_session_compact(s);
+        return 0;
+    }
+    if (strncmp(line, "/remember ", 10) == 0) {
+        const char *text = line + 10;
+        while (*text == ' ' || *text == '\t') ++text;
+        int is_global = 0;
+        if (strncmp(text, "global ", 7) == 0) {
+            is_global = 1;
+            text += 7;
+            while (*text == ' ' || *text == '\t') ++text;
+        }
+        if (!*text) {
+            emit_println(s, NT_COL_YELLOW, "Usage: /remember [global] <note>");
+            return 0;
+        }
+        if (!s->global_dir[0]) nt_install_get_global_dir(s->global_dir, sizeof(s->global_dir));
+        char slug[64];
+        snprintf(slug, sizeof(slug), "note-%lu", (unsigned long)time(NULL));
+        char title[96];
+        snprintf(title, sizeof(title), "%.80s", text);
+        char saved[520] = {0};
+        char err[256] = {0};
+        if (nt_memory_save_note(s->store, s->cfg, &s->embed_cache,
+                                s->cwd, s->global_dir, is_global,
+                                slug, title, NULL, text,
+                                saved, sizeof(saved), err, sizeof(err)) == 0) {
+            char msg[600];
+            snprintf(msg, sizeof(msg), "Saved %s memory note: %s",
+                     is_global ? "global" : "workspace", saved);
+            emit_println(s, NT_COL_GREEN, msg);
+        } else {
+            emit_println(s, NT_COL_RED, err[0] ? err : "Failed to save memory note.");
+        }
+        return 0;
+    }
+    if (strncmp(line, "/recall ", 8) == 0) {
+        const char *q = line + 8;
+        while (*q == ' ' || *q == '\t') ++q;
+        if (!*q) {
+            emit_println(s, NT_COL_YELLOW, "Usage: /recall <query>");
+            return 0;
+        }
+        if (!s->global_dir[0]) nt_install_get_global_dir(s->global_dir, sizeof(s->global_dir));
+        if (s->cfg->memory_enabled) {
+            nt_memory_sync_notes(s->store, s->cfg, &s->embed_cache, s->cwd, s->global_dir, NULL);
+        }
+        NtMemoryHit *hits = NULL;
+        size_t count = 0;
+        const char *mode = "fts5";
+        char err[256] = {0};
+        if (nt_memory_search(s->store, s->cfg, &s->embed_cache,
+                             q, "all", 8, &hits, &count, &mode, err, sizeof(err)) != 0) {
+            emit_println(s, NT_COL_RED, err[0] ? err : "Memory search failed.");
+            return 0;
+        }
+        if (count == 0) {
+            emit_println(s, NT_COL_DIM, "No matching memory entries found.");
+            free(hits);
+            return 0;
+        }
+        NtStrBuf out;
+        nt_sb_init(&out);
+        nt_sb_appendf(&out, "Memory recall (%lu hit(s), mode=%s):\n", (unsigned long)count, mode);
+        for (size_t i = 0; i < count; ++i) {
+            nt_sb_appendf(&out, "  [%s] %s (score=%.3f)\n    %s\n",
+                          hits[i].source,
+                          hits[i].title[0] ? hits[i].title : hits[i].doc_key,
+                          hits[i].score,
+                          hits[i].snippet);
+        }
+        emit_println(s, NT_COL_CYAN, out.data ? out.data : "");
+        nt_sb_free(&out);
+        free(hits);
+        return 0;
+    }
+    if (strcmp(line, "/memory") == 0 || strncmp(line, "/memory ", 8) == 0) {
+        const char *arg = (strncmp(line, "/memory ", 8) == 0) ? (line + 8) : "status";
+        while (*arg == ' ' || *arg == '\t') ++arg;
+        if (!s->global_dir[0]) nt_install_get_global_dir(s->global_dir, sizeof(s->global_dir));
+        if (strcmp(arg, "reindex") == 0) {
+            if (!s->cfg->memory_enabled) {
+                emit_println(s, NT_COL_YELLOW, "Memory indexing is disabled in Settings > Memory.");
+                return 0;
+            }
+            emit_status(s, "Indexing memory...");
+            int n_notes = 0, n_ws = 0;
+            nt_memory_sync_notes(s->store, s->cfg, &s->embed_cache, s->cwd, s->global_dir, &n_notes);
+            if (s->cfg->memory_index_workspace) {
+                nt_memory_sync_workspace(s->store, s->cfg, &s->embed_cache, s->cwd, 200, &n_ws);
+            }
+            char msg[160];
+            snprintf(msg, sizeof(msg), "Memory reindexed: %d note(s), %d workspace file(s) updated.", n_notes, n_ws);
+            emit_println(s, NT_COL_GREEN, msg);
+            emit_status(s, "Ready");
+            return 0;
+        }
+        NtMemoryStats st;
+        memset(&st, 0, sizeof(st));
+        nt_memory_stats(s->store, s->cfg, &st);
+        char msg[260];
+        snprintf(msg, sizeof(msg),
+                 "Memory stats (fts5=%s, embed=%s):\n"
+                 "  sessions: %d | notes (ws/global): %d/%d | workspace: %d | vectors: %d",
+                 st.fts_available ? "on" : "off",
+                 st.embed_mode[0] ? st.embed_mode : "none",
+                 st.session_docs, st.note_ws_docs, st.note_global_docs,
+                 st.workspace_docs, st.vector_docs);
+        emit_println(s, NT_COL_CYAN, msg);
         return 0;
     }
     if (strcmp(line, "/mcp") == 0) {

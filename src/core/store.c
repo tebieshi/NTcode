@@ -1,4 +1,5 @@
 #include "core/store.h"
+#include "core/memory.h"
 #include "core/sec.h"
 
 #include <limits.h>
@@ -90,6 +91,8 @@ NtStore *nt_store_open(const char *db_path, char *errbuf, size_t errlen) {
     sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);", NULL, NULL, NULL);
     sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_mutations_session ON mutations(session_id, turn_id, seq);", NULL, NULL, NULL);
     sqlite3_exec(db, "PRAGMA secure_delete = ON;", NULL, NULL, NULL);
+    /* Non-fatal: initializes mem_docs, mem_vecs, and mem_fts when FTS5 is enabled. */
+    (void)nt_memory_init_schema(db, NULL, 0);
 
 #ifdef _WIN32
     if (strcmp(db_path, ":memory:") != 0) {
@@ -109,6 +112,14 @@ NtStore *nt_store_open(const char *db_path, char *errbuf, size_t errlen) {
 void nt_store_set_encrypt(NtStore *s, int enable) {
     if (!s) return;
     s->encrypt_sessions = enable ? 1 : 0;
+}
+
+struct sqlite3 *nt_store_raw_db(NtStore *s) {
+    return s ? s->db : NULL;
+}
+
+int nt_store_is_encrypted(const NtStore *s) {
+    return (s && s->encrypt_sessions) ? 1 : 0;
 }
 
 int nt_store_gc_blobs(NtStore *s) {
@@ -150,6 +161,7 @@ int nt_store_delete_session(NtStore *s, const char *session_id) {
         }
     }
     exec_sql(s->db, "COMMIT;", NULL, 0);
+    (void)nt_memory_delete_session_docs(s, session_id);
     nt_store_gc_blobs(s);
     return deleted ? 0 : -1;
 }
@@ -184,6 +196,7 @@ int nt_store_purge_sessions(NtStore *s, const char *keep_session_id) {
         }
     }
     exec_sql(s->db, "COMMIT;", NULL, 0);
+    (void)nt_memory_purge_session_docs(s, keep_session_id);
     nt_store_gc_blobs(s);
     nt_store_vacuum(s);
     return 0;
@@ -361,10 +374,21 @@ int nt_store_log_message_ex(NtStore *s, const char *session_id, int turn_id,
         sqlite3_bind_null(st, 7);
     sqlite3_bind_int64(st, 8, (sqlite3_int64)now_epoch());
     int rc = sqlite3_step(st);
+    sqlite3_int64 msg_id = (rc == SQLITE_DONE) ? sqlite3_last_insert_rowid(s->db) : 0;
     sqlite3_finalize(st);
     free(enc_c);
     free(enc_r);
     free(enc_tc);
+    if (rc == SQLITE_DONE && !s->encrypt_sessions && msg_id > 0 &&
+        role && content && content[0] &&
+        (strcmp(role, "user") == 0 || strcmp(role, "assistant") == 0)) {
+        char doc_key[256];
+        char title[192];
+        snprintf(doc_key, sizeof(doc_key), "sess:%s:%lld", session_id, (long long)msg_id);
+        snprintf(title, sizeof(title), "Session %s (%s turn %d)", session_id, role, turn_id);
+        (void)nt_memory_upsert_doc(s, NULL, NULL, doc_key, "session", title,
+                                   session_id, NULL, 0, 0, content, NULL, 0);
+    }
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 

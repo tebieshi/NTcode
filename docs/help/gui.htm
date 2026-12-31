@@ -7,14 +7,14 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.11.1 Help</div>
+  <div class="banner-kicker">NTcode 1.12.0 Help</div>
   <h1>GUI Tour, Themes &amp; Image Viewer</h1>
 </div>
 <div class="content">
   <h2>Main Window Layout</h2>
   <ul>
     <li><b>Left Sidebar (Top) &mdash; Workspace Tree:</b> Browse project files and click <b>Open...</b> to switch workspaces. Right-click files/folders for <b>View Image</b> (for images), <b>Reveal in Explorer</b>, <b>Open in &gt; Notepad / cmd / PowerShell</b>, and <b>Insert Path in Prompt</b>. Double-click an image to view it, or a text file to insert its path.</li>
-    <li><b>Left Sidebar (Bottom) &mdash; Capabilities Tree:</b> Manage <b>Providers &amp; Models</b> (right-click a model for <b>Use for Agent</b>, <b>Use for Sub-agent(s)</b>, or <b>Use for Approval Judge</b>), toggle <b>Tools (24/24)</b>, manage <b>MCP Servers</b>, and toggle/install <b>Skills</b> &amp; built-in playbooks.</li>
+    <li><b>Left Sidebar (Bottom) &mdash; Capabilities Tree:</b> Manage <b>Providers &amp; Models</b> (right-click a model for <b>Use for Agent</b>, <b>Use for Sub-agent(s)</b>, or <b>Use for Approval Judge</b>), toggle <b>Tools (28/28)</b>, manage <b>MCP Servers</b>, and toggle/install <b>Skills</b> &amp; built-in playbooks.</li>
     <li><b>Center &mdash; RichEdit20W Transcript:</b> Renders bold, italic, inline code, fenced code blocks, headings, aligned pipe tables, clean titled links (click to copy URL; click local image links to open the Image Viewer; <b>Shift+click</b> copies path), and framed inline image thumbnails.</li>
     <li><b>Right (Collapsible) &mdash; Activity Panel:</b> Press <b>Ctrl+Shift+T</b> (or double-click the status bar) to show/hide live <b>Subagents</b> and <b>Background Tasks</b> with double-click Live Log Viewer.</li>
   </ul>
@@ -42,10 +42,11 @@
     <li><b>Transcript Zoom:</b> Hold <code>Ctrl</code> and scroll to zoom the transcript; press <code>Ctrl+0</code> or choose <b>View &gt; Reset Transcript Zoom</b> to reset.</li>
     <li><b>Drag-and-Drop:</b> Drag any file from Explorer into the prompt box to insert its path cleanly.</li>
     <li><b>Notifications (Settings &gt; Notifications):</b> Native Win2K system tray balloons (turn complete, approval needed, desktop UI control active, background task/subagent finished; click balloon to focus NTcode), selectable <code>MessageBeep</code> sounds with live <b>Test</b> button, and <code>FlashWindowEx</code> taskbar flashing when unfocused.</li>
+    <li><b>Cross-Thread Memory (Settings &gt; Memory):</b> Configure SQLite FTS5 indexing, optional hybrid <code>int8</code> vector embeddings (<code>/v1/embeddings</code> endpoint or offline Model2Vec/Potion <code>NTE1</code> <code>.bin</code> table), and trigger manual reindexing via <b>Tools &gt; Reindex Workspace Memory</b>.</li>
     <li><b>Sessions / Resume:</b> <b>File &gt; Sessions / Resume...</b> (or <code>--resume</code>) reopens past conversations; blank 0-message sessions are reused automatically.</li>
   </ul>
 
-  <div class="footer">See also: <a href="getting-started.htm">Getting Started</a> &bull; <a href="tools.htm">24 Built-in Tools</a></div>
+  <div class="footer">See also: <a href="getting-started.htm">Getting Started</a> &bull; <a href="tools.htm">28 Built-in Tools</a></div>
 </div>
 </body>
 </html>

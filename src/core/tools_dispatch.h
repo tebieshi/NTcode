@@ -13,6 +13,8 @@
 extern "C" {
 #endif
 
+struct NtStaticEmbedModel;
+
 typedef struct NtToolExecCtx {
     NtStore *store;
     const char *session_id;
@@ -21,6 +23,8 @@ typedef struct NtToolExecCtx {
     const NtOsCaps *caps;
     const NtConfig *cfg;
     const char *workspace_cwd;
+    const char *global_dir;
+    struct NtStaticEmbedModel **embed_cache;
     NtBgTaskMgr *bg_mgr;
     NtSubagentMgr *sub_mgr;
     int is_subagent;
@@ -35,10 +39,10 @@ typedef struct NtToolExecCtx {
     char attached_image_label[256];
 } NtToolExecCtx;
 
-/* OpenAI function-calling tools JSON array covering all 25 built-in tools. */
+/* OpenAI function-calling tools JSON array covering all 28 built-in tools. */
 const char *nt_tools_schema_json(void);
 
-/* Canonical list of all 25 built-in tool names. */
+/* Canonical list of all 28 built-in tool names. */
 const char *const *nt_tools_builtin_names(size_t *count_out);
 
 /* Build merged tools JSON array filtering disabled built-in tools & adding enabled MCP tools. */

@@ -5,8 +5,10 @@
 #include "core/bg_tasks.h"
 #include "core/config.h"
 #include "core/diff.h"
+#include "core/embed.h"
 #include "core/judge.h"
 #include "core/md_lite.h"
+#include "core/memory.h"
 #include "core/policy.h"
 #include "core/sec.h"
 #include "core/skills.h"
@@ -2393,6 +2395,238 @@ static int test_policy_tls_proxy_v1111(void) {
     return 0;
 }
 
+static int test_memory_fts5_and_notes_v112(void) {
+    char err[256] = {0};
+    NtStore *st = nt_store_open(":memory:", err, sizeof(err));
+    CHECK(st != NULL, err);
+
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    CHECK(nt_store_create_session(st, "s1", "m", "C:\\ws", err, sizeof(err)) == 0, "create s1");
+    CHECK(nt_store_create_session(st, "s2", "m", "C:\\ws", err, sizeof(err)) == 0, "create s2");
+    CHECK(nt_store_log_message(st, "s1", 1, "user", "Win2K SP4 lacks getaddrinfo in ws2_32", NULL) == 0, "log s1");
+    CHECK(nt_store_log_message(st, "s2", 1, "assistant", "Polyfill SRWLock with CRITICAL_SECTION for NT 5.0", NULL) == 0, "log s2");
+
+    /* Verify DPAPI-encrypted mode suppresses plaintext FTS5 indexing */
+    nt_store_set_encrypt(st, 1);
+    CHECK(nt_store_log_message(st, "s2", 2, "user", "secret_encrypted_only_token_xyz", NULL) == 0, "log enc msg");
+    nt_store_set_encrypt(st, 0);
+
+    const char *ws_dir = "/tmp/ntcode_test_mem_ws";
+    const char *g_dir = "/tmp/ntcode_test_mem_g";
+    char saved[520] = {0};
+    CHECK(nt_memory_save_note(st, &cfg, NULL, ws_dir, g_dir, 0, "Win2K Audio!", "Audio Notes", "win2k,ac97",
+                              "Use AC97 driver inside UTM for smooth XP setup.", saved, sizeof(saved), err, sizeof(err)) == 0,
+          "save ws note");
+    CHECK(nt_memory_save_note(st, &cfg, NULL, ws_dir, g_dir, 1, "tls-ca", "Root CA Note", "tls",
+                              "mbedTLS 3.6.8 bundles Mozilla CA certs directly.", saved, sizeof(saved), err, sizeof(err)) == 0,
+          "save global note");
+
+    NtMemoryHit *hits = NULL;
+    size_t cnt = 0;
+    const char *mode = NULL;
+    CHECK(nt_memory_search(st, &cfg, NULL, "getaddrinfo", "session", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "search s1");
+    CHECK(cnt == 1 && strcmp(hits[0].source, "session") == 0 && strcmp(hits[0].session_id, "s1") == 0, "found s1");
+    CHECK(mode && strcmp(mode, "fts5") == 0, "mode is fts5");
+    free(hits); hits = NULL;
+
+    CHECK(nt_memory_search(st, &cfg, NULL, "secret_encrypted_only_token_xyz", "all", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "search enc");
+    CHECK(cnt == 0, "encrypted message NOT indexed into plaintext FTS5");
+    free(hits); hits = NULL;
+
+    CHECK(nt_memory_search(st, &cfg, NULL, "AC97 UTM", "notes", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "search ws note");
+    CHECK(cnt >= 1 && strcmp(hits[0].source, "note_ws") == 0, "found ws note");
+    free(hits); hits = NULL;
+
+    CHECK(nt_memory_forget_note(st, ws_dir, g_dir, 0, "Win2K Audio!", err, sizeof(err)) == 0, "forget ws note");
+    CHECK(nt_memory_search(st, &cfg, NULL, "AC97 UTM", "notes", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "search forgotten");
+    CHECK(cnt == 0, "forgotten note removed");
+    free(hits); hits = NULL;
+
+    /* Delete session cleans up mem_docs/mem_fts */
+    CHECK(nt_store_delete_session(st, "s1") == 0, "delete s1");
+    CHECK(nt_memory_search(st, &cfg, NULL, "getaddrinfo", "all", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "search deleted s1");
+    CHECK(cnt == 0, "deleted session removed from FTS5");
+    free(hits);
+
+    /* Forget global note & cleanup */
+    nt_memory_forget_note(st, ws_dir, g_dir, 1, "tls-ca", NULL, 0);
+    nt_config_free(&cfg);
+    nt_store_close(st);
+    printf("[PASS] memory_fts5_and_notes_v112\n");
+    return 0;
+}
+
+static int test_memory_workspace_sync_v112(void) {
+    char err[256] = {0};
+    NtStore *st = nt_store_open(":memory:", err, sizeof(err));
+    CHECK(st != NULL, err);
+    NtConfig cfg;
+    nt_config_init(&cfg);
+
+    const char *ws = "/tmp/ntcode_test_memsync";
+    system("rm -rf /tmp/ntcode_test_memsync && mkdir -p /tmp/ntcode_test_memsync/src /tmp/ntcode_test_memsync/.git");
+    FILE *f = fopen("/tmp/ntcode_test_memsync/src/demo.c", "wb");
+    CHECK(f != NULL, "create demo.c");
+    fprintf(f, "/* vintage_pentium_pro_helper */\nint foo(void) { return 42; }\n");
+    fclose(f);
+    f = fopen("/tmp/ntcode_test_memsync/src/bin.dat", "wb");
+    CHECK(f != NULL, "create bin.dat");
+    const unsigned char bin[] = { 'a', 'b', 0, 'c', 'd' };
+    fwrite(bin, 1, sizeof(bin), f);
+    fclose(f);
+    f = fopen("/tmp/ntcode_test_memsync/.git/config", "wb");
+    CHECK(f != NULL, "create .git/config");
+    fprintf(f, "ignored_git_secret_token\n");
+    fclose(f);
+
+    int idx1 = 0, idx2 = 0;
+    CHECK(nt_memory_sync_workspace(st, &cfg, NULL, ws, 50, &idx1) == 0 && idx1 == 1, "indexed only 1 text file");
+    CHECK(nt_memory_sync_workspace(st, &cfg, NULL, ws, 50, &idx2) == 0 && idx2 == 0, "second sync skips unchanged");
+
+    NtMemoryHit *hits = NULL;
+    size_t cnt = 0;
+    const char *mode = NULL;
+    CHECK(nt_memory_search(st, &cfg, NULL, "vintage_pentium_pro_helper", "workspace", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "search ws");
+    CHECK(cnt == 1 && strcmp(hits[0].source, "workspace") == 0, "found workspace doc");
+    free(hits); hits = NULL;
+
+    CHECK(nt_memory_search(st, &cfg, NULL, "ignored_git_secret_token", "all", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0 && cnt == 0, ".git skipped");
+    free(hits);
+
+    system("rm -rf /tmp/ntcode_test_memsync");
+    nt_config_free(&cfg);
+    nt_store_close(st);
+    printf("[PASS] memory_workspace_sync_v112\n");
+    return 0;
+}
+
+static void write_nte1_entry(FILE *f, const char *tok, float scale, const int8_t vec[4]) {
+    uint16_t tlen = (uint16_t)strlen(tok);
+    fwrite(&tlen, 2, 1, f);
+    fwrite(tok, 1, tlen, f);
+    fwrite(&scale, 4, 1, f);
+    fwrite(vec, 1, 4, f);
+}
+
+static int test_static_embed_and_rrf_v112(void) {
+    const char *mpath = "/tmp/ntcode_test_v112.nte1";
+    FILE *f = fopen(mpath, "wb");
+    CHECK(f != NULL, "create NTE1 fixture");
+    fwrite("NTE1", 1, 4, f);
+    uint32_t ver = 1, vocab = 4, dims = 4;
+    fwrite(&ver, 4, 1, f);
+    fwrite(&vocab, 4, 1, f);
+    fwrite(&dims, 4, 1, f);
+    /* Lexicographically sorted tokens: apple, banana, kernel, win2k */
+    const int8_t v_apple[4]  = { 0, 127, 0, 0 };
+    const int8_t v_banana[4] = { 0, 120, 20, 0 };
+    const int8_t v_kernel[4] = { 120, 0, 0, 20 };
+    const int8_t v_win2k[4]  = { 127, 0, 0, 0 };
+    write_nte1_entry(f, "apple",  1.0f / 127.0f, v_apple);
+    write_nte1_entry(f, "banana", 1.0f / 127.0f, v_banana);
+    write_nte1_entry(f, "kernel", 1.0f / 127.0f, v_kernel);
+    write_nte1_entry(f, "win2k",  1.0f / 127.0f, v_win2k);
+    fclose(f);
+
+    char err[256] = {0};
+    NtStaticEmbedModel *m = nt_static_embed_load(mpath, err, sizeof(err));
+    CHECK(m != NULL && nt_static_embed_dims(m) == 4, err);
+    NtEmbedVec va = {0}, vb = {0}, vw = {0};
+    CHECK(nt_static_embed_text(m, "apple", &va) == 0, "embed apple");
+    CHECK(nt_static_embed_text(m, "banana", &vb) == 0, "embed banana");
+    CHECK(nt_static_embed_text(m, "win2k", &vw) == 0, "embed win2k");
+    float sim_fruit = nt_vec_dot_i8(va.data, va.scale, vb.data, vb.scale, 4);
+    float sim_diff  = nt_vec_dot_i8(va.data, va.scale, vw.data, vw.scale, 4);
+    CHECK(sim_fruit > sim_diff + 0.5f, "semantic similarity favors fruit pair");
+    nt_embed_vec_free(&va);
+    nt_embed_vec_free(&vb);
+    nt_embed_vec_free(&vw);
+    nt_static_embed_free(m);
+
+    /* Hybrid RRF search through memory.c */
+    NtStore *st = nt_store_open(":memory:", err, sizeof(err));
+    CHECK(st != NULL, err);
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    snprintf(cfg.embed_mode, sizeof(cfg.embed_mode), "static");
+    snprintf(cfg.embed_static_path, sizeof(cfg.embed_static_path), "%s", mpath);
+    NtStaticEmbedModel *cache = NULL;
+
+    CHECK(nt_memory_upsert_doc(st, &cfg, &cache, "doc:kernel", "note_ws", "Kernel Note", NULL, NULL, 0, 0, "kernel internals", err, sizeof(err)) == 0, "upsert kernel");
+    CHECK(nt_memory_upsert_doc(st, &cfg, &cache, "doc:apple", "note_ws", "Fruit Note", NULL, NULL, 0, 0, "apple pie", err, sizeof(err)) == 0, "upsert apple");
+
+    NtMemoryHit *hits = NULL;
+    size_t cnt = 0;
+    const char *mode = NULL;
+    CHECK(nt_memory_search(st, &cfg, &cache, "win2k", "all", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "hybrid search");
+    CHECK(mode && strcmp(mode, "hybrid") == 0, "mode reported hybrid");
+    CHECK(cnt >= 1 && strcmp(hits[0].doc_key, "doc:kernel") == 0, "vector recall surfaces kernel for win2k");
+    free(hits);
+
+    nt_static_embed_free(cache);
+    nt_config_free(&cfg);
+    nt_store_close(st);
+    remove(mpath);
+    printf("[PASS] static_embed_and_rrf_v112\n");
+    return 0;
+}
+
+static int test_policy_and_config_memory_v112(void) {
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    char reason[128];
+
+    cfg.approval_mode = NT_APPROVAL_AUDIT;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_search", "{\"query\":\"x\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "memory_search allow audit");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_save", "{\"slug\":\"a\",\"content\":\"b\"}", reason, sizeof(reason)) == NT_DECISION_DENY, "memory_save deny audit");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_forget", "{\"slug\":\"a\"}", reason, sizeof(reason)) == NT_DECISION_DENY, "memory_forget deny audit");
+
+    cfg.approval_mode = NT_APPROVAL_CONFIRM;
+    cfg.trust_cwd = 0;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_save", "{\"slug\":\"a\",\"content\":\"b\",\"scope\":\"workspace\"}", reason, sizeof(reason)) == NT_DECISION_ASK, "memory_save ask untrusted");
+    cfg.trust_cwd = 1;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_save", "{\"slug\":\"a\",\"content\":\"b\",\"scope\":\"workspace\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "memory_save allow trusted ws");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_save", "{\"slug\":\"a\",\"content\":\"b\",\"scope\":\"global\"}", reason, sizeof(reason)) == NT_DECISION_ASK, "memory_save ask global");
+
+    cfg.approval_mode = NT_APPROVAL_YOLO;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "memory_forget", "{\"slug\":\"a\",\"scope\":\"global\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW, "memory_forget allow yolo");
+
+    /* Verify global-only config roundtrip & workspace isolation */
+    const char *gp = "/tmp/ntcode_test_mem_cfg.json";
+    const char *wp = "/tmp/ntcode_test_mem_ws.json";
+    char err[128] = {0};
+    cfg.memory_enabled = 0;
+    cfg.memory_index_workspace = 0;
+    cfg.memory_auto_distill = 0;
+    snprintf(cfg.embed_mode, sizeof(cfg.embed_mode), "static");
+    snprintf(cfg.embed_provider, sizeof(cfg.embed_provider), "ollama");
+    snprintf(cfg.embed_model, sizeof(cfg.embed_model), "nomic-embed-text");
+    snprintf(cfg.embed_static_path, sizeof(cfg.embed_static_path), "C:\\models\\potion.nte1");
+    CHECK(nt_config_save_file(&cfg, gp, err, sizeof(err)) == 0, "save global mem cfg");
+    CHECK(nt_config_save_workspace(&cfg, wp, err, sizeof(err)) == 0, "save ws mem cfg");
+
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, gp, err, sizeof(err)) == 0, "load global mem cfg");
+    CHECK(loaded.memory_enabled == 0 && loaded.memory_index_workspace == 0 && loaded.memory_auto_distill == 0, "bool roundtrip");
+    CHECK(strcmp(loaded.embed_mode, "static") == 0 && strcmp(loaded.embed_model, "nomic-embed-text") == 0, "str roundtrip");
+
+    FILE *wf = fopen(wp, "rb");
+    CHECK(wf != NULL, "read ws cfg");
+    char raw[2048] = {0};
+    fread(raw, 1, sizeof(raw) - 1, wf);
+    fclose(wf);
+    CHECK(strstr(raw, "embed_mode") == NULL && strstr(raw, "memory_enabled") == NULL, "ws cfg never stores global memory keys");
+
+    remove(gp);
+    remove(wp);
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    printf("[PASS] policy_and_config_memory_v112\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2448,8 +2682,12 @@ int main(void) {
     fails += test_md5_rfc1321_v111();
     fails += test_zip_util_v111();
     fails += test_policy_tls_proxy_v1111();
+    fails += test_memory_fts5_and_notes_v112();
+    fails += test_memory_workspace_sync_v112();
+    fails += test_static_embed_and_rrf_v112();
+    fails += test_policy_and_config_memory_v112();
     if (fails == 0) {
-        printf("All 53 v1.11.1 host tests PASSED.\n");
+        printf("All 57 v1.12.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

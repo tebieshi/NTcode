@@ -463,6 +463,7 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         strcmp(tool_name, "sys_inspect") == 0 ||
         strcmp(tool_name, "com_inspect") == 0 ||
         strcmp(tool_name, "a11y_tree") == 0 ||
+        strcmp(tool_name, "memory_search") == 0 ||
         strcmp(tool_name, "task_list") == 0 ||
         strcmp(tool_name, "task_output") == 0 ||
         strcmp(tool_name, "subagent_list") == 0 ||
@@ -471,6 +472,31 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         strcmp(tool_name, "subagent_stop") == 0) {
         set_reason(reason_out, reason_len, "read-only tool");
         return NT_DECISION_ALLOW;
+    }
+
+    /* memory_save / memory_forget: audit denies, yolo allows, confirm allows workspace when trust_cwd. */
+    if (strcmp(tool_name, "memory_save") == 0 || strcmp(tool_name, "memory_forget") == 0) {
+        if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
+            set_reason(reason_out, reason_len, "memory mutation blocked in audit mode");
+            return NT_DECISION_DENY;
+        }
+        if (cfg->approval_mode == NT_APPROVAL_YOLO) {
+            set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
+            return NT_DECISION_ALLOW;
+        }
+        const char *scope = "workspace";
+        yyjson_doc *mdoc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+        yyjson_val *mroot = mdoc ? yyjson_doc_get_root(mdoc) : NULL;
+        yyjson_val *sv = (mroot && yyjson_is_obj(mroot)) ? yyjson_obj_get(mroot, "scope") : NULL;
+        if (yyjson_is_str(sv) && yyjson_get_str(sv)[0]) scope = yyjson_get_str(sv);
+        int allow_ws = (strcmp(scope, "workspace") == 0 && cfg->trust_cwd) ? 1 : 0;
+        if (mdoc) yyjson_doc_free(mdoc);
+        if (allow_ws) {
+            set_reason(reason_out, reason_len, "workspace memory note allowed (trust_cwd)");
+            return NT_DECISION_ALLOW;
+        }
+        set_reason(reason_out, reason_len, "saving/forgetting memory note requires confirmation");
+        return NT_DECISION_ASK;
     }
 
     /* Research subagents run locked in audit mode so spawning them is always safe. */

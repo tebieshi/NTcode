@@ -55,6 +55,10 @@ void nt_config_init(NtConfig *cfg) {
     cfg->notify_sound_approval = 1;
     cfg->notify_flash_taskbar = 1;
     cfg->notify_sound_style = NT_SOUND_ASTERISK;
+    cfg->memory_enabled = 1;
+    cfg->memory_index_workspace = 1;
+    cfg->memory_auto_distill = 1;
+    copy_str(cfg->embed_mode, sizeof(cfg->embed_mode), "none");
     cfg->trust_cwd = 0;
     cfg->plain_ui = 0;
 #ifdef _WIN32
@@ -686,6 +690,28 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
         copy_str(cfg->judge_provider, sizeof(cfg->judge_provider), yyjson_get_str(v));
     if ((v = yyjson_obj_get(root, "judge_model")) && yyjson_is_str(v))
         copy_str(cfg->judge_model, sizeof(cfg->judge_model), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "memory_enabled")) && yyjson_is_bool(v))
+        cfg->memory_enabled = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "memory_index_workspace")) && yyjson_is_bool(v))
+        cfg->memory_index_workspace = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "memory_auto_distill")) && yyjson_is_bool(v))
+        cfg->memory_auto_distill = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "embed_mode")) && yyjson_is_str(v)) {
+        const char *em = yyjson_get_str(v);
+        if (em && nt_stricmp(em, "api") == 0) {
+            copy_str(cfg->embed_mode, sizeof(cfg->embed_mode), "api");
+        } else if (em && nt_stricmp(em, "static") == 0) {
+            copy_str(cfg->embed_mode, sizeof(cfg->embed_mode), "static");
+        } else {
+            copy_str(cfg->embed_mode, sizeof(cfg->embed_mode), "none");
+        }
+    }
+    if ((v = yyjson_obj_get(root, "embed_provider")) && yyjson_is_str(v))
+        copy_str(cfg->embed_provider, sizeof(cfg->embed_provider), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "embed_model")) && yyjson_is_str(v))
+        copy_str(cfg->embed_model, sizeof(cfg->embed_model), yyjson_get_str(v));
+    if ((v = yyjson_obj_get(root, "embed_static_path")) && yyjson_is_str(v))
+        copy_str(cfg->embed_static_path, sizeof(cfg->embed_static_path), yyjson_get_str(v));
 
     if ((v = yyjson_obj_get(root, "providers")) && yyjson_is_arr(v)) {
         clear_providers(cfg);
@@ -1218,6 +1244,25 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     }
     if (cfg->judge_model[0]) {
         yyjson_mut_obj_add_str(doc, root, "judge_model", cfg->judge_model);
+    }
+    yyjson_mut_obj_add_bool(doc, root, "memory_enabled", cfg->memory_enabled ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "memory_index_workspace", cfg->memory_index_workspace ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "memory_auto_distill", cfg->memory_auto_distill ? true : false);
+    {
+        const char *em = cfg->embed_mode;
+        if (!em[0] || (strcmp(em, "api") != 0 && strcmp(em, "static") != 0)) {
+            em = "none";
+        }
+        yyjson_mut_obj_add_str(doc, root, "embed_mode", em);
+    }
+    if (cfg->embed_provider[0]) {
+        yyjson_mut_obj_add_str(doc, root, "embed_provider", cfg->embed_provider);
+    }
+    if (cfg->embed_model[0]) {
+        yyjson_mut_obj_add_str(doc, root, "embed_model", cfg->embed_model);
+    }
+    if (cfg->embed_static_path[0]) {
+        yyjson_mut_obj_add_str(doc, root, "embed_static_path", cfg->embed_static_path);
     }
     if (cfg->providers && cfg->provider_count > 0) {
         yyjson_mut_val *pa = yyjson_mut_arr(doc);

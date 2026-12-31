@@ -193,6 +193,7 @@ enum {
     IDM_TOOLS_REFRESH,
     IDM_TOOLS_ACTIVITY,
     IDM_TOOLS_TLS_PROXY,
+    IDM_TOOLS_MEM_REINDEX,
 
     IDM_HELP_TOPICS,
     IDM_HELP_COMMANDS,
@@ -239,6 +240,13 @@ enum {
     ID_SET_N_TEST,
     ID_SET_N_SND_APPR,
     ID_SET_N_FLASH,
+    ID_SET_MEM_EN,
+    ID_SET_MEM_WS,
+    ID_SET_MEM_DISTILL,
+    ID_SET_EMBED_MODE,
+    ID_SET_EMBED_PROV,
+    ID_SET_EMBED_MODEL,
+    ID_SET_EMBED_STATIC,
     ID_SET_GLOBAL_PATH,
     ID_SET_WS_PATH,
     ID_SET_SAVE,
@@ -344,7 +352,7 @@ typedef struct SettingsState {
     struct GuiState *gui;
     NtConfig *cfg;
     HWND h_tab;
-    HWND h_page[4];
+    HWND h_page[5];
     int active_tab;
     HWND h_base_url;
     HWND h_api_key;
@@ -374,6 +382,13 @@ typedef struct SettingsState {
     HWND h_n_test;
     HWND h_n_snd_appr;
     HWND h_n_flash;
+    HWND h_mem_en;
+    HWND h_mem_ws;
+    HWND h_mem_distill;
+    HWND h_embed_mode;
+    HWND h_embed_prov;
+    HWND h_embed_model;
+    HWND h_embed_static;
     HWND h_global_path;
     HWND h_ws_path;
     int ok_pressed;
@@ -2929,9 +2944,9 @@ static LRESULT CALLBACK settings_tabpage_proc(HWND hwnd, UINT msg, WPARAM wp, LP
 static void settings_select_tab(SettingsState *ss, int tab) {
     if (!ss) return;
     if (tab < 0) tab = 0;
-    if (tab > 3) tab = 3;
+    if (tab > 4) tab = 4;
     ss->active_tab = tab;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (ss->h_page[i]) ShowWindow(ss->h_page[i], tab == i ? SW_SHOW : SW_HIDE);
     }
 }
@@ -3066,6 +3081,30 @@ static void settings_apply_to_cfg(SettingsState *ss) {
         ss->cfg->notify_sound_approval = (SendMessageW(ss->h_n_snd_appr, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     if (ss->h_n_flash)
         ss->cfg->notify_flash_taskbar = (SendMessageW(ss->h_n_flash, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_mem_en)
+        ss->cfg->memory_enabled = (SendMessageW(ss->h_mem_en, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_mem_ws)
+        ss->cfg->memory_index_workspace = (SendMessageW(ss->h_mem_ws, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_mem_distill)
+        ss->cfg->memory_auto_distill = (SendMessageW(ss->h_mem_distill, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_embed_mode) {
+        int em = (int)SendMessageW(ss->h_embed_mode, CB_GETCURSEL, 0, 0);
+        if (em == 1) snprintf(ss->cfg->embed_mode, sizeof(ss->cfg->embed_mode), "api");
+        else if (em == 2) snprintf(ss->cfg->embed_mode, sizeof(ss->cfg->embed_mode), "static");
+        else snprintf(ss->cfg->embed_mode, sizeof(ss->cfg->embed_mode), "none");
+    }
+    if (ss->h_embed_prov) {
+        char *v = get_window_utf8(ss->h_embed_prov);
+        if (v) { snprintf(ss->cfg->embed_provider, sizeof(ss->cfg->embed_provider), "%s", v); free(v); }
+    }
+    if (ss->h_embed_model) {
+        char *v = get_window_utf8(ss->h_embed_model);
+        if (v) { snprintf(ss->cfg->embed_model, sizeof(ss->cfg->embed_model), "%s", v); free(v); }
+    }
+    if (ss->h_embed_static) {
+        char *v = get_window_utf8(ss->h_embed_static);
+        if (v) { snprintf(ss->cfg->embed_static_path, sizeof(ss->cfg->embed_static_path), "%s", v); free(v); }
+    }
 }
 
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3193,13 +3232,15 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 2, (LPARAM)&tci);
     tci.pszText = L"Notifications";
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 3, (LPARAM)&tci);
+    tci.pszText = L"Memory";
+    SendMessageW(ss.h_tab, TCM_INSERTITEMW, 4, (LPARAM)&tci);
 
     RECT trc = { 10, 10, 462, 332 };
     SendMessageW(ss.h_tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
     int pw = trc.right - trc.left;
     int ph = trc.bottom - trc.top;
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         ss.h_page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, NTCODE_TABPAGE_CLASS, L"",
                                        WS_CHILD | WS_CLIPSIBLINGS,
                                        trc.left, trc.top, pw, ph, dlg, NULL, g->hinst, NULL);
@@ -3534,6 +3575,84 @@ static void show_settings_dialog(GuiState *g) {
                                    16, 248, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_FLASH, g->hinst, NULL);
     SendMessageW(ss.h_n_flash, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     SendMessageW(ss.h_n_flash, BM_SETCHECK, g->cfg->notify_flash_taskbar ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    /* --- Tab 4: Memory --- */
+    HWND p4 = ss.h_page[4];
+    HWND hg7 = CreateWindowExW(0, L"BUTTON", L"Cross-Thread Memory (Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 4, pw - 12, 94, p4, NULL, g->hinst, NULL);
+    SendMessageW(hg7, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    ss.h_mem_en = CreateWindowExW(0, L"BUTTON", L"Enable cross-thread memory (SQLite FTS5 + Markdown notes)",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                  16, 24, pw - 36, 20, p4, (HMENU)(intptr_t)ID_SET_MEM_EN, g->hinst, NULL);
+    SendMessageW(ss.h_mem_en, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_mem_en, BM_SETCHECK, g->cfg->memory_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_mem_ws = CreateWindowExW(0, L"BUTTON", L"Index workspace source && docs incrementally",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                  16, 46, pw - 36, 20, p4, (HMENU)(intptr_t)ID_SET_MEM_WS, g->hinst, NULL);
+    SendMessageW(ss.h_mem_ws, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_mem_ws, BM_SETCHECK, g->cfg->memory_index_workspace ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_mem_distill = CreateWindowExW(0, L"BUTTON", L"Auto-distill /compact summaries into session memory",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                       16, 68, pw - 36, 20, p4, (HMENU)(intptr_t)ID_SET_MEM_DISTILL, g->hinst, NULL);
+    SendMessageW(ss.h_mem_distill, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_mem_distill, BM_SETCHECK, g->cfg->memory_auto_distill ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    HWND hg8 = CreateWindowExW(0, L"BUTTON", L"Hybrid Vector Embeddings (Optional, Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 106, pw - 12, 148, p4, NULL, g->hinst, NULL);
+    SendMessageW(hg8, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Embed mode:", WS_CHILD | WS_VISIBLE,
+                         16, 130, 92, 18, p4, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_embed_mode = CreateWindowExW(0, L"COMBOBOX", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                      112, 127, 250, 96, p4, (HMENU)(intptr_t)ID_SET_EMBED_MODE, g->hinst, NULL);
+    SendMessageW(ss.h_embed_mode, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_embed_mode, CB_ADDSTRING, 0, (LPARAM)L"Disabled (FTS5 lexical only)");
+    SendMessageW(ss.h_embed_mode, CB_ADDSTRING, 0, (LPARAM)L"OpenAI /v1/embeddings API");
+    SendMessageW(ss.h_embed_mode, CB_ADDSTRING, 0, (LPARAM)L"Offline static table (.nte1 / .bin)");
+    int emsel = 0;
+    if (nt_stricmp(g->cfg->embed_mode, "api") == 0) emsel = 1;
+    else if (nt_stricmp(g->cfg->embed_mode, "static") == 0) emsel = 2;
+    SendMessageW(ss.h_embed_mode, CB_SETCURSEL, (WPARAM)emsel, 0);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Provider:", WS_CHILD | WS_VISIBLE,
+                         16, 160, 92, 18, p4, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_embed_prov = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                      112, 157, pw - 132, 22, p4, (HMENU)(intptr_t)ID_SET_EMBED_PROV, g->hinst, NULL);
+    SendMessageW(ss.h_embed_prov, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_embed_prov, g->cfg->embed_provider);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Embed model:", WS_CHILD | WS_VISIBLE,
+                         16, 188, 92, 18, p4, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_embed_model = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                       112, 185, pw - 132, 22, p4, (HMENU)(intptr_t)ID_SET_EMBED_MODEL, g->hinst, NULL);
+    SendMessageW(ss.h_embed_model, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_embed_model, g->cfg->embed_model);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Static table:", WS_CHILD | WS_VISIBLE,
+                         16, 216, 92, 18, p4, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_embed_static = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                        112, 213, pw - 132, 22, p4, (HMENU)(intptr_t)ID_SET_EMBED_STATIC, g->hinst, NULL);
+    SendMessageW(ss.h_embed_static, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    set_window_utf8(ss.h_embed_static, g->cfg->embed_static_path);
+
+    hl = CreateWindowExW(0, L"STATIC",
+                         L"DPAPI-encrypted sessions stay out of plaintext FTS5. --ephemeral never indexes.",
+                         WS_CHILD | WS_VISIBLE,
+                         12, 262, pw - 24, 18, p4, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     /* --- Bottom buttons --- */
     HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Global Config",
@@ -6135,6 +6254,7 @@ static HMENU build_menu_bar(void) {
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_INSPECTOR, L"Undo / &Mutations Inspector...");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_ACTIVITY, L"Tasks && Su&bagents Panel");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_TLS_PROXY, L"TLS 1.3 &Proxy Bridge (127.0.0.1)");
+    AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_MEM_REINDEX, L"Reindex Workspace &Memory (/memory reindex)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_COMPACT, L"C&ompact Conversation (/compact)");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_CLEAR, L"&Clear Conversation");
     AppendMenuW(m_tools, MF_STRING, IDM_TOOLS_THINKING, L"Show &Thinking Tokens");
@@ -7038,6 +7158,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (!g->is_busy) {
                         append_transcript_line(g, NT_COL_CYAN, "\n> /caps");
                         start_worker(g, "/caps", 1);
+                    }
+                    return 0;
+                case IDM_TOOLS_MEM_REINDEX:
+                    if (!g->is_busy) {
+                        append_transcript_line(g, NT_COL_CYAN, "\n> /memory reindex");
+                        start_worker(g, "/memory reindex", 1);
                     }
                     return 0;
                 case IDM_HELP_TOPICS:

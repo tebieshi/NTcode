@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.11.1 LANGUAGES C CXX)
+project(ntcode VERSION 1.12.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -46,7 +46,7 @@ target_compile_definitions(sqlite3_static PRIVATE
     SQLITE_OMIT_SHARED_CACHE=1
     SQLITE_WIN32_MALLOC=0
     SQLITE_DEFAULT_MEMSTATUS=0
-    SQLITE_ENABLE_FTS5=0
+    SQLITE_ENABLE_FTS5=1
     SQLITE_DQS=0
 )
 
@@ -100,6 +100,8 @@ add_executable(ntcode
     src/core/md_lite.c
     src/core/skills.c
     src/core/store.c
+    src/core/embed.c
+    src/core/memory.c
     src/core/policy.c
     src/core/judge.c
     src/core/bg_tasks.c
