@@ -306,12 +306,13 @@ static const char *const TOOLS_SCHEMA_JSON =
 "    \"type\": \"function\","
 "    \"function\": {"
 "      \"name\": \"task_output\","
-"      \"description\": \"Read recent output tail from a background task's 64 KB ring buffer.\","
+"      \"description\": \"Read recent output tail from a background task's 64 KB ring buffer. Optionally block with wait_ms until the task exits instead of sleeping with ping.\","
 "      \"parameters\": {"
 "        \"type\": \"object\","
 "        \"properties\": {"
 "          \"task_id\": {\"type\": \"integer\", \"description\": \"Background task ID returned by proc_exec.\"},"
-"          \"tail_bytes\": {\"type\": \"integer\", \"description\": \"Optional max bytes from end of output (default 16384, max 65536).\"}"
+"          \"tail_bytes\": {\"type\": \"integer\", \"description\": \"Optional max bytes from end of output (default 16384, max 65536).\"},"
+"          \"wait_ms\": {\"type\": \"integer\", \"description\": \"Optional max milliseconds to wait for exit before returning (0..120000, default 0).\"}"
 "        },"
 "        \"required\": [\"task_id\"]"
 "      }"
@@ -576,7 +577,21 @@ static char *handle_task_output(NtToolExecCtx *ctx, const char *args_json) {
     int tid = (int)yyjson_get_int(idv);
     yyjson_val *tv = yyjson_obj_get(root, "tail_bytes");
     size_t tail = (tv && yyjson_is_uint(tv)) ? (size_t)yyjson_get_uint(tv) : 16384u;
+    yyjson_val *wv = yyjson_obj_get(root, "wait_ms");
+    uint32_t wait_ms = 0;
+    if (wv && yyjson_is_uint(wv)) {
+        uint64_t raw_w = yyjson_get_uint(wv);
+        if (raw_w > 120000u) raw_w = 120000u;
+        wait_ms = (uint32_t)raw_w;
+    }
     yyjson_doc_free(doc);
+
+    uint32_t waited_ms = 0;
+    if (wait_ms > 0) {
+        if (nt_bg_task_wait(ctx->bg_mgr, tid, wait_ms, ctx->should_cancel, ctx->cancel_ctx, &waited_ms) != 0) {
+            return make_simple_error("task not found");
+        }
+    }
 
     NtStrBuf out;
     nt_sb_init(&out);
@@ -598,6 +613,9 @@ static char *handle_task_output(NtToolExecCtx *ctx, const char *args_json) {
     yyjson_mut_obj_add_uint(od, r, "exit_code", ec);
     yyjson_mut_obj_add_uint(od, r, "total_bytes", total);
     yyjson_mut_obj_add_bool(od, r, "truncated", trunc != 0);
+    if (wait_ms > 0) {
+        yyjson_mut_obj_add_uint(od, r, "waited_ms", waited_ms);
+    }
     yyjson_mut_obj_add_str(od, r, "output", out.data ? out.data : "");
     char *s = yyjson_mut_write(od, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
     yyjson_mut_doc_free(od);

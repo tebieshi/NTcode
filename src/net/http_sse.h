@@ -13,6 +13,15 @@ extern "C" {
 /* Called for each complete SSE event payload ("data: ..."). Return non-zero to abort. */
 typedef int (*NtSseDataCb)(const char *data, size_t len, void *ctx);
 
+/* Called once final (non-1xx) HTTP response headers are parsed. Return non-zero to abort. */
+typedef int (*NtHttpHeadersCb)(int status_code, const char *headers_raw,
+                               const char *content_type,
+                               int has_content_length, uint64_t content_length,
+                               void *ctx);
+
+/* Called for decoded response body chunks when streaming. Return non-zero to abort. */
+typedef int (*NtHttpBodyCb)(const char *data, size_t len, void *ctx);
+
 /* Incremental HTTP/1.1 response parser (pure C, zero Win32 deps). */
 typedef struct NtHttpParser {
     int state;              /* 0=headers, 1=body, 2=chunk_size, 3=chunk_data, 4=chunk_crlf, 5=chunk_trailers, 6=done, -1=err */
@@ -20,12 +29,14 @@ typedef struct NtHttpParser {
     int is_chunked;
     int has_content_length;
     int no_body;
-    size_t content_length;
-    size_t body_received;
+    uint64_t content_length;
+    uint64_t body_received;
     size_t chunk_remaining;
     int sse_mode;
     int sse_done;
     int aborted;
+    int headers_notified;
+    int body_truncated;
 
     NtStrBuf line_buf;      /* header / chunk-size / trailer scratch */
     NtStrBuf sse_line_buf;  /* dedicated SSE line buffer (survives chunk boundaries) */
@@ -38,6 +49,10 @@ typedef struct NtHttpParser {
 
     NtSseDataCb on_sse;
     void *sse_ctx;
+    NtHttpHeadersCb on_headers;
+    void *headers_ctx;
+    NtHttpBodyCb on_body;
+    void *body_ctx;
     size_t max_body_bytes;
 } NtHttpParser;
 
@@ -64,6 +79,7 @@ typedef struct NtHttpHeader {
 
 typedef struct NtHttpResponse {
     int status_code;
+    int body_truncated;
     char content_type[128];
     char tls_proto[64];
     char tls_cipher[128];
@@ -71,8 +87,21 @@ typedef struct NtHttpResponse {
     NtStrBuf body;
 } NtHttpResponse;
 
+typedef struct NtHttpStreamMeta {
+    int status_code;
+    int has_content_length;
+    uint64_t content_length;
+    uint64_t body_bytes;
+    char content_type[128];
+    char tls_proto[64];
+    char tls_cipher[128];
+    NtStrBuf headers;
+} NtHttpStreamMeta;
+
 void nt_http_response_init(NtHttpResponse *r);
 void nt_http_response_free(NtHttpResponse *r);
+void nt_http_stream_meta_init(NtHttpStreamMeta *m);
+void nt_http_stream_meta_free(NtHttpStreamMeta *m);
 
 /* General HTTP/1.1 request (http:// or https://). */
 int nt_http_request(const char *method, const char *url,
@@ -81,6 +110,16 @@ int nt_http_request(const char *method, const char *url,
                     uint32_t timeout_ms, int verify_tls,
                     NtHttpResponse *resp_out,
                     char *errbuf, size_t errlen);
+
+/* Streaming HTTP/1.1 request (http:// or https://) with zero RAM body cap. */
+int nt_http_request_stream(const char *method, const char *url,
+                           const NtHttpHeader *headers, size_t header_count,
+                           const char *body, size_t body_len,
+                           uint32_t timeout_ms, int verify_tls,
+                           NtHttpHeadersCb on_headers, void *headers_ctx,
+                           NtHttpBodyCb on_body, void *body_ctx,
+                           NtHttpStreamMeta *meta_out,
+                           char *errbuf, size_t errlen);
 
 /* Streaming HTTP/1.1 POST expecting text/event-stream (handles chunked & non-2xx error body). */
 int nt_http_post_sse(const char *url,

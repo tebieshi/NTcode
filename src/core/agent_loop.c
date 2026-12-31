@@ -23,7 +23,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.10.1 (i686-nt5.0)"
+#define AGENT_VERSION "1.11.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -270,11 +270,11 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect, com_inspect, com_eval, win32_ui) over cmd.exe one-liners. fs_read also inspects local .png/.bmp/.jpg image files visually.\n"
         "- Legacy OS realities: stock Windows 2000/XP may lack timeout.exe, tasklist.exe, taskkill.exe, wmic.exe, reg.exe, sc.exe, and PowerShell (check has_powershell in OsCaps). Native Win2K HTTP stacks lack TLS 1.2/1.3, and stock Win2K often lacks MSXML2.XMLHTTP (fall back to Microsoft.XMLHTTP). Use ping -n <sec+1> 127.0.0.1 >nul or WScript.Sleep for delays.\n"
         "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo. fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
-        "- Built-in shims for rg, curl (with modern TLS 1.2/1.3), and jq are automatically on PATH inside proc_exec.\n"
+        "- Built-in shims for rg, curl (streaming TLS 1.2/1.3: -o, -C -, -I, -D, --retry, -w), jq, sha256sum, sha1sum, md5sum, and unzip are automatically on PATH inside proc_exec.\n"
         "- Job Object / GUI launch rule: foreground proc_exec terminates its Job Object on exit, closing any child windows it started. To launch persistent GUI apps (.hta, notepad.exe) or servers, use proc_exec(background=true, is_daemon=true) or com_eval WScript.Shell.Run.\n"
         "- Inspect -> Act -> Verify: inspect current state before changing it; run scripts (cscript //nologo or proc_exec) and check exit code and output; re-query Registry/services (reg_query / sys_inspect) after changes; verify live GUI/HTA windows with win32_ui / a11y_tree and a cropped screen_capture(hwnd=...) when layout matters. screen_capture(hwnd=...) automatically captures occluded windows (no need to call win32_ui(focus) first). Never report unmeasured values as observed facts.\n"
         "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
-        "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Inspect with task_list / task_output / task_stop.\n"
+        "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Inspect or wait with task_list / task_output(task_id=..., wait_ms=...) / task_stop (prefer wait_ms over ping sleep loops).\n"
         "- Subagents: delegate broad read-only surveys to subagent_spawn(role='research', ...) to keep main context focused (research runs locked in audit mode). Set notify_on_done=true only when finishing your turn to be woken later; omit it if calling subagent_wait in the same turn.\n"
         "- If remote MCP tools (mcp_*) are available, use them for up-to-date external docs, code search, or web search.\n"
         "- Be concise and avoid destructive actions unless explicitly requested.\n",
@@ -1317,6 +1317,55 @@ int nt_session_compact(NtAgentSession *s) {
     return 0;
 }
 
+static int tool_should_cancel(void *ctx) {
+    return is_cancelled((NtAgentSession *)ctx);
+}
+
+static void auto_connect_idle_mcp(NtAgentSession *s) {
+    if (!s || s->is_subagent || !s->cfg || s->cfg->mcp_server_count == 0) return;
+    NtMcpRegistry *reg = s->mcp_ptr ? s->mcp_ptr : &s->mcp;
+    if (!reg) return;
+
+    char idle_names[16][64];
+    size_t n_idle = 0;
+    if (s->mcp_cs_ptr) EnterCriticalSection(s->mcp_cs_ptr);
+    for (size_t i = 0; i < s->cfg->mcp_server_count && n_idle < 16; ++i) {
+        const NtMcpServerConfig *srv = &s->cfg->mcp_servers[i];
+        if (nt_config_is_mcp_disabled(s->cfg, srv->name)) continue;
+        const NtMcpServerState *st = nt_mcp_registry_find(reg, srv->name);
+        if (!st || st->connected == 0) {
+            snprintf(idle_names[n_idle], sizeof(idle_names[n_idle]), "%s", srv->name);
+            ++n_idle;
+        }
+    }
+    if (s->mcp_cs_ptr) LeaveCriticalSection(s->mcp_cs_ptr);
+
+    for (size_t i = 0; i < n_idle; ++i) {
+        if (is_cancelled(s)) break;
+        emit_status(s, "Connecting MCP...");
+        char msg[400];
+        snprintf(msg, sizeof(msg), "[mcp] Connecting %.63s...", idle_names[i]);
+        emit_println(s, NT_COL_DIM, msg);
+
+        char err[256] = {0};
+        if (s->mcp_cs_ptr) EnterCriticalSection(s->mcp_cs_ptr);
+        int rc = nt_mcp_registry_refresh_server(reg, s->cfg, idle_names[i], err, sizeof(err));
+        const NtMcpServerState *st = nt_mcp_registry_find(reg, idle_names[i]);
+        size_t tcnt = st ? st->tool_count : 0;
+        if (s->mcp_cs_ptr) LeaveCriticalSection(s->mcp_cs_ptr);
+
+        if (rc == 0) {
+            snprintf(msg, sizeof(msg), "[mcp] %.63s: connected (%lu tools)",
+                     idle_names[i], (unsigned long)tcnt);
+            emit_println(s, NT_COL_GREEN, msg);
+        } else {
+            snprintf(msg, sizeof(msg), "[mcp] %.63s: connection failed (%.255s)",
+                     idle_names[i], err[0] ? err : "error");
+            emit_println(s, NT_COL_YELLOW, msg);
+        }
+    }
+}
+
 int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) {
     if (!s || !prompt) return -1;
     ++s->user_turn;
@@ -1339,7 +1388,11 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     tctx.bg_mgr = s->bg_mgr;
     tctx.sub_mgr = s->sub_mgr;
     tctx.is_subagent = s->is_subagent;
+    tctx.should_cancel = tool_should_cancel;
+    tctx.cancel_ctx = s;
     nt_sb_init(&tctx.attached_image_url);
+
+    auto_connect_idle_mcp(s);
 
     int allow_turn = 0;
     int stopped = 0;

@@ -24,6 +24,8 @@ typedef struct NtToolExecCtx {
     NtBgTaskMgr *bg_mgr;
     NtSubagentMgr *sub_mgr;
     int is_subagent;
+    int (*should_cancel)(void *ctx);
+    void *cancel_ctx;
     NtStrBuf attached_image_url;
     char attached_image_label[256];
 } NtToolExecCtx;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ntcode VERSION 1.10.1 LANGUAGES C CXX)
+project(ntcode VERSION 1.11.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -103,6 +103,7 @@ add_executable(ntcode
     src/core/policy.c
     src/core/judge.c
     src/core/bg_tasks.c
+    src/core/zip_util.c
     src/core/subagent.c
     src/core/tools_dispatch.c
     src/core/agent_loop.c

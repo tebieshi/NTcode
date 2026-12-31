@@ -549,6 +549,88 @@ static void send_json_error(SOCKET s, int code, const char *msg) {
     nt_sb_free(&body);
 }
 
+static int is_upstream_skip_header(const char *name, size_t len);
+
+typedef struct ProxyStreamCtx {
+    SOCKET client;
+    int is_head;
+    int headers_sent;
+    const NtHttpStreamMeta *meta;
+} ProxyStreamCtx;
+
+static int proxy_on_headers(int status_code, const char *headers_raw,
+                            const char *content_type,
+                            int has_content_length, uint64_t content_length,
+                            void *ctx) {
+    (void)content_type;
+    ProxyStreamCtx *sc = (ProxyStreamCtx *)ctx;
+    if (!sc) return -1;
+
+    NtStrBuf out_hdr;
+    nt_sb_init(&out_hdr);
+    nt_sb_appendf(&out_hdr, "HTTP/1.1 %d %s\r\n",
+                  status_code, http_reason_phrase(status_code));
+
+    int is_chunked = 0;
+    if (headers_raw && headers_raw[0]) {
+        const char *hp = headers_raw;
+        const char *he = hp + strlen(headers_raw);
+        while (hp < he) {
+            const char *nl = memchr(hp, '\n', (size_t)(he - hp));
+            size_t ll = nl ? (size_t)(nl - hp) : (size_t)(he - hp);
+            if (ll > 0 && hp[ll - 1] == '\r') ll--;
+            if (ll > 0) {
+                const char *col = memchr(hp, ':', ll);
+                if (col && col > hp) {
+                    size_t klen = (size_t)(col - hp);
+                    if (hdr_eq_ci(hp, klen, "Transfer-Encoding")) {
+                        const char *val = col + 1;
+                        size_t vlen = ll - klen - 1;
+                        while (vlen > 0 && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+                        char tbuf[64];
+                        size_t cpy = vlen < sizeof(tbuf) - 1 ? vlen : sizeof(tbuf) - 1;
+                        memcpy(tbuf, val, cpy);
+                        tbuf[cpy] = '\0';
+                        if (strstr(tbuf, "chunked") || strstr(tbuf, "Chunked") || strstr(tbuf, "CHUNKED")) {
+                            is_chunked = 1;
+                        }
+                    }
+                    if (!is_upstream_skip_header(hp, klen) &&
+                        !hdr_eq_ci(hp, klen, "Access-Control-Allow-Origin")) {
+                        nt_sb_append(&out_hdr, hp, ll);
+                        nt_sb_append(&out_hdr, "\r\n", 2);
+                    }
+                }
+            }
+            if (!nl) break;
+            hp = nl + 1;
+        }
+    }
+
+    if (sc->meta && sc->meta->tls_proto[0]) {
+        nt_sb_appendf(&out_hdr, "X-NTcode-TLS-Protocol: %s\r\n", sc->meta->tls_proto);
+    }
+    if (sc->meta && sc->meta->tls_cipher[0]) {
+        nt_sb_appendf(&out_hdr, "X-NTcode-TLS-Cipher: %s\r\n", sc->meta->tls_cipher);
+    }
+    if (has_content_length && !is_chunked) {
+        nt_sb_appendf(&out_hdr, "Content-Length: %llu\r\n", (unsigned long long)content_length);
+    }
+    nt_sb_append_str(&out_hdr, "Connection: close\r\n\r\n");
+
+    int src = send_all(sc->client, out_hdr.data ? out_hdr.data : "", out_hdr.len);
+    nt_sb_free(&out_hdr);
+    sc->headers_sent = 1;
+    return (src == 0) ? 0 : -1;
+}
+
+static int proxy_on_body(const char *data, size_t len, void *ctx) {
+    ProxyStreamCtx *sc = (ProxyStreamCtx *)ctx;
+    if (!sc) return -1;
+    if (sc->is_head || len == 0) return 0;
+    return (send_all(sc->client, data, len) == 0) ? 0 : -1;
+}
+
 static int is_upstream_skip_header(const char *name, size_t len) {
     static const char *const SKIP[] = {
         "Transfer-Encoding", "Content-Length", "Connection",
@@ -657,7 +739,7 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
                      "code{background:#F0ECE4;padding:1px 3px;}"
                      "ul{margin:6px 0 0 18px;padding:0;}"
                      "</style></head><body><div class=\"box\">\r\n"
-                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.10.1</h2>\r\n"
+                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.11.0</h2>\r\n"
                      "<table>\r\n"
                      "<tr><td class=\"k\">Listening</td><td><code>http://127.0.0.1:%u/</code> (loopback only)</td></tr>\r\n"
                      "<tr><td class=\"k\">Proxied Requests</td><td>%lu</td></tr>\r\n"
@@ -678,7 +760,7 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         }
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.10.1\","
+                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.11.0\","
                  "\"port\":%u,\"requests\":%lu,\"errors\":%lu,\"verify_tls\":%s,"
                  "\"usage\":\"http://127.0.0.1:%u/https://example.com/path\"}",
                  (unsigned)port, rc, ec, vt ? "true" : "false", (unsigned)port);
@@ -745,66 +827,29 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         }
     }
 
-    NtHttpResponse resp;
+    NtHttpStreamMeta meta;
+    ProxyStreamCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.client = c;
+    sctx.is_head = (nt_stricmp(req.method, "HEAD") == 0) ? 1 : 0;
+    sctx.meta = &meta;
     char uerr[256] = {0};
-    int hrc = nt_http_request(req.method, req.target_url, fwd_hdrs, n_hdr,
-                              req.body, req.body_len, timeout_ms, verify_tls,
-                              &resp, uerr, sizeof(uerr));
+    int hrc = nt_http_request_stream(req.method, req.target_url, fwd_hdrs, n_hdr,
+                                     req.body, req.body_len, timeout_ms, verify_tls,
+                                     proxy_on_headers, &sctx,
+                                     proxy_on_body, &sctx,
+                                     &meta, uerr, sizeof(uerr));
     for (size_t i = 0; i < n_owned; ++i) free(owned[i]);
     nt_sb_free(&raw);
+    nt_http_stream_meta_free(&meta);
 
-    if (hrc != 0) {
+    if (hrc != 0 && !sctx.headers_sent) {
         EnterCriticalSection(&p->cs);
         p->err_count++;
         LeaveCriticalSection(&p->cs);
-        nt_http_response_free(&resp);
         send_json_error(c, 502, uerr[0] ? uerr : "upstream request failed");
         return;
     }
-
-    NtStrBuf out_hdr;
-    nt_sb_init(&out_hdr);
-    nt_sb_appendf(&out_hdr, "HTTP/1.1 %d %s\r\n",
-                  resp.status_code, http_reason_phrase(resp.status_code));
-
-    if (resp.headers.data && resp.headers.len > 0) {
-        const char *hp = resp.headers.data;
-        const char *he = hp + resp.headers.len;
-        while (hp < he) {
-            const char *nl = memchr(hp, '\n', (size_t)(he - hp));
-            size_t ll = nl ? (size_t)(nl - hp) : (size_t)(he - hp);
-            if (ll > 0 && hp[ll - 1] == '\r') ll--;
-            if (ll > 0) {
-                const char *col = memchr(hp, ':', ll);
-                if (col && col > hp) {
-                    size_t klen = (size_t)(col - hp);
-                    if (!is_upstream_skip_header(hp, klen) &&
-                        !hdr_eq_ci(hp, klen, "Access-Control-Allow-Origin")) {
-                        nt_sb_append(&out_hdr, hp, ll);
-                        nt_sb_append(&out_hdr, "\r\n", 2);
-                    }
-                }
-            }
-            if (!nl) break;
-            hp = nl + 1;
-        }
-    }
-
-    if (resp.tls_proto[0]) {
-        nt_sb_appendf(&out_hdr, "X-NTcode-TLS-Protocol: %s\r\n", resp.tls_proto);
-    }
-    if (resp.tls_cipher[0]) {
-        nt_sb_appendf(&out_hdr, "X-NTcode-TLS-Cipher: %s\r\n", resp.tls_cipher);
-    }
-    nt_sb_appendf(&out_hdr, "Content-Length: %lu\r\nConnection: close\r\n\r\n",
-                  (unsigned long)resp.body.len);
-
-    send_all(c, out_hdr.data ? out_hdr.data : "", out_hdr.len);
-    nt_sb_free(&out_hdr);
-    if (resp.body.data && resp.body.len > 0 && nt_stricmp(req.method, "HEAD") != 0) {
-        send_all(c, resp.body.data, resp.body.len);
-    }
-    nt_http_response_free(&resp);
 }
 
 static void proxy_release(NtTlsProxy *p) {

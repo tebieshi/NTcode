@@ -7,7 +7,7 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.10.1 Help</div>
+  <div class="banner-kicker">NTcode 1.11.0 Help</div>
   <h1>TLS 1.3 Proxy Bridge (127.0.0.1)</h1>
 </div>
 <div class="content">
@@ -32,7 +32,7 @@
   <ul>
     <li>Adds <code>X-NTcode-TLS-Protocol</code> and <code>X-NTcode-TLS-Cipher</code> headers so scripts can confirm the negotiated TLS version.</li>
     <li>Forces <code>Accept-Encoding: identity</code> for legacy clients and adds CORS headers for HTA/browser use.</li>
-    <li>Blocks self-loops, strips hop-by-hop headers, caps concurrency at 8 workers, and returns <code>501</code> for <code>CONNECT</code> tunneling.</li>
+    <li>Streams responses directly to the client socket with zero 4 MiB RAM body cap, blocks self-loops, strips hop-by-hop headers, caps concurrency at 8 workers, and returns <code>501</code> for <code>CONNECT</code> tunneling.</li>
   </ul>
 
   <h2>VBScript Example (Win2K SP4-Safe)</h2>

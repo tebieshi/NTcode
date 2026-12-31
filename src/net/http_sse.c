@@ -73,12 +73,19 @@ static void parse_header_line(NtHttpParser *p, const char *line) {
     } else if (klen == 14 && nt_strnicmp(line, "Content-Length", 14) == 0) {
         while (*val == ' ' || *val == '\t') ++val;
         if (!isdigit((unsigned char)*val)) return;
-        char *endp = NULL;
-        unsigned long cl = strtoul(val, &endp, 10);
-        if (endp != val) {
-            p->has_content_length = 1;
-            p->content_length = (size_t)cl;
+        uint64_t cl = 0;
+        const char *cp = val;
+        while (isdigit((unsigned char)*cp)) {
+            uint64_t digit = (uint64_t)(*cp - '0');
+            if (cl > (UINT64_MAX - digit) / 10u) {
+                cl = UINT64_MAX;
+                break;
+            }
+            cl = cl * 10u + digit;
+            ++cp;
         }
+        p->has_content_length = 1;
+        p->content_length = cl;
     } else if (klen == 12 && nt_strnicmp(line, "Content-Type", 12) == 0) {
         size_t vlen = strlen(val);
         if (vlen >= sizeof(p->content_type)) vlen = sizeof(p->content_type) - 1;
@@ -168,13 +175,27 @@ static int emit_body_bytes(NtHttpParser *p, const char *data, size_t len) {
         return 0;
     }
 
+    if (!p->sse_mode && p->on_body) {
+        if (p->on_body(data, len, p->body_ctx) != 0) {
+            p->aborted = 1;
+            p->state = HP_ERR;
+            return -1;
+        }
+        return 0;
+    }
+
     size_t cap = (p->sse_mode && (p->status_code < 200 || p->status_code >= 300))
         ? MAX_ERR_BODY
         : p->max_body_bytes;
     if (p->body.len < cap) {
         size_t take = len;
-        if (p->body.len + take > cap) take = cap - p->body.len;
+        if (p->body.len + take > cap) {
+            take = cap - p->body.len;
+            p->body_truncated = 1;
+        }
         nt_sb_append(&p->body, data, take);
+    } else {
+        p->body_truncated = 1;
     }
     return 0;
 }
@@ -204,6 +225,19 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len) {
                         nt_sb_clear(&p->line_buf);
                         continue;
                     }
+                    if (p->on_headers && !p->headers_notified) {
+                        p->headers_notified = 1;
+                        if (p->on_headers(p->status_code,
+                                          p->headers_raw.data ? p->headers_raw.data : "",
+                                          p->content_type,
+                                          p->has_content_length, p->content_length,
+                                          p->headers_ctx) != 0) {
+                            p->aborted = 1;
+                            p->state = HP_ERR;
+                            nt_sb_clear(&p->line_buf);
+                            return -1;
+                        }
+                    }
                     if (p->no_body || p->status_code == 204 || p->status_code == 304) {
                         p->state = HP_DONE;
                     } else if (p->is_chunked) {
@@ -228,12 +262,13 @@ int nt_http_parser_feed(NtHttpParser *p, const char *data, size_t len) {
         } else if (p->state == HP_BODY) {
             size_t avail = len - pos;
             if (p->has_content_length) {
-                size_t rem = p->content_length - p->body_received;
-                if (avail > rem) avail = rem;
+                uint64_t rem = (p->content_length > p->body_received)
+                    ? (p->content_length - p->body_received) : 0u;
+                if ((uint64_t)avail > rem) avail = (size_t)rem;
             }
             int rc = emit_body_bytes(p, data + pos, avail);
             pos += avail;
-            p->body_received += avail;
+            p->body_received += (uint64_t)avail;
             if (rc > 0) { p->state = HP_DONE; return 1; }
             if (rc < 0) { return -1; }
             if (p->has_content_length && p->body_received >= p->content_length) {
@@ -563,16 +598,33 @@ void nt_http_response_free(NtHttpResponse *r) {
     nt_sb_free(&r->body);
 }
 
+void nt_http_stream_meta_init(NtHttpStreamMeta *m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    nt_sb_init(&m->headers);
+}
+
+void nt_http_stream_meta_free(NtHttpStreamMeta *m) {
+    if (!m) return;
+    nt_sb_free(&m->headers);
+}
+
 static int run_http_exchange(const char *method, const char *url_str,
                              const NtHttpHeader *headers, size_t header_count,
                              const char *body, size_t body_len,
                              uint32_t timeout_ms, int verify_tls,
                              int sse_mode, NtSseDataCb on_sse, void *sse_ctx,
+                             NtHttpHeadersCb on_headers, void *headers_ctx,
+                             NtHttpBodyCb on_body, void *body_ctx,
                              NtHttpParser *parser_out,
                              char *tls_proto_out, size_t tls_proto_len,
                              char *tls_cipher_out, size_t tls_cipher_len,
                              char *errbuf, size_t errlen) {
     nt_http_parser_init(parser_out, sse_mode, on_sse, sse_ctx);
+    parser_out->on_headers = on_headers;
+    parser_out->headers_ctx = headers_ctx;
+    parser_out->on_body = on_body;
+    parser_out->body_ctx = body_ctx;
     parser_out->no_body = (method && nt_stricmp(method, "HEAD") == 0) ? 1 : 0;
 
     NtUrl u;
@@ -616,7 +668,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         if (nt_stricmp(headers[i].name, "Connection") == 0) has_conn = 1;
         nt_sb_appendf(&req, "%s: %s\r\n", headers[i].name, headers[i].value);
     }
-    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.10.1\r\n");
+    if (!has_ua) nt_sb_append_str(&req, "User-Agent: NTcode/1.11.0\r\n");
     if (body && body_len > 0 && !has_cl) {
         nt_sb_appendf(&req, "Content-Length: %lu\r\n", (unsigned long)body_len);
     }
@@ -639,7 +691,7 @@ static int run_http_exchange(const char *method, const char *url_str,
         }
     }
 
-    char buf[4096];
+    char buf[16384];
     for (;;) {
         int n = nt_conn_read(conn, buf, sizeof(buf));
         if (n > 0) {
@@ -696,17 +748,60 @@ int nt_http_request(const char *method, const char *url,
                                headers, header_count, body, body_len,
                                timeout_ms, verify_tls,
                                0, NULL, NULL,
+                               NULL, NULL, NULL, NULL,
                                &parser,
                                resp_out->tls_proto, sizeof(resp_out->tls_proto),
                                resp_out->tls_cipher, sizeof(resp_out->tls_cipher),
                                errbuf, errlen);
     if (rc == 0) {
         resp_out->status_code = parser.status_code;
+        resp_out->body_truncated = parser.body_truncated;
         memcpy(resp_out->content_type, parser.content_type, sizeof(resp_out->content_type));
         resp_out->headers = parser.headers_raw;
         resp_out->body = parser.body;
         nt_sb_init(&parser.headers_raw);
         nt_sb_init(&parser.body);
+    }
+    nt_http_parser_free(&parser);
+    return rc;
+}
+
+int nt_http_request_stream(const char *method, const char *url,
+                           const NtHttpHeader *headers, size_t header_count,
+                           const char *body, size_t body_len,
+                           uint32_t timeout_ms, int verify_tls,
+                           NtHttpHeadersCb on_headers, void *headers_ctx,
+                           NtHttpBodyCb on_body, void *body_ctx,
+                           NtHttpStreamMeta *meta_out,
+                           char *errbuf, size_t errlen) {
+    NtHttpStreamMeta local_meta;
+    NtHttpStreamMeta *mp = meta_out ? meta_out : &local_meta;
+    nt_http_stream_meta_init(mp);
+    NtHttpParser parser;
+    memset(&parser, 0, sizeof(parser));
+    int rc = run_http_exchange(method ? method : "GET", url,
+                               headers, header_count, body, body_len,
+                               timeout_ms, verify_tls,
+                               0, NULL, NULL,
+                               on_headers, headers_ctx,
+                               on_body, body_ctx,
+                               &parser,
+                               mp->tls_proto, sizeof(mp->tls_proto),
+                               mp->tls_cipher, sizeof(mp->tls_cipher),
+                               errbuf, errlen);
+    if (rc == 0) {
+        mp->status_code = parser.status_code;
+        mp->has_content_length = parser.has_content_length;
+        mp->content_length = parser.content_length;
+        mp->body_bytes = parser.body_received;
+        memcpy(mp->content_type, parser.content_type, sizeof(mp->content_type));
+        mp->headers = parser.headers_raw;
+        nt_sb_init(&parser.headers_raw);
+    } else if (!meta_out) {
+        nt_http_stream_meta_free(mp);
+    }
+    if (!meta_out && rc == 0) {
+        nt_http_stream_meta_free(mp);
     }
     nt_http_parser_free(&parser);
     return rc;
@@ -725,6 +820,7 @@ int nt_http_post_sse(const char *url,
                                headers, header_count, body, body_len,
                                timeout_ms, verify_tls,
                                1, on_sse, sse_ctx,
+                               NULL, NULL, NULL, NULL,
                                &parser,
                                NULL, 0, NULL, 0,
                                errbuf, errlen);

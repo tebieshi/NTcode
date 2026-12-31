@@ -7,7 +7,7 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.10.1 Help</div>
+  <div class="banner-kicker">NTcode 1.11.0 Help</div>
   <h1>Background Tasks &amp; Subagents</h1>
 </div>
 <div class="content">
@@ -17,7 +17,7 @@
     <li><b><code>background: true</code></b> &mdash; Runs the command inside a dedicated Win2K-safe Job Object, streaming stdout/stderr to a 64 KB ring buffer and <code>.ntcode\tasks\task_&lt;id&gt;.log</code>.</li>
     <li><b><code>is_daemon: true</code></b> &mdash; Disables timeouts and completion wakeups (ideal for HTTP servers, TLS proxy bridges, or GUI apps).</li>
     <li><b><code>notify_on_exit: true</code></b> &mdash; Automatically wakes the agent when a finite background job finishes, even if NTcode is idle.</li>
-    <li><b>Management tools:</b> <code>task_list</code>, <code>task_output</code>, <code>task_stop</code> (and slash command <code>/tasks</code>).</li>
+    <li><b>Management tools:</b> <code>task_list</code>, <code>task_output</code> (supports optional <code>wait_ms</code> up to 120000 ms to wait for completion without polling loops), <code>task_stop</code> (and slash command <code>/tasks</code>).</li>
   </ul>
 
   <h2>Subagents</h2>

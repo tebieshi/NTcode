@@ -803,6 +803,37 @@ int nt_bg_task_read_output(NtBgTaskMgr *mgr, int task_id, size_t tail_bytes,
     return 0;
 }
 
+int nt_bg_task_wait(NtBgTaskMgr *mgr, int task_id, uint32_t wait_ms,
+                    int (*should_cancel)(void *ctx), void *cancel_ctx,
+                    uint32_t *waited_ms_out) {
+    if (waited_ms_out) *waited_ms_out = 0;
+    if (!mgr || task_id <= 0 || wait_ms == 0) return -1;
+    DWORD start = GetTickCount();
+    int found = 0;
+    for (;;) {
+        NtBgTaskState st = NT_BG_FAILED;
+        found = 0;
+        EnterCriticalSection(&mgr->cs);
+        for (size_t i = 0; i < BG_MAX_TASKS; ++i) {
+            if (mgr->slots[i].in_use && mgr->slots[i].id == task_id) {
+                found = 1;
+                st = mgr->slots[i].state;
+                break;
+            }
+        }
+        LeaveCriticalSection(&mgr->cs);
+        if (!found) return -1;
+        if (st != NT_BG_RUNNING) break;
+        if (should_cancel && should_cancel(cancel_ctx)) break;
+        DWORD elapsed = GetTickCount() - start;
+        if (elapsed >= wait_ms) break;
+        DWORD remain = wait_ms - elapsed;
+        Sleep(remain < 50u ? remain : 50u);
+    }
+    if (waited_ms_out) *waited_ms_out = (uint32_t)(GetTickCount() - start);
+    return 0;
+}
+
 int nt_bg_task_stop(NtBgTaskMgr *mgr, int task_id) {
     if (!mgr || task_id <= 0) return -1;
     int found = 0;
@@ -898,6 +929,13 @@ int nt_bg_task_read_output(NtBgTaskMgr *mgr, int task_id, size_t tail_bytes,
     (void)mgr; (void)task_id; (void)tail_bytes; (void)out;
     (void)total_bytes_out; (void)truncated_out; (void)state_out; (void)exit_code_out;
     return -1;
+}
+int nt_bg_task_wait(NtBgTaskMgr *mgr, int task_id, uint32_t wait_ms,
+                    int (*should_cancel)(void *ctx), void *cancel_ctx,
+                    uint32_t *waited_ms_out) {
+    (void)mgr; (void)task_id; (void)wait_ms; (void)should_cancel; (void)cancel_ctx;
+    if (waited_ms_out) *waited_ms_out = 0;
+    return 0;
 }
 int nt_bg_task_stop(NtBgTaskMgr *mgr, int task_id) { (void)mgr; (void)task_id; return -1; }
 int nt_bg_task_clear_finished(NtBgTaskMgr *mgr) { (void)mgr; return 0; }

@@ -12,6 +12,7 @@
 #include "core/skills.h"
 #include "core/store.h"
 #include "core/strbuf.h"
+#include "core/zip_util.h"
 #include "net/http_sse.h"
 #include "net/llm_client.h"
 #include "net/mcp_client.h"
@@ -2138,6 +2139,228 @@ static int test_multiline_proc_batch_v1101(void) {
     return 0;
 }
 
+typedef struct TestHttpStream {
+    int hdr_calls;
+    int status;
+    int has_cl;
+    uint64_t cl;
+    uint64_t body_bytes;
+} TestHttpStream;
+
+static int test_on_hdrs_cb(int status_code, const char *headers_raw,
+                           const char *content_type,
+                           int has_content_length, uint64_t content_length,
+                           void *ctx) {
+    (void)headers_raw; (void)content_type;
+    TestHttpStream *ts = (TestHttpStream *)ctx;
+    ts->hdr_calls++;
+    ts->status = status_code;
+    ts->has_cl = has_content_length;
+    ts->cl = content_length;
+    return 0;
+}
+
+static int test_on_body_cb(const char *data, size_t len, void *ctx) {
+    (void)data;
+    TestHttpStream *ts = (TestHttpStream *)ctx;
+    ts->body_bytes += (uint64_t)len;
+    return 0;
+}
+
+static int test_http_streaming_v111(void) {
+    const uint64_t target_len = 5u * 1024u * 1024u; /* > 4 MiB cap */
+    TestHttpStream ts;
+    memset(&ts, 0, sizeof(ts));
+    NtHttpParser hp;
+    nt_http_parser_init(&hp, 0, NULL, NULL);
+    hp.on_headers = test_on_hdrs_cb;
+    hp.headers_ctx = &ts;
+    hp.on_body = test_on_body_cb;
+    hp.body_ctx = &ts;
+
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Length: %llu\r\n\r\n",
+             (unsigned long long)target_len);
+    CHECK(nt_http_parser_feed(&hp, hdr, strlen(hdr)) == 0, "feed stream headers");
+    CHECK(ts.hdr_calls == 1 && ts.status == 200 && ts.has_cl == 1 && ts.cl == target_len, "header cb fired");
+
+    char chunk[16384];
+    memset(chunk, 'Z', sizeof(chunk));
+    uint64_t sent = 0;
+    int last_rc = 0;
+    while (sent < target_len) {
+        size_t take = sizeof(chunk);
+        if ((uint64_t)take > target_len - sent) take = (size_t)(target_len - sent);
+        last_rc = nt_http_parser_feed(&hp, chunk, take);
+        sent += (uint64_t)take;
+    }
+    CHECK(last_rc == 1, "stream finished cleanly at Content-Length");
+    CHECK(ts.body_bytes == target_len, "all 5 MiB delivered via streaming callback");
+    CHECK(hp.body.len == 0, "zero bytes buffered in RAM during streaming");
+    nt_http_parser_free(&hp);
+
+    /* Chunked streaming */
+    memset(&ts, 0, sizeof(ts));
+    nt_http_parser_init(&hp, 0, NULL, NULL);
+    hp.on_headers = test_on_hdrs_cb;
+    hp.headers_ctx = &ts;
+    hp.on_body = test_on_body_cb;
+    hp.body_ctx = &ts;
+    const char *cwire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    CHECK(nt_http_parser_feed(&hp, cwire, strlen(cwire)) == 1, "chunked stream done");
+    CHECK(ts.hdr_calls == 1 && ts.body_bytes == 11u, "chunked stream 11 bytes");
+    nt_http_parser_free(&hp);
+
+    /* Buffered mode flags body_truncated when > max_body_bytes */
+    nt_http_parser_init(&hp, 0, NULL, NULL);
+    hp.max_body_bytes = 8u;
+    const char *bwire = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n0123456789AB";
+    CHECK(nt_http_parser_feed(&hp, bwire, strlen(bwire)) == 1, "buffered feed done");
+    CHECK(hp.body.len == 8u && hp.body_truncated == 1, "body_truncated set on overflow");
+    nt_http_parser_free(&hp);
+
+    printf("[PASS] http_streaming_v111\n");
+    return 0;
+}
+
+static void md5_hex(const char *s, char hex[33]) {
+    uint8_t d[16];
+    nt_md5_compute(s, strlen(s), d);
+    static const char H[] = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        hex[i * 2] = H[(d[i] >> 4) & 0xFu];
+        hex[i * 2 + 1] = H[d[i] & 0xFu];
+    }
+    hex[32] = '\0';
+}
+
+static int test_md5_rfc1321_v111(void) {
+    char h[33];
+    md5_hex("", h);
+    CHECK(strcmp(h, "d41d8cd98f00b204e9800998ecf8427e") == 0, "MD5('') mismatch");
+    md5_hex("abc", h);
+    CHECK(strcmp(h, "900150983cd24fb0d6963f7d28e17f72") == 0, "MD5('abc') mismatch");
+    md5_hex("message digest", h);
+    CHECK(strcmp(h, "f96b697d7cb7938d525a2f31aaf161d0") == 0, "MD5('message digest') mismatch");
+    printf("[PASS] md5_rfc1321_v111\n");
+    return 0;
+}
+
+static void wr_le16_t(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr_le32_t(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static int write_single_entry_zip(const char *path, const char *ename, uint16_t method,
+                                  const uint8_t *comp, uint32_t comp_len,
+                                  uint32_t uncomp_len, uint32_t crc) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    uint16_t nlen = (uint16_t)strlen(ename);
+    uint8_t lh[30];
+    memset(lh, 0, sizeof(lh));
+    wr_le32_t(lh + 0, 0x04034b50u);
+    wr_le16_t(lh + 4, 20u);
+    wr_le16_t(lh + 8, method);
+    wr_le32_t(lh + 14, crc);
+    wr_le32_t(lh + 18, comp_len);
+    wr_le32_t(lh + 22, uncomp_len);
+    wr_le16_t(lh + 26, nlen);
+    fwrite(lh, 1, 30, f);
+    fwrite(ename, 1, nlen, f);
+    if (comp_len > 0) fwrite(comp, 1, comp_len, f);
+    uint32_t cd_off = 30u + nlen + comp_len;
+
+    uint8_t ch[46];
+    memset(ch, 0, sizeof(ch));
+    wr_le32_t(ch + 0, 0x02014b50u);
+    wr_le16_t(ch + 4, 20u);
+    wr_le16_t(ch + 6, 20u);
+    wr_le16_t(ch + 10, method);
+    wr_le32_t(ch + 16, crc);
+    wr_le32_t(ch + 20, comp_len);
+    wr_le32_t(ch + 24, uncomp_len);
+    wr_le16_t(ch + 28, nlen);
+    fwrite(ch, 1, 46, f);
+    fwrite(ename, 1, nlen, f);
+    uint32_t cd_size = 46u + nlen;
+
+    uint8_t eocd[22];
+    memset(eocd, 0, sizeof(eocd));
+    wr_le32_t(eocd + 0, 0x06054b50u);
+    wr_le16_t(eocd + 8, 1u);
+    wr_le16_t(eocd + 10, 1u);
+    wr_le32_t(eocd + 12, cd_size);
+    wr_le32_t(eocd + 16, cd_off);
+    fwrite(eocd, 1, 22, f);
+    fclose(f);
+    return 0;
+}
+
+static int test_zip_util_v111(void) {
+    char norm[128];
+    CHECK(nt_zip_safe_entry_path("sub\\hello.txt", norm, sizeof(norm)) == 0 &&
+          strcmp(norm, "sub/hello.txt") == 0, "safe normalized entry path");
+    CHECK(nt_zip_safe_entry_path("../evil.txt", norm, sizeof(norm)) != 0, "reject ../ Zip-Slip");
+    CHECK(nt_zip_safe_entry_path("sub/../../evil.txt", norm, sizeof(norm)) != 0, "reject nested ..");
+    CHECK(nt_zip_safe_entry_path("/etc/passwd", norm, sizeof(norm)) != 0, "reject leading slash");
+    CHECK(nt_zip_safe_entry_path("C:\\win.ini", norm, sizeof(norm)) != 0, "reject drive letter");
+
+    const char *zstore = "/tmp/ntcode_test_store.zip";
+    const char *zdef = "/tmp/ntcode_test_deflate.zip";
+    const char *zbad = "/tmp/ntcode_test_badcrc.zip";
+    const char *zslip = "/tmp/ntcode_test_slip.zip";
+    const char *outdir = "/tmp/ntcode_test_zip_out";
+    char err[256] = {0};
+
+    /* 1. STORE entry */
+    const uint8_t payload[] = "Hello Win2K ZIP!";
+    uint32_t crc = nt_crc32(payload, 16);
+    CHECK(write_single_entry_zip(zstore, "dir/hello.txt", 0, payload, 16, 16, crc) == 0, "write store zip");
+    CHECK(nt_zip_list(zstore, NULL, err, sizeof(err)) == 0, "list store zip");
+    CHECK(nt_zip_test(zstore, NULL, 1, err, sizeof(err)) == 0, "test store zip");
+    CHECK(nt_zip_extract(zstore, outdir, NULL, 0, 1, 1, NULL, err, sizeof(err)) == 0, "extract store zip");
+
+    FILE *rf = fopen("/tmp/ntcode_test_zip_out/dir/hello.txt", "rb");
+    CHECK(rf != NULL, "extracted file exists");
+    char got[32] = {0};
+    size_t rn = fread(got, 1, sizeof(got) - 1, rf);
+    fclose(rf);
+    CHECK(rn == 16 && strcmp(got, "Hello Win2K ZIP!") == 0, "extracted STORE content matches");
+
+    /* 2. DEFLATE stored-block (valid raw RFC 1951 stream for "Hello") */
+    const uint8_t def_hello[] = { 0x01, 0x05, 0x00, 0xFA, 0xFF, 'H', 'e', 'l', 'l', 'o' };
+    uint32_t crc_h = nt_crc32("Hello", 5);
+    CHECK(write_single_entry_zip(zdef, "def.txt", 8, def_hello, sizeof(def_hello), 5, crc_h) == 0, "write deflate zip");
+    CHECK(nt_zip_test(zdef, NULL, 1, err, sizeof(err)) == 0, "test deflate zip");
+    CHECK(nt_zip_extract(zdef, outdir, NULL, 0, 1, 1, NULL, err, sizeof(err)) == 0, "extract deflate zip");
+
+    rf = fopen("/tmp/ntcode_test_zip_out/def.txt", "rb");
+    CHECK(rf != NULL, "extracted def.txt exists");
+    memset(got, 0, sizeof(got));
+    rn = fread(got, 1, sizeof(got) - 1, rf);
+    fclose(rf);
+    CHECK(rn == 5 && strcmp(got, "Hello") == 0, "extracted DEFLATE content matches");
+
+    /* 3. Corrupt CRC-32 rejected */
+    CHECK(write_single_entry_zip(zbad, "bad.txt", 0, payload, 16, 16, crc ^ 1u) == 0, "write badcrc zip");
+    CHECK(nt_zip_test(zbad, NULL, 1, err, sizeof(err)) != 0, "bad CRC rejected by test");
+
+    /* 4. Zip-Slip rejected */
+    CHECK(write_single_entry_zip(zslip, "../escape.txt", 0, payload, 16, 16, crc) == 0, "write slip zip");
+    err[0] = '\0';
+    CHECK(nt_zip_extract(zslip, outdir, NULL, 0, 1, 1, NULL, err, sizeof(err)) != 0, "Zip-Slip rejected");
+
+    remove("/tmp/ntcode_test_zip_out/dir/hello.txt");
+    remove("/tmp/ntcode_test_zip_out/def.txt");
+    remove(zstore);
+    remove(zdef);
+    remove(zbad);
+    remove(zslip);
+    printf("[PASS] zip_util_v111\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2189,8 +2412,11 @@ int main(void) {
     fails += test_http_redirect_helpers();
     fails += test_notifications_config_v110();
     fails += test_multiline_proc_batch_v1101();
+    fails += test_http_streaming_v111();
+    fails += test_md5_rfc1321_v111();
+    fails += test_zip_util_v111();
     if (fails == 0) {
-        printf("All 49 v1.10.1 host tests PASSED.\n");
+        printf("All 52 v1.11.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

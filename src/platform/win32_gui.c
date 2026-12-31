@@ -122,6 +122,10 @@
 #define IDI_CAP_SKILLS     108
 #define IDI_CAP_ITEM       109
 
+#ifndef EM_SETZOOM
+#define EM_SETZOOM (WM_USER + 225)
+#endif
+
 /* Control & menu IDs */
 enum {
     ID_TREE = 1001,
@@ -172,6 +176,7 @@ enum {
 
     IDM_VIEW_FIND,
     IDM_VIEW_FIND_NEXT,
+    IDM_VIEW_RESET_ZOOM,
     IDM_VIEW_THEME_PAPER,
     IDM_VIEW_THEME_GREEN,
     IDM_VIEW_THEME_AMBER,
@@ -500,6 +505,7 @@ typedef struct GuiState {
     char find_query[128];
     int find_match_case;
     NtUsage last_total_usage;
+    NtUsage last_turn_usage;
 
     HANDLE h_worker;
     HANDLE cancel_event;
@@ -1858,6 +1864,16 @@ static void show_tray_balloon(GuiState *g, const char *title, const char *body,
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+static void fmt_compact_tok(uint32_t n, char *buf, size_t sz) {
+    if (n >= 1000000u) {
+        snprintf(buf, sz, "%.2fM", (double)n / 1000000.0);
+    } else if (n >= 1000u) {
+        snprintf(buf, sz, "%.1fk", (double)n / 1000.0);
+    } else {
+        snprintf(buf, sz, "%lu", (unsigned long)n);
+    }
+}
+
 static void update_status_bar(GuiState *g) {
     if (!g || !g->h_status) return;
     char part0[96];
@@ -1892,11 +1908,26 @@ static void update_status_bar(GuiState *g) {
     }
 
     if (g->last_total_usage.has_usage) {
-        snprintf(part3, sizeof(part3), "%s | %lu tok (cache %lu)%s%s",
-                 g->status_text[0] ? g->status_text : "Ready",
-                 (unsigned long)g->last_total_usage.total_tokens,
-                 (unsigned long)g->last_total_usage.cached_tokens,
-                 bgbuf, pxbuf);
+        char sum_s[24];
+        fmt_compact_tok(g->last_total_usage.total_tokens, sum_s, sizeof(sum_s));
+        char cache_s[32] = {0};
+        if (g->last_total_usage.cached_tokens > 0 && g->last_total_usage.total_tokens > 0) {
+            unsigned pct = (unsigned)(((uint64_t)g->last_total_usage.cached_tokens * 100u) /
+                                      (uint64_t)g->last_total_usage.total_tokens);
+            if (pct > 100u) pct = 100u;
+            snprintf(cache_s, sizeof(cache_s), " (%u%% cache)", pct);
+        }
+        if (g->last_turn_usage.has_usage && g->last_turn_usage.prompt_tokens > 0) {
+            char ctx_s[24];
+            fmt_compact_tok(g->last_turn_usage.prompt_tokens, ctx_s, sizeof(ctx_s));
+            snprintf(part3, sizeof(part3), "%s | ctx %s | sum %s%s%s%s",
+                     g->status_text[0] ? g->status_text : "Ready",
+                     ctx_s, sum_s, cache_s, bgbuf, pxbuf);
+        } else {
+            snprintf(part3, sizeof(part3), "%s | sum %s%s%s%s",
+                     g->status_text[0] ? g->status_text : "Ready",
+                     sum_s, cache_s, bgbuf, pxbuf);
+        }
     } else {
         snprintf(part3, sizeof(part3), "%s%s%s",
                  g->status_text[0] ? g->status_text : "Ready",
@@ -5074,9 +5105,20 @@ static void cap_handle_check(GuiState *g, HTREEITEM h_item) {
         save_workspace_config_quiet(g);
         refresh_capabilities_tree(g);
     } else if (nd->kind == CAP_MCP_SERVER) {
-        nt_config_set_mcp_disabled(g->cfg, nd->name, !checked);
+        char mname[128];
+        snprintf(mname, sizeof(mname), "%s", nd->name);
+        nt_config_set_mcp_disabled(g->cfg, mname, !checked);
         save_workspace_config_quiet(g);
         refresh_capabilities_tree(g);
+        if (checked && !g->is_busy && g->session) {
+            NtMcpRegistry *reg = nt_session_mcp(g->session);
+            const NtMcpServerState *st = reg ? nt_mcp_registry_find(reg, mname) : NULL;
+            if (!st || st->connected == 0) {
+                char scmd[160];
+                snprintf(scmd, sizeof(scmd), "/mcp refresh %s", mname);
+                start_worker(g, scmd, 1);
+            }
+        }
     } else if (nd->kind == CAP_SKILL) {
         nt_config_set_skill_disabled(g->cfg, nd->name, !checked);
         save_workspace_config_quiet(g);
@@ -6077,6 +6119,7 @@ static HMENU build_menu_bar(void) {
     HMENU m_view = CreatePopupMenu();
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_FIND, L"&Find in Transcript...\tCtrl+F");
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_FIND_NEXT, L"Find &Next\tF3");
+    AppendMenuW(m_view, MF_STRING, IDM_VIEW_RESET_ZOOM, L"&Reset Transcript Zoom\tCtrl+0");
     AppendMenuW(m_view, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_PAPER, L"Theme: Classic &Paper");
     AppendMenuW(m_view, MF_STRING, IDM_VIEW_THEME_GREEN, L"Theme: CRT &Green");
@@ -7107,6 +7150,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (g->find_query[0]) find_next_in_transcript(g);
                     else show_find_dialog(g);
                     return 0;
+                case IDM_VIEW_RESET_ZOOM:
+                    if (g->h_transcript) SendMessageW(g->h_transcript, EM_SETZOOM, 0, 0);
+                    return 0;
                 case IDM_VIEW_THEME_PAPER:
                     g->cfg->ui_theme = NT_THEME_PAPER;
                     save_global_config_quiet(g);
@@ -7168,6 +7214,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (um) {
                 if (um->total.has_usage) {
                     g->last_total_usage = um->total;
+                }
+                if (um->last.has_usage) {
+                    g->last_turn_usage = um->last;
                 }
                 if (g->show_token_lines) {
                     char line[160];
@@ -7655,6 +7704,12 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
             show_find_dialog(&g);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && (msg.wParam == '0' || msg.wParam == VK_NUMPAD0) &&
+            (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (g.h_transcript) SendMessageW(g.h_transcript, EM_SETZOOM, 0, 0);
             continue;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == 'T' &&

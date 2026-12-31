@@ -68,7 +68,7 @@ int nt_proc_ensure_shims(char *shim_dir_out, size_t shim_dir_len) {
         else nt_sb_append_char(&esc_exe, *p);
     }
 
-    static const char *const APPLETS[] = { "rg", "curl", "jq", NULL };
+    static const char *const APPLETS[] = { "rg", "curl", "jq", "sha256sum", "sha1sum", "md5sum", "unzip", NULL };
     for (int i = 0; APPLETS[i]; ++i) {
         char cmd_path[MAX_PATH * 2 + 16];
         snprintf(cmd_path, sizeof(cmd_path), "%s\\%s.cmd", shim_dir, APPLETS[i]);

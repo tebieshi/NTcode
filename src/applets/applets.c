@@ -8,16 +8,21 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #endif
 
+#include "mbedtls/sha1.h"
+#include "mbedtls/sha256.h"
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include "pcre2.h"
 #include "yyjson.h"
 
 #include "core/sec.h"
 #include "core/strbuf.h"
+#include "core/zip_util.h"
 #include "net/http_sse.h"
 #include "net/tls_sock.h"
+#include "platform/utf.h"
 #include "tools/fs_tools.h"
 
 /* --- rg applet: PCRE2 recursive grep + piped stdin search --- */
@@ -286,8 +291,174 @@ static int parse_timeout_ms(const char *val, int *out_ms) {
     if (endp == val || (endp && *endp != '\0') || sec <= 0.0) return -1;
     double ms = sec * 1000.0;
     if (ms < 1000.0) ms = 1000.0;
-    if (ms > 600000.0) ms = 600000.0;
+    if (ms > 3600000.0) ms = 3600000.0;
     *out_ms = (int)ms;
+    return 0;
+}
+
+static FILE *applet_fopen(const char *path, const char *mode) {
+#ifdef _WIN32
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    wchar_t wm[8] = {0};
+    if (!wp) return NULL;
+    for (size_t i = 0; mode[i] && i + 1 < 8; ++i) wm[i] = (wchar_t)(unsigned char)mode[i];
+    FILE *f = _wfopen(wp, wm);
+    free(wp);
+    return f;
+#else
+    return fopen(path, mode);
+#endif
+}
+
+static int applet_file_size_u64(const char *path, uint64_t *size_out) {
+    if (!path || !size_out) return -1;
+#ifdef _WIN32
+    wchar_t *wp = nt_utf8_to_utf16(path);
+    if (!wp) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    BOOL ok = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad);
+    free(wp);
+    if (!ok || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+    *size_out = (((uint64_t)fad.nFileSizeHigh) << 32) | (uint64_t)fad.nFileSizeLow;
+    return 0;
+#else
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    fclose(f);
+    if (sz < 0) return -1;
+    *size_out = (uint64_t)sz;
+    return 0;
+#endif
+}
+
+typedef struct CurlStreamCtx {
+    const char *out_path;
+    const char *dump_hdr_path;
+    int include_headers;
+    int fail_on_err;
+    int follow_redirects;
+    int is_head;
+    int is_resume;
+    uint64_t resume_offset;
+    int status_code;
+    int is_redirect;
+    int suppress_body;
+    int write_err;
+    int stdout_binary_set;
+    uint64_t bytes_written;
+    FILE *out_fp;
+    char location[2048];
+} CurlStreamCtx;
+
+static void curl_print_write_out(const char *fmt, int status_code, uint64_t size_dl, const char *eff_url) {
+    if (!fmt || !fmt[0]) return;
+    for (const char *p = fmt; *p; ++p) {
+        if (*p == '\\' && p[1]) {
+            ++p;
+            if (*p == 'n') putchar('\n');
+            else if (*p == 't') putchar('\t');
+            else if (*p == 'r') putchar('\r');
+            else putchar(*p);
+        } else if (strncmp(p, "%{http_code}", 12) == 0) {
+            printf("%d", status_code);
+            p += 11;
+        } else if (strncmp(p, "%{size_download}", 16) == 0) {
+            printf("%llu", (unsigned long long)size_dl);
+            p += 15;
+        } else if (strncmp(p, "%{url_effective}", 16) == 0) {
+            printf("%s", eff_url ? eff_url : "");
+            p += 15;
+        } else {
+            putchar(*p);
+        }
+    }
+    fflush(stdout);
+}
+
+static int curl_on_headers(int status_code, const char *headers_raw,
+                           const char *content_type,
+                           int has_content_length, uint64_t content_length,
+                           void *ctx) {
+    (void)content_type;
+    (void)has_content_length;
+    (void)content_length;
+    CurlStreamCtx *sc = (CurlStreamCtx *)ctx;
+    if (!sc) return -1;
+    sc->status_code = status_code;
+    sc->is_redirect = 0;
+    sc->suppress_body = 0;
+    sc->location[0] = '\0';
+
+    if (sc->follow_redirects &&
+        (status_code == 301 || status_code == 302 || status_code == 303 ||
+         status_code == 307 || status_code == 308)) {
+        if (nt_http_extract_header(headers_raw, "Location", sc->location, sizeof(sc->location)) == 0) {
+            sc->is_redirect = 1;
+            sc->suppress_body = 1;
+            return 0;
+        }
+    }
+
+    if (sc->dump_hdr_path && sc->dump_hdr_path[0]) {
+        FILE *df = applet_fopen(sc->dump_hdr_path, "wb");
+        if (df) {
+            fprintf(df, "HTTP/1.1 %d\r\n%s\r\n", status_code, headers_raw ? headers_raw : "");
+            fclose(df);
+        }
+    }
+
+    if (sc->fail_on_err && status_code >= 400) {
+        sc->suppress_body = 1;
+        return 0;
+    }
+    if (sc->is_resume && status_code == 416) {
+        sc->suppress_body = 1;
+        return 0;
+    }
+    if (sc->is_head) {
+        sc->suppress_body = 1;
+    }
+
+    if (sc->out_path) {
+        const char *mode = (sc->is_resume && sc->resume_offset > 0 && status_code == 206) ? "ab" : "wb";
+        sc->out_fp = applet_fopen(sc->out_path, mode);
+        if (!sc->out_fp) {
+            sc->write_err = 1;
+            return -1;
+        }
+    } else if (sc->include_headers) {
+        printf("HTTP/1.1 %d\n%s\n", status_code, headers_raw ? headers_raw : "");
+        fflush(stdout);
+    }
+    return 0;
+}
+
+static int curl_on_body(const char *data, size_t len, void *ctx) {
+    CurlStreamCtx *sc = (CurlStreamCtx *)ctx;
+    if (!sc) return -1;
+    if (sc->suppress_body || len == 0) return 0;
+
+    if (sc->out_path) {
+        if (!sc->out_fp) return -1;
+        if (fwrite(data, 1, len, sc->out_fp) != len) {
+            sc->write_err = 1;
+            return -1;
+        }
+    } else {
+#ifdef _WIN32
+        if (!sc->include_headers && !sc->stdout_binary_set) {
+            _setmode(_fileno(stdout), _O_BINARY);
+            sc->stdout_binary_set = 1;
+        }
+#endif
+        if (fwrite(data, 1, len, stdout) != len) {
+            sc->write_err = 1;
+            return -1;
+        }
+    }
+    sc->bytes_written += (uint64_t)len;
     return 0;
 }
 
@@ -296,12 +467,17 @@ static int applet_curl(int argc, char **argv) {
     const char *url = NULL;
     const char *data = NULL;
     const char *out_path = NULL;
+    const char *dump_hdr_path = NULL;
     const char *user_agent = NULL;
+    const char *write_out = NULL;
+    const char *continue_at = NULL;
     int include_headers = 0;
+    int fail_on_err = 0;
     int verify_tls = 1;
     int follow_redirects = 0;
     int timeout_ms = 30000;
     int has_max_time = 0;
+    int retries = 0;
     NtHttpHeader headers[16];
     char *hdr_dups[16];
     size_t hcount = 0;
@@ -363,6 +539,20 @@ static int applet_curl(int argc, char **argv) {
                 return 2;
             }
             if (!has_max_time) timeout_ms = ct_ms;
+        } else if (strcmp(argv[i], "--retry") == 0 && i + 1 < argc) {
+            retries = atoi(argv[++i]);
+            if (retries < 0) retries = 0;
+            if (retries > 5) retries = 5;
+        } else if (strncmp(argv[i], "--retry=", 8) == 0) {
+            retries = atoi(argv[i] + 8);
+            if (retries < 0) retries = 0;
+            if (retries > 5) retries = 5;
+        } else if ((strcmp(argv[i], "-C") == 0 || strcmp(argv[i], "--continue-at") == 0) && i + 1 < argc) {
+            continue_at = argv[++i];
+        } else if ((strcmp(argv[i], "-D") == 0 || strcmp(argv[i], "--dump-header") == 0) && i + 1 < argc) {
+            dump_hdr_path = argv[++i];
+        } else if ((strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--write-out") == 0) && i + 1 < argc) {
+            write_out = argv[++i];
         } else if ((strcmp(argv[i], "-H") == 0 || strcmp(argv[i], "--header") == 0) && i + 1 < argc) {
             if (hcount < 16 && dcount < 16) {
                 char *copy = nt_strdup(argv[++i]);
@@ -394,30 +584,39 @@ static int applet_curl(int argc, char **argv) {
             if (strcmp(method, "GET") == 0) method = "POST";
         } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "-I") == 0 || strcmp(argv[i], "--head") == 0) {
+            method = "HEAD";
+            include_headers = 1;
         } else if (strcmp(argv[i], "-i") == 0) {
             include_headers = 1;
+        } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--fail") == 0) {
+            fail_on_err = 1;
         } else if (strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--insecure") == 0) {
             verify_tls = 0;
         } else if (strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
             follow_redirects = 1;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0 ||
-                   strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--fail") == 0 ||
                    strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--show-error") == 0) {
-            /* Already quiet by default; HTTP >= 400 returns exit 22. */
+            /* Quiet by default. */
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: curl [-X METHOD] [-A UA] [-H \"K: V\"] [-d DATA] [-o FILE] [-m SEC] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
-                   "  -A, --user-agent UA   Set User-Agent request header.\n"
-                   "  -m, --max-time SEC    Request timeout in seconds (1..600; default 30).\n"
-                   "  --connect-timeout SEC Accepted for compatibility (used if -m is unset).\n"
-                   "  -L, --location        Follow HTTP 3xx redirects (up to 5 hops).\n");
+            printf("Usage: curl [-X METHOD] [-A UA] [-H \"K: V\"] [-d DATA] [-o FILE] [-D FILE] [-C -|OFF]\n"
+                   "            [-m SEC] [--retry N] [-w FMT] [-I] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
+                   "  -I, --head            Send HEAD request and show response headers.\n"
+                   "  -D, --dump-header F   Write final response headers to file F.\n"
+                   "  -C, --continue-at -   Resume partial download to -o file via HTTP Range.\n"
+                   "  -o, --output FILE     Stream response directly to FILE (no 4 MiB RAM cap).\n"
+                   "  -m, --max-time SEC    Per-read idle timeout in seconds (1..3600; default 30, 120 w/ -o).\n"
+                   "  --retry N             Retry network errors or HTTP 5xx up to N times (0..5).\n"
+                   "  -w, --write-out FMT   Print format string (%%{http_code}, %%{size_download}, %%{url_effective}).\n"
+                   "  -L, --location        Follow HTTP 3xx redirects (up to 10 hops).\n");
             for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
             return 0;
         } else if (argv[i][0] == '-' && argv[i][1] != '-' && argv[i][1] != '\0') {
-            /* Handle combined short-flag clusters such as -fsS, -fsSL, -sSL, -ik. */
+            /* Handle combined short-flag clusters such as -fsS, -fsSL, -sSLI, -ik. */
             const char *fp = argv[i] + 1;
             int all_known = 1;
             for (const char *c = fp; *c; ++c) {
-                if (*c != 'f' && *c != 's' && *c != 'S' && *c != 'L' && *c != 'i' && *c != 'k') {
+                if (*c != 'f' && *c != 's' && *c != 'S' && *c != 'L' && *c != 'i' && *c != 'I' && *c != 'k') {
                     all_known = 0;
                     break;
                 }
@@ -425,6 +624,8 @@ static int applet_curl(int argc, char **argv) {
             if (all_known) {
                 for (const char *c = fp; *c; ++c) {
                     if (*c == 'i') include_headers = 1;
+                    else if (*c == 'I') { method = "HEAD"; include_headers = 1; }
+                    else if (*c == 'f') fail_on_err = 1;
                     else if (*c == 'k') verify_tls = 0;
                     else if (*c == 'L') follow_redirects = 1;
                 }
@@ -444,6 +645,10 @@ static int applet_curl(int argc, char **argv) {
         return 2;
     }
 
+    if (out_path && !has_max_time) {
+        timeout_ms = 120000;
+    }
+
     if (user_agent) {
         int found_ua = 0;
         for (size_t k = 0; k < hcount; ++k) {
@@ -460,6 +665,30 @@ static int applet_curl(int argc, char **argv) {
         }
     }
 
+    uint64_t resume_offset = 0;
+    int is_resume = 0;
+    char range_hdr[64] = {0};
+    if (continue_at && continue_at[0]) {
+        if (strcmp(continue_at, "-") == 0) {
+            if (out_path && applet_file_size_u64(out_path, &resume_offset) == 0 && resume_offset > 0) {
+                is_resume = 1;
+            }
+        } else {
+            char *ep = NULL;
+            unsigned long val = strtoul(continue_at, &ep, 10);
+            if (ep != continue_at && *ep == '\0') {
+                resume_offset = (uint64_t)val;
+                if (resume_offset > 0) is_resume = 1;
+            }
+        }
+        if (is_resume && hcount < 16) {
+            snprintf(range_hdr, sizeof(range_hdr), "bytes=%llu-", (unsigned long long)resume_offset);
+            headers[hcount].name = "Range";
+            headers[hcount].value = range_hdr;
+            ++hcount;
+        }
+    }
+
     NtHttpHeader active_headers[16];
     size_t active_hcount = hcount;
     for (size_t k = 0; k < hcount; ++k) active_headers[k] = headers[k];
@@ -470,87 +699,106 @@ static int applet_curl(int argc, char **argv) {
     const char *cur_data = data;
     size_t cur_data_len = data ? strlen(data) : 0;
 
-    NtHttpResponse resp;
-    char err[256] = {0};
+    int final_status = 0;
+    uint64_t total_dl = 0;
     int rc = 0;
-    for (int hops = 0; ; ++hops) {
-        rc = nt_http_request(cur_method, cur_url, active_headers, active_hcount,
-                             cur_data, cur_data_len,
-                             timeout_ms, verify_tls, &resp, err, sizeof(err));
-        if (rc != 0 || !follow_redirects) break;
-        if (resp.status_code != 301 && resp.status_code != 302 && resp.status_code != 303 &&
-            resp.status_code != 307 && resp.status_code != 308) {
-            break;
+    char err[256] = {0};
+
+    for (int attempt = 0; attempt <= retries; ++attempt) {
+        if (attempt > 0) {
+#ifdef _WIN32
+            Sleep((DWORD)(1000 * attempt));
+#endif
         }
-        char loc[2048];
-        if (nt_http_extract_header(resp.headers.data, "Location", loc, sizeof(loc)) != 0) {
-            break;
-        }
-        if (hops >= 5) {
-            nt_http_response_free(&resp);
-            snprintf(err, sizeof(err), "too many redirects (max 5)");
-            rc = -1;
-            break;
-        }
-        char next_url[2048];
-        if (nt_http_resolve_redirect_url(cur_url, loc, next_url, sizeof(next_url)) != 0) {
-            nt_http_response_free(&resp);
-            snprintf(err, sizeof(err), "invalid or unsupported redirect Location");
-            rc = -1;
-            break;
-        }
-        if (!nt_http_same_origin(cur_url, next_url)) {
-            size_t out_n = 0;
-            for (size_t k = 0; k < active_hcount; ++k) {
-                const char *hn = active_headers[k].name;
-                if (ascii_eq_ci(hn, "Authorization") ||
-                    ascii_eq_ci(hn, "Cookie") ||
-                    ascii_eq_ci(hn, "Proxy-Authorization")) {
-                    continue;
-                }
-                active_headers[out_n++] = active_headers[k];
+        snprintf(cur_url, sizeof(cur_url), "%s", url);
+        cur_method = method;
+        cur_data = data;
+        cur_data_len = data ? strlen(data) : 0;
+        active_hcount = hcount;
+        for (size_t k = 0; k < hcount; ++k) active_headers[k] = headers[k];
+
+        for (int hops = 0; ; ++hops) {
+            CurlStreamCtx sctx;
+            memset(&sctx, 0, sizeof(sctx));
+            sctx.out_path = out_path;
+            sctx.dump_hdr_path = dump_hdr_path;
+            sctx.include_headers = include_headers;
+            sctx.fail_on_err = fail_on_err;
+            sctx.follow_redirects = follow_redirects;
+            sctx.is_head = ascii_eq_ci(cur_method, "HEAD");
+            sctx.is_resume = is_resume;
+            sctx.resume_offset = resume_offset;
+
+            err[0] = '\0';
+            rc = nt_http_request_stream(cur_method, cur_url, active_headers, active_hcount,
+                                        cur_data, cur_data_len,
+                                        (uint32_t)timeout_ms, verify_tls,
+                                        curl_on_headers, &sctx,
+                                        curl_on_body, &sctx,
+                                        NULL, err, sizeof(err));
+            if (sctx.out_fp) {
+                fclose(sctx.out_fp);
+                sctx.out_fp = NULL;
             }
-            active_hcount = out_n;
+            final_status = sctx.status_code;
+            total_dl = sctx.bytes_written;
+            if (sctx.write_err && !err[0]) {
+                snprintf(err, sizeof(err), "failed writing output %s", out_path ? out_path : "stdout");
+            }
+            if (rc != 0 || !sctx.is_redirect) break;
+            if (hops >= 10) {
+                snprintf(err, sizeof(err), "too many redirects (max 10)");
+                rc = -1;
+                break;
+            }
+            char next_url[2048];
+            if (nt_http_resolve_redirect_url(cur_url, sctx.location, next_url, sizeof(next_url)) != 0) {
+                snprintf(err, sizeof(err), "invalid or unsupported redirect Location");
+                rc = -1;
+                break;
+            }
+            if (!nt_http_same_origin(cur_url, next_url)) {
+                size_t out_n = 0;
+                for (size_t k = 0; k < active_hcount; ++k) {
+                    const char *hn = active_headers[k].name;
+                    if (ascii_eq_ci(hn, "Authorization") ||
+                        ascii_eq_ci(hn, "Cookie") ||
+                        ascii_eq_ci(hn, "Proxy-Authorization")) {
+                        continue;
+                    }
+                    active_headers[out_n++] = active_headers[k];
+                }
+                active_hcount = out_n;
+            }
+            if ((sctx.status_code == 303 && !ascii_eq_ci(cur_method, "HEAD")) ||
+                ((sctx.status_code == 301 || sctx.status_code == 302) && ascii_eq_ci(cur_method, "POST"))) {
+                cur_method = "GET";
+                cur_data = NULL;
+                cur_data_len = 0;
+            }
+            snprintf(cur_url, sizeof(cur_url), "%s", next_url);
         }
-        if ((resp.status_code == 303 && !ascii_eq_ci(cur_method, "HEAD")) ||
-            ((resp.status_code == 301 || resp.status_code == 302) && ascii_eq_ci(cur_method, "POST"))) {
-            cur_method = "GET";
-            cur_data = NULL;
-            cur_data_len = 0;
-        }
-        nt_http_response_free(&resp);
-        snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+
+        if (rc == 0 && (final_status < 500 || attempt == retries)) break;
+        if (attempt == retries) break;
     }
+
     nt_net_cleanup();
     for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
+
+    if (write_out) {
+        curl_print_write_out(write_out, final_status, total_dl, cur_url);
+    }
 
     if (rc != 0) {
         fprintf(stderr, "curl: %s\n", err[0] ? err : "request failed");
         return 1;
     }
 
-    if (out_path) {
-        if (nt_fs_write_raw(out_path, resp.body.data ? resp.body.data : "", resp.body.len) != 0) {
-            fprintf(stderr, "curl: failed to write %s\n", out_path);
-            nt_http_response_free(&resp);
-            return 1;
-        }
-    } else {
-        if (include_headers) {
-            printf("HTTP/1.1 %d\n%s\n", resp.status_code, resp.headers.data ? resp.headers.data : "");
-        }
-        if (resp.body.data && resp.body.len > 0) {
-#ifdef _WIN32
-            if (!include_headers) {
-                _setmode(_fileno(stdout), _O_BINARY);
-            }
-#endif
-            fwrite(resp.body.data, 1, resp.body.len, stdout);
-        }
+    if (is_resume && final_status == 416) {
+        return 0;
     }
-
-    int exit_ok = (resp.status_code >= 200 && resp.status_code < 400);
-    nt_http_response_free(&resp);
+    int exit_ok = (final_status >= 200 && final_status < 400);
     return exit_ok ? 0 : 22;
 }
 
@@ -662,15 +910,230 @@ static int applet_jq(int argc, char **argv) {
     return rc;
 }
 
-int nt_applet_main(const char *name, int argc, char **argv) {
-    if (!name || !*name) {
-        fprintf(stderr, "Usage: ntcode --applet <rg|curl|jq> [args...]\n");
+/* --- hash applets: sha256sum, sha1sum, md5sum --- */
+
+static int hash_stream_fp(const char *algo, FILE *f, char *hex_out, size_t hex_cap) {
+    unsigned char buf[16384];
+    unsigned char digest[32];
+    size_t dlen = 0;
+    if (strcmp(algo, "sha256") == 0) {
+        mbedtls_sha256_context ctx;
+        mbedtls_sha256_init(&ctx);
+        if (mbedtls_sha256_starts(&ctx, 0) != 0) { mbedtls_sha256_free(&ctx); return -1; }
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (mbedtls_sha256_update(&ctx, buf, n) != 0) { mbedtls_sha256_free(&ctx); return -1; }
+        }
+        if (ferror(f) || mbedtls_sha256_finish(&ctx, digest) != 0) { mbedtls_sha256_free(&ctx); return -1; }
+        mbedtls_sha256_free(&ctx);
+        dlen = 32;
+    } else if (strcmp(algo, "sha1") == 0) {
+        mbedtls_sha1_context ctx;
+        mbedtls_sha1_init(&ctx);
+        if (mbedtls_sha1_starts(&ctx) != 0) { mbedtls_sha1_free(&ctx); return -1; }
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (mbedtls_sha1_update(&ctx, buf, n) != 0) { mbedtls_sha1_free(&ctx); return -1; }
+        }
+        if (ferror(f) || mbedtls_sha1_finish(&ctx, digest) != 0) { mbedtls_sha1_free(&ctx); return -1; }
+        mbedtls_sha1_free(&ctx);
+        dlen = 20;
+    } else {
+        NtMd5Ctx ctx;
+        nt_md5_init(&ctx);
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            nt_md5_update(&ctx, buf, n);
+        }
+        if (ferror(f)) return -1;
+        nt_md5_finish(&ctx, digest);
+        dlen = 16;
+    }
+    if (hex_cap < dlen * 2u + 1u) return -1;
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t i = 0; i < dlen; ++i) {
+        hex_out[i * 2] = HEX[(digest[i] >> 4) & 0xFu];
+        hex_out[i * 2 + 1] = HEX[digest[i] & 0xFu];
+    }
+    hex_out[dlen * 2] = '\0';
+    return 0;
+}
+
+static int applet_hashsum(const char *applet_name, const char *algo, int argc, char **argv) {
+    const char *check_path = NULL;
+    const char *files[128];
+    int nfiles = 0;
+    int end_opts = 0;
+
+    for (int i = 0; i < argc; ++i) {
+        if (!end_opts && strcmp(argv[i], "--") == 0) {
+            end_opts = 1;
+        } else if (!end_opts && (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)) {
+            printf("Usage: %s [-c CHECKSUM_FILE] [FILE ...]\n"
+                   "  With no FILE, or when FILE is -, read standard input.\n", applet_name);
+            return 0;
+        } else if (!end_opts && (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--check") == 0) && i + 1 < argc) {
+            check_path = argv[++i];
+        } else if (!end_opts && (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--binary") == 0 ||
+                                 strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--text") == 0)) {
+            /* Always binary mode on Windows. */
+        } else if (nfiles < 128) {
+            files[nfiles++] = argv[i];
+        }
+    }
+
+    if (check_path) {
+        FILE *cf = (strcmp(check_path, "-") == 0) ? stdin : applet_fopen(check_path, "rb");
+        if (!cf) {
+            fprintf(stderr, "%s: %s: cannot open\n", applet_name, check_path);
+            return 1;
+        }
+        char line[2048];
+        int failed = 0, checked = 0;
+        while (fgets(line, sizeof(line), cf)) {
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == '\r' || line[ll - 1] == '\n')) line[--ll] = '\0';
+            if (ll == 0 || line[0] == '#') continue;
+            char *sp = strpbrk(line, " \t");
+            if (!sp) continue;
+            *sp++ = '\0';
+            while (*sp == ' ' || *sp == '\t') ++sp;
+            if (*sp == '*') ++sp;
+            if (!*sp) continue;
+            FILE *tf = applet_fopen(sp, "rb");
+            if (!tf) {
+                printf("%s: FAILED open or read\n", sp);
+                failed++;
+                checked++;
+                continue;
+            }
+            char got[80];
+            int hrc = hash_stream_fp(algo, tf, got, sizeof(got));
+            fclose(tf);
+            if (hrc == 0 && ascii_eq_ci(got, line)) {
+                printf("%s: OK\n", sp);
+            } else {
+                printf("%s: FAILED\n", sp);
+                failed++;
+            }
+            checked++;
+        }
+        if (cf != stdin) fclose(cf);
+        if (checked == 0) {
+            fprintf(stderr, "%s: %s: no properly formatted checksum lines found\n", applet_name, check_path);
+            return 1;
+        }
+        if (failed > 0) {
+            fprintf(stderr, "%s: WARNING: %d computed checksum(s) did NOT match\n", applet_name, failed);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (nfiles == 0) {
+        files[nfiles++] = "-";
+    }
+    int rc = 0;
+    for (int i = 0; i < nfiles; ++i) {
+        const char *path = files[i];
+        int is_stdin = (strcmp(path, "-") == 0);
+        FILE *f = is_stdin ? stdin : applet_fopen(path, "rb");
+#ifdef _WIN32
+        if (is_stdin) _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        if (!f) {
+            fprintf(stderr, "%s: %s: cannot open\n", applet_name, path);
+            rc = 1;
+            continue;
+        }
+        char hex[80];
+        if (hash_stream_fp(algo, f, hex, sizeof(hex)) != 0) {
+            fprintf(stderr, "%s: %s: read/hash failed\n", applet_name, path);
+            rc = 1;
+        } else {
+            printf("%s  %s\n", hex, path);
+        }
+        if (!is_stdin) fclose(f);
+    }
+    return rc;
+}
+
+/* --- unzip applet: pure-C STORE/DEFLATE ZIP reader/extractor --- */
+
+static int applet_unzip(int argc, char **argv) {
+    int mode_list = 0;
+    int mode_test = 0;
+    int overwrite = 0;
+    int quiet = 0;
+    const char *out_dir = ".";
+    const char *archive = NULL;
+    const char *filters[64];
+    size_t filter_count = 0;
+
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: unzip [-l | -t] [-o] [-q] [-d DIR] <archive.zip> [entry ...]\n"
+                   "  -l       List archive contents.\n"
+                   "  -t       Test archive integrity (CRC-32).\n"
+                   "  -d DIR   Extract files into DIR (default: current directory).\n"
+                   "  -o       Overwrite existing files without error.\n"
+                   "  -q       Quiet mode.\n");
+            return 0;
+        } else if (strcmp(argv[i], "-l") == 0) {
+            mode_list = 1;
+        } else if (strcmp(argv[i], "-t") == 0) {
+            mode_test = 1;
+        } else if (strcmp(argv[i], "-o") == 0) {
+            overwrite = 1;
+        } else if (strcmp(argv[i], "-q") == 0) {
+            quiet = 1;
+        } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+            out_dir = argv[++i];
+        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            fprintf(stderr, "unzip: unsupported flag: %s\n", argv[i]);
+            return 2;
+        } else if (!archive) {
+            archive = argv[i];
+        } else if (filter_count < 64) {
+            filters[filter_count++] = argv[i];
+        }
+    }
+
+    if (!archive) {
+        fprintf(stderr, "unzip: missing archive path (use -h for help)\n");
         return 2;
     }
-    if (strcmp(name, "rg") == 0)   return applet_rg(argc, argv);
-    if (strcmp(name, "curl") == 0) return applet_curl(argc, argv);
-    if (strcmp(name, "jq") == 0)   return applet_jq(argc, argv);
 
-    fprintf(stderr, "Unknown applet: %s (available: rg, curl, jq)\n", name);
+    char err[256] = {0};
+    int rc;
+    if (mode_list) {
+        rc = nt_zip_list(archive, stdout, err, sizeof(err));
+    } else if (mode_test) {
+        rc = nt_zip_test(archive, stdout, quiet, err, sizeof(err));
+    } else {
+        rc = nt_zip_extract(archive, out_dir, filters, filter_count,
+                            overwrite, quiet, stdout, err, sizeof(err));
+    }
+    if (rc != 0) {
+        fprintf(stderr, "unzip: %s\n", err[0] ? err : "failed");
+        return 1;
+    }
+    return 0;
+}
+
+int nt_applet_main(const char *name, int argc, char **argv) {
+    if (!name || !*name) {
+        fprintf(stderr, "Usage: ntcode --applet <rg|curl|jq|sha256sum|sha1sum|md5sum|unzip> [args...]\n");
+        return 2;
+    }
+    if (strcmp(name, "rg") == 0)        return applet_rg(argc, argv);
+    if (strcmp(name, "curl") == 0)      return applet_curl(argc, argv);
+    if (strcmp(name, "jq") == 0)        return applet_jq(argc, argv);
+    if (strcmp(name, "sha256sum") == 0) return applet_hashsum("sha256sum", "sha256", argc, argv);
+    if (strcmp(name, "sha1sum") == 0)   return applet_hashsum("sha1sum", "sha1", argc, argv);
+    if (strcmp(name, "md5sum") == 0)    return applet_hashsum("md5sum", "md5", argc, argv);
+    if (strcmp(name, "unzip") == 0)     return applet_unzip(argc, argv);
+
+    fprintf(stderr, "Unknown applet: %s (available: rg, curl, jq, sha256sum, sha1sum, md5sum, unzip)\n", name);
     return 2;
 }

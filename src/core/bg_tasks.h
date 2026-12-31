@@ -85,6 +85,9 @@ int  nt_bg_task_read_output(NtBgTaskMgr *mgr, int task_id, size_t tail_bytes,
                             NtStrBuf *out, uint64_t *total_bytes_out,
                             int *truncated_out, NtBgTaskState *state_out,
                             unsigned long *exit_code_out);
+int  nt_bg_task_wait(NtBgTaskMgr *mgr, int task_id, uint32_t wait_ms,
+                     int (*should_cancel)(void *ctx), void *cancel_ctx,
+                     uint32_t *waited_ms_out);
 int  nt_bg_task_stop(NtBgTaskMgr *mgr, int task_id);
 int  nt_bg_task_clear_finished(NtBgTaskMgr *mgr);
 int  nt_bg_task_running_count(NtBgTaskMgr *mgr);

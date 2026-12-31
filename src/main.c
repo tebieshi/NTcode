@@ -23,7 +23,7 @@
 #include "platform/win32_gui.h"
 #include "tools/fs_tools.h"
 
-#define NTCODE_VERSION "1.10.1 (i686-nt5.0)"
+#define NTCODE_VERSION "1.11.0 (i686-nt5.0)"
 
 #ifdef _WIN32
 typedef DWORD (WINAPI *PFN_GetConsoleProcessList)(LPDWORD, DWORD);
@@ -108,7 +108,7 @@ static void print_usage(FILE *out) {
             "  ntcode --init-config [path]               Write starter ntcode.json\n"
             "  ntcode --caps [--json]                    Print OS capabilities\n"
             "  ntcode --self-test [--tls-host H] [--skip-net]\n"
-            "  ntcode --applet <rg|curl|jq> [args...]    Run built-in CLI applet\n"
+            "  ntcode --applet <rg|curl|jq|sha256sum|sha1sum|md5sum|unzip> [args...]\n"
             "  ntcode --version | --help\n\n"
             "Options:\n"
             "  --config <path>            Config JSON path (default: Documents\\NTcode\\config.json)\n"
