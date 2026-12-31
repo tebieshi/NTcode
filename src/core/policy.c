@@ -498,6 +498,31 @@ NtPolicyDecision nt_policy_check(const NtConfig *cfg,
         return NT_DECISION_ASK;
     }
 
+    /* tls_proxy status is read-only; start/stop are loopback-only but policy-gated. */
+    if (strcmp(tool_name, "tls_proxy") == 0) {
+        const char *action = "status";
+        yyjson_doc *pdoc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+        yyjson_val *proot = pdoc ? yyjson_doc_get_root(pdoc) : NULL;
+        yyjson_val *av = (proot && yyjson_is_obj(proot)) ? yyjson_obj_get(proot, "action") : NULL;
+        if (yyjson_is_str(av) && yyjson_get_str(av)[0]) action = yyjson_get_str(av);
+        if (strcmp(action, "status") == 0) {
+            if (pdoc) yyjson_doc_free(pdoc);
+            set_reason(reason_out, reason_len, "read-only tool");
+            return NT_DECISION_ALLOW;
+        }
+        if (pdoc) yyjson_doc_free(pdoc);
+        if (cfg->approval_mode == NT_APPROVAL_AUDIT) {
+            set_reason(reason_out, reason_len, "starting/stopping TLS 1.3 proxy blocked in audit mode");
+            return NT_DECISION_DENY;
+        }
+        if (cfg->approval_mode == NT_APPROVAL_YOLO) {
+            set_reason(reason_out, reason_len, "auto-approved (yolo mode)");
+            return NT_DECISION_ALLOW;
+        }
+        set_reason(reason_out, reason_len, "starting/stopping loopback TLS 1.3 proxy requires confirmation");
+        return NT_DECISION_ASK;
+    }
+
     /* screen_capture is read-only unless a custom save_path is provided. */
     if (strcmp(tool_name, "screen_capture") == 0) {
         const char *save_path = "";

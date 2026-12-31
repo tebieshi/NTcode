@@ -347,7 +347,14 @@ typedef struct CurlStreamCtx {
     int suppress_body;
     int write_err;
     int stdout_binary_set;
+    int silent;
     uint64_t bytes_written;
+    uint64_t expected_len;
+    uint64_t base_offset;
+#ifdef _WIN32
+    DWORD start_tick;
+    DWORD last_prog_tick;
+#endif
     FILE *out_fp;
     char location[2048];
 } CurlStreamCtx;
@@ -382,14 +389,18 @@ static int curl_on_headers(int status_code, const char *headers_raw,
                            int has_content_length, uint64_t content_length,
                            void *ctx) {
     (void)content_type;
-    (void)has_content_length;
-    (void)content_length;
     CurlStreamCtx *sc = (CurlStreamCtx *)ctx;
     if (!sc) return -1;
     sc->status_code = status_code;
     sc->is_redirect = 0;
     sc->suppress_body = 0;
     sc->location[0] = '\0';
+    sc->base_offset = (sc->is_resume && status_code == 206) ? sc->resume_offset : 0u;
+    sc->expected_len = has_content_length ? (content_length + sc->base_offset) : 0u;
+#ifdef _WIN32
+    sc->start_tick = GetTickCount();
+    sc->last_prog_tick = sc->start_tick;
+#endif
 
     if (sc->follow_redirects &&
         (status_code == 301 || status_code == 302 || status_code == 303 ||
@@ -459,6 +470,28 @@ static int curl_on_body(const char *data, size_t len, void *ctx) {
         }
     }
     sc->bytes_written += (uint64_t)len;
+#ifdef _WIN32
+    if (sc->out_path && !sc->silent) {
+        DWORD now = GetTickCount();
+        if ((DWORD)(now - sc->last_prog_tick) >= 2000u) {
+            sc->last_prog_tick = now;
+            double elapsed = (double)(now - sc->start_tick) / 1000.0;
+            if (elapsed < 0.001) elapsed = 0.001;
+            double rate_mib = ((double)sc->bytes_written / (1024.0 * 1024.0)) / elapsed;
+            uint64_t total_now = sc->base_offset + sc->bytes_written;
+            double cur_mib = (double)total_now / (1024.0 * 1024.0);
+            if (sc->expected_len > 0) {
+                unsigned pct = (unsigned)((total_now * 100u) / sc->expected_len);
+                if (pct > 100u) pct = 100u;
+                fprintf(stderr, "[curl] %.1f / %.1f MiB (%u%%) - %.2f MiB/s\n",
+                        cur_mib, (double)sc->expected_len / (1024.0 * 1024.0), pct, rate_mib);
+            } else {
+                fprintf(stderr, "[curl] %.1f MiB - %.2f MiB/s\n", cur_mib, rate_mib);
+            }
+            fflush(stderr);
+        }
+    }
+#endif
     return 0;
 }
 
@@ -475,6 +508,7 @@ static int applet_curl(int argc, char **argv) {
     int fail_on_err = 0;
     int verify_tls = 1;
     int follow_redirects = 0;
+    int silent = 0;
     int timeout_ms = 30000;
     int has_max_time = 0;
     int retries = 0;
@@ -595,19 +629,21 @@ static int applet_curl(int argc, char **argv) {
             verify_tls = 0;
         } else if (strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--location") == 0) {
             follow_redirects = 1;
-        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0 ||
-                   strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--show-error") == 0) {
-            /* Quiet by default. */
+        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--silent") == 0) {
+            silent = 1;
+        } else if (strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--show-error") == 0) {
+            /* Show errors is default. */
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: curl [-X METHOD] [-A UA] [-H \"K: V\"] [-d DATA] [-o FILE] [-D FILE] [-C -|OFF]\n"
                    "            [-m SEC] [--retry N] [-w FMT] [-I] [-f] [-s] [-S] [-L] [-i] [-k] <url>\n"
                    "  -I, --head            Send HEAD request and show response headers.\n"
                    "  -D, --dump-header F   Write final response headers to file F.\n"
                    "  -C, --continue-at -   Resume partial download to -o file via HTTP Range.\n"
-                   "  -o, --output FILE     Stream response directly to FILE (no 4 MiB RAM cap).\n"
+                   "  -o, --output FILE     Stream response directly to FILE (progress on stderr unless -s).\n"
                    "  -m, --max-time SEC    Per-read idle timeout in seconds (1..3600; default 30, 120 w/ -o).\n"
                    "  --retry N             Retry network errors or HTTP 5xx up to N times (0..5).\n"
                    "  -w, --write-out FMT   Print format string (%%{http_code}, %%{size_download}, %%{url_effective}).\n"
+                   "  -s, --silent          Suppress periodic progress lines with -o.\n"
                    "  -L, --location        Follow HTTP 3xx redirects (up to 10 hops).\n");
             for (size_t k = 0; k < dcount; ++k) free(hdr_dups[k]);
             return 0;
@@ -626,6 +662,7 @@ static int applet_curl(int argc, char **argv) {
                     if (*c == 'i') include_headers = 1;
                     else if (*c == 'I') { method = "HEAD"; include_headers = 1; }
                     else if (*c == 'f') fail_on_err = 1;
+                    else if (*c == 's') silent = 1;
                     else if (*c == 'k') verify_tls = 0;
                     else if (*c == 'L') follow_redirects = 1;
                 }
@@ -728,6 +765,7 @@ static int applet_curl(int argc, char **argv) {
             sctx.is_head = ascii_eq_ci(cur_method, "HEAD");
             sctx.is_resume = is_resume;
             sctx.resume_offset = resume_offset;
+            sctx.silent = silent;
 
             err[0] = '\0';
             rc = nt_http_request_stream(cur_method, cur_url, active_headers, active_hcount,
@@ -745,6 +783,16 @@ static int applet_curl(int argc, char **argv) {
             if (sctx.write_err && !err[0]) {
                 snprintf(err, sizeof(err), "failed writing output %s", out_path ? out_path : "stdout");
             }
+#ifdef _WIN32
+            if (rc == 0 && !sctx.is_redirect && out_path && !silent && sctx.bytes_written > 0) {
+                double elapsed = (double)(GetTickCount() - sctx.start_tick) / 1000.0;
+                if (elapsed < 0.001) elapsed = 0.001;
+                double mib = (double)sctx.bytes_written / (1024.0 * 1024.0);
+                fprintf(stderr, "[curl] Done: %.1f MiB in %.1fs (%.2f MiB/s)\n",
+                        mib, elapsed, mib / elapsed);
+                fflush(stderr);
+            }
+#endif
             if (rc != 0 || !sctx.is_redirect) break;
             if (hops >= 10) {
                 snprintf(err, sizeof(err), "too many redirects (max 10)");

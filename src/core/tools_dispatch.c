@@ -400,6 +400,21 @@ static const char *const TOOLS_SCHEMA_JSON =
 "        \"required\": [\"subagent_id\"]"
 "      }"
 "    }"
+"  },"
+"  {"
+"    \"type\": \"function\","
+"    \"function\": {"
+"      \"name\": \"tls_proxy\","
+"      \"description\": \"Inspect, start, or stop NTcode's loopback-only HTTP->TLS 1.3 proxy bridge (127.0.0.1) for legacy Win2K/XP apps and browsers.\","
+"      \"parameters\": {"
+"        \"type\": \"object\","
+"        \"properties\": {"
+"          \"action\": {\"type\": \"string\", \"enum\": [\"status\", \"start\", \"stop\"], \"description\": \"Action to perform.\"},"
+"          \"port\": {\"type\": \"integer\", \"description\": \"Optional port for action='start' (1024..65535; default from config or 8088).\"}"
+"        },"
+"        \"required\": [\"action\"]"
+"      }"
+"    }"
 "  }"
 "]";
 
@@ -411,7 +426,8 @@ static const char *const BUILTIN_TOOL_NAMES[] = {
     "win32_ui", "a11y_tree",
     "screen_capture", "input_send",
     "task_list", "task_output", "task_stop",
-    "subagent_spawn", "subagent_list", "subagent_output", "subagent_wait", "subagent_stop"
+    "subagent_spawn", "subagent_list", "subagent_output", "subagent_wait", "subagent_stop",
+    "tls_proxy"
 };
 
 const char *nt_tools_schema_json(void) {
@@ -647,6 +663,99 @@ static char *handle_task_stop(NtToolExecCtx *ctx, const char *args_json) {
     return s;
 }
 
+static char *handle_tls_proxy(NtToolExecCtx *ctx, const char *args_json) {
+    if (!ctx || !ctx->proxy_status) return make_simple_error("TLS proxy control unavailable");
+    yyjson_doc *doc = (args_json && *args_json) ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    if (!doc) return make_simple_error("invalid arguments JSON");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *av = yyjson_obj_get(root, "action");
+    if (!av || !yyjson_is_str(av) || !yyjson_get_str(av)[0]) {
+        yyjson_doc_free(doc);
+        return make_simple_error("missing required string parameter: action");
+    }
+    char action[16];
+    snprintf(action, sizeof(action), "%s", yyjson_get_str(av));
+    uint16_t port = (ctx->cfg && ctx->cfg->tls_proxy_port >= 1024u)
+        ? ctx->cfg->tls_proxy_port : 8088u;
+    yyjson_val *pv = yyjson_obj_get(root, "port");
+    if (pv && yyjson_is_uint(pv)) {
+        uint64_t rp = yyjson_get_uint(pv);
+        if (rp >= 1024u && rp <= 65535u) port = (uint16_t)rp;
+    }
+    yyjson_doc_free(doc);
+
+    if (strcmp(action, "status") == 0) {
+        int running = 0;
+        uint16_t rport = 0;
+        unsigned long reqs = 0, errs = 0;
+        ctx->proxy_status(ctx->proxy_ctx, &running, &rport, &reqs, &errs);
+        yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *r = yyjson_mut_obj(od);
+        yyjson_mut_doc_set_root(od, r);
+        yyjson_mut_obj_add_bool(od, r, "ok", true);
+        yyjson_mut_obj_add_str(od, r, "action", "status");
+        yyjson_mut_obj_add_bool(od, r, "running", running != 0);
+        yyjson_mut_obj_add_uint(od, r, "port", running ? rport : 0u);
+        yyjson_mut_obj_add_uint(od, r, "requests", reqs);
+        yyjson_mut_obj_add_uint(od, r, "errors", errs);
+        yyjson_mut_obj_add_bool(od, r, "verify_tls", (ctx->cfg && !ctx->cfg->verify_tls) ? false : true);
+        if (running && rport > 0) {
+            char burl[64];
+            snprintf(burl, sizeof(burl), "http://127.0.0.1:%u/", (unsigned)rport);
+            yyjson_mut_obj_add_strcpy(od, r, "base_url", burl);
+        }
+        char *s = yyjson_mut_write(od, 0, NULL);
+        yyjson_mut_doc_free(od);
+        return s;
+    }
+
+    if (strcmp(action, "start") == 0) {
+        if (ctx->is_subagent || !ctx->proxy_start) {
+            return make_simple_error("subagents cannot start or stop the TLS proxy");
+        }
+        char perr[256] = {0};
+        if (ctx->proxy_start(ctx->proxy_ctx, port, perr, sizeof(perr)) != 0) {
+            return make_simple_error(perr[0] ? perr : "failed to start TLS 1.3 proxy");
+        }
+        int running = 0;
+        uint16_t rport = port;
+        unsigned long reqs = 0, errs = 0;
+        ctx->proxy_status(ctx->proxy_ctx, &running, &rport, &reqs, &errs);
+        yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *r = yyjson_mut_obj(od);
+        yyjson_mut_doc_set_root(od, r);
+        yyjson_mut_obj_add_bool(od, r, "ok", true);
+        yyjson_mut_obj_add_str(od, r, "action", "start");
+        yyjson_mut_obj_add_bool(od, r, "running", running != 0);
+        yyjson_mut_obj_add_uint(od, r, "port", rport);
+        yyjson_mut_obj_add_bool(od, r, "verify_tls", (ctx->cfg && !ctx->cfg->verify_tls) ? false : true);
+        char burl[64];
+        snprintf(burl, sizeof(burl), "http://127.0.0.1:%u/", (unsigned)rport);
+        yyjson_mut_obj_add_strcpy(od, r, "base_url", burl);
+        char *s = yyjson_mut_write(od, 0, NULL);
+        yyjson_mut_doc_free(od);
+        return s;
+    }
+
+    if (strcmp(action, "stop") == 0) {
+        if (ctx->is_subagent || !ctx->proxy_stop) {
+            return make_simple_error("subagents cannot start or stop the TLS proxy");
+        }
+        ctx->proxy_stop(ctx->proxy_ctx);
+        yyjson_mut_doc *od = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *r = yyjson_mut_obj(od);
+        yyjson_mut_doc_set_root(od, r);
+        yyjson_mut_obj_add_bool(od, r, "ok", true);
+        yyjson_mut_obj_add_str(od, r, "action", "stop");
+        yyjson_mut_obj_add_bool(od, r, "running", false);
+        char *s = yyjson_mut_write(od, 0, NULL);
+        yyjson_mut_doc_free(od);
+        return s;
+    }
+
+    return make_simple_error("invalid action (expected status, start, or stop)");
+}
+
 static char *handle_subagent_spawn(NtToolExecCtx *ctx, const char *args_json) {
     if (!ctx || ctx->is_subagent) return make_simple_error("nested subagents are disabled");
     if (!ctx->sub_mgr || !ctx->cfg) return make_simple_error("subagent manager unavailable");
@@ -870,6 +979,7 @@ char *nt_tools_execute(NtToolExecCtx *ctx, const char *name, const char *args_js
     if (strcmp(name, "subagent_output") == 0) return handle_subagent_output(ctx, args_json);
     if (strcmp(name, "subagent_wait") == 0)   return handle_subagent_wait(ctx, args_json);
     if (strcmp(name, "subagent_stop") == 0)   return handle_subagent_stop(ctx, args_json);
+    if (strcmp(name, "tls_proxy") == 0)       return handle_tls_proxy(ctx, args_json);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);

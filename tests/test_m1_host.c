@@ -2361,6 +2361,38 @@ static int test_zip_util_v111(void) {
     return 0;
 }
 
+static int test_policy_tls_proxy_v1111(void) {
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    char reason[128];
+
+    cfg.approval_mode = NT_APPROVAL_AUDIT;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"status\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "tls_proxy status allowed in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"start\",\"port\":8088}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "tls_proxy start denied in audit");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"stop\"}", reason, sizeof(reason)) == NT_DECISION_DENY,
+          "tls_proxy stop denied in audit");
+
+    cfg.approval_mode = NT_APPROVAL_CONFIRM;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"status\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "tls_proxy status allowed in confirm");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"start\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "tls_proxy start asks in confirm");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"stop\"}", reason, sizeof(reason)) == NT_DECISION_ASK,
+          "tls_proxy stop asks in confirm");
+
+    cfg.approval_mode = NT_APPROVAL_YOLO;
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"start\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "tls_proxy start allowed in yolo");
+    CHECK(nt_policy_check(&cfg, "C:\\ws", "tls_proxy", "{\"action\":\"stop\"}", reason, sizeof(reason)) == NT_DECISION_ALLOW,
+          "tls_proxy stop allowed in yolo");
+
+    nt_config_free(&cfg);
+    printf("[PASS] policy_tls_proxy_v1111\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2415,8 +2447,9 @@ int main(void) {
     fails += test_http_streaming_v111();
     fails += test_md5_rfc1321_v111();
     fails += test_zip_util_v111();
+    fails += test_policy_tls_proxy_v1111();
     if (fails == 0) {
-        printf("All 52 v1.11.0 host tests PASSED.\n");
+        printf("All 53 v1.11.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

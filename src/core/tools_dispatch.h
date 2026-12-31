@@ -26,14 +26,19 @@ typedef struct NtToolExecCtx {
     int is_subagent;
     int (*should_cancel)(void *ctx);
     void *cancel_ctx;
+    void (*proxy_status)(void *ctx, int *running_out, uint16_t *port_out,
+                         unsigned long *reqs_out, unsigned long *errs_out);
+    int  (*proxy_start)(void *ctx, uint16_t port, char *errbuf, size_t errlen);
+    void (*proxy_stop)(void *ctx);
+    void *proxy_ctx;
     NtStrBuf attached_image_url;
     char attached_image_label[256];
 } NtToolExecCtx;
 
-/* OpenAI function-calling tools JSON array covering all 24 built-in tools. */
+/* OpenAI function-calling tools JSON array covering all 25 built-in tools. */
 const char *nt_tools_schema_json(void);
 
-/* Canonical list of all 24 built-in tool names. */
+/* Canonical list of all 25 built-in tool names. */
 const char *const *nt_tools_builtin_names(size_t *count_out);
 
 /* Build merged tools JSON array filtering disabled built-in tools & adding enabled MCP tools. */

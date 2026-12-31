@@ -23,7 +23,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.11.0 (i686-nt5.0)"
+#define AGENT_VERSION "1.11.1 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -270,11 +270,12 @@ static void build_system_prompt_text(NtAgentSession *s, NtStrBuf *out) {
         "- Prefer built-in JSON tools (fs_read, fs_edit, fs_write, fs_glob, fs_grep, reg_query, reg_write, svc_manage, sys_inspect, com_inspect, com_eval, win32_ui) over cmd.exe one-liners. fs_read also inspects local .png/.bmp/.jpg image files visually.\n"
         "- Legacy OS realities: stock Windows 2000/XP may lack timeout.exe, tasklist.exe, taskkill.exe, wmic.exe, reg.exe, sc.exe, and PowerShell (check has_powershell in OsCaps). Native Win2K HTTP stacks lack TLS 1.2/1.3, and stock Win2K often lacks MSXML2.XMLHTTP (fall back to Microsoft.XMLHTTP). Use ping -n <sec+1> 127.0.0.1 >nul or WScript.Sleep for delays.\n"
         "- All fs_edit, fs_write, and reg_write mutations are automatically backed up to SQLite for /undo. fs_write defaults to CRLF line endings for new/CRLF files so Win2K Notepad and cmd.exe scripts work cleanly.\n"
-        "- Built-in shims for rg, curl (streaming TLS 1.2/1.3: -o, -C -, -I, -D, --retry, -w), jq, sha256sum, sha1sum, md5sum, and unzip are automatically on PATH inside proc_exec.\n"
+        "- Built-in shims for rg, curl (streaming TLS 1.2/1.3: -o, -C -, -I, -D, --retry, -w), jq, sha256sum, sha1sum, md5sum, and unzip are automatically on PATH inside proc_exec. For large curl -o downloads, omit -s so curl emits periodic progress lines to stderr.\n"
         "- Job Object / GUI launch rule: foreground proc_exec terminates its Job Object on exit, closing any child windows it started. To launch persistent GUI apps (.hta, notepad.exe) or servers, use proc_exec(background=true, is_daemon=true) or com_eval WScript.Shell.Run.\n"
         "- Inspect -> Act -> Verify: inspect current state before changing it; run scripts (cscript //nologo or proc_exec) and check exit code and output; re-query Registry/services (reg_query / sys_inspect) after changes; verify live GUI/HTA windows with win32_ui / a11y_tree and a cropped screen_capture(hwnd=...) when layout matters. screen_capture(hwnd=...) automatically captures occluded windows (no need to call win32_ui(focus) first). Never report unmeasured values as observed facts.\n"
         "- For desktop/app automation: prefer Tier 1 COM (com_inspect to discover ITypeInfo schema or ROT, then com_eval with JScript/VBScript and NT.print), then Tier 2 win32_ui (list_windows, tree, menus, menu_cmd, click, set_text, find_dialogs), then Tier 3 a11y_tree (MSAA on Win2K/XP, UIA on Win7+), and finally Tier 4 screen_capture + input_send.\n"
-        "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Inspect or wait with task_list / task_output(task_id=..., wait_ms=...) / task_stop (prefer wait_ms over ping sleep loops).\n"
+        "- Background tasks: use proc_exec(background=true, label=..., notify_on_exit=true) for long finite jobs and is_daemon=true for servers/watchers (no timeout, no wakeup). Omit -s on curl -L -o and echo step progress milestones so task_output and the Background Task monitor show live progress. Inspect or wait with task_list / task_output(task_id=..., wait_ms=...) / task_stop (prefer wait_ms over ping sleep loops).\n"
+        "- Loopback TLS 1.3 proxy bridge: use tls_proxy(action='status'|'start'|'stop') to inspect or control http://127.0.0.1:<port>/ for legacy Win2K/XP apps.\n"
         "- Subagents: delegate broad read-only surveys to subagent_spawn(role='research', ...) to keep main context focused (research runs locked in audit mode). Set notify_on_done=true only when finishing your turn to be woken later; omit it if calling subagent_wait in the same turn.\n"
         "- If remote MCP tools (mcp_*) are available, use them for up-to-date external docs, code search, or web search.\n"
         "- Be concise and avoid destructive actions unless explicitly requested.\n",
@@ -423,6 +424,25 @@ static void print_tool_result_summary(NtAgentSession *s, const char *name, const
         snprintf(line, sizeof(line), "  -> OK (%s, %lu bytes)",
                  yyjson_is_str(st) ? yyjson_get_str(st) : "?",
                  (unsigned long)(yyjson_is_str(ov) ? yyjson_get_len(ov) : 0));
+        emit_println(s, NT_COL_GREEN, line);
+    } else if (strcmp(name, "tls_proxy") == 0) {
+        yyjson_val *rv = yyjson_obj_get(root, "running");
+        if (yyjson_is_true(rv)) {
+            yyjson_val *pv = yyjson_obj_get(root, "port");
+            yyjson_val *qv = yyjson_obj_get(root, "requests");
+            yyjson_val *ev = yyjson_obj_get(root, "errors");
+            if (yyjson_is_uint(qv)) {
+                snprintf(line, sizeof(line), "  -> OK (running 127.0.0.1:%llu, reqs=%llu, errs=%llu)",
+                         yyjson_is_uint(pv) ? (unsigned long long)yyjson_get_uint(pv) : 0ULL,
+                         (unsigned long long)yyjson_get_uint(qv),
+                         yyjson_is_uint(ev) ? (unsigned long long)yyjson_get_uint(ev) : 0ULL);
+            } else {
+                snprintf(line, sizeof(line), "  -> OK (running 127.0.0.1:%llu)",
+                         yyjson_is_uint(pv) ? (unsigned long long)yyjson_get_uint(pv) : 0ULL);
+            }
+        } else {
+            snprintf(line, sizeof(line), "  -> OK (stopped)");
+        }
         emit_println(s, NT_COL_GREEN, line);
     } else if (strcmp(name, "subagent_spawn") == 0) {
         yyjson_val *idv = yyjson_obj_get(root, "subagent_id");
@@ -709,6 +729,7 @@ int nt_session_proxy_start(NtAgentSession *s, uint16_t port, char *errbuf, size_
     s->cfg->tls_proxy_enabled = 1;
     s->cfg->tls_proxy_port = port;
     nt_session_refresh_system_prompt(s);
+    if (s->cbs.on_mode_changed) s->cbs.on_mode_changed(s->cfg->approval_mode, s->cbs.ctx);
     return 0;
 }
 
@@ -720,6 +741,7 @@ void nt_session_proxy_stop(NtAgentSession *s) {
     }
     s->cfg->tls_proxy_enabled = 0;
     nt_session_refresh_system_prompt(s);
+    if (s->cbs.on_mode_changed) s->cbs.on_mode_changed(s->cfg->approval_mode, s->cbs.ctx);
 }
 
 void nt_session_proxy_sync_options(NtAgentSession *s) {
@@ -1321,6 +1343,19 @@ static int tool_should_cancel(void *ctx) {
     return is_cancelled((NtAgentSession *)ctx);
 }
 
+static void session_proxy_status_cb(void *ctx, int *running_out, uint16_t *port_out,
+                                    unsigned long *reqs_out, unsigned long *errs_out) {
+    nt_session_proxy_status((const NtAgentSession *)ctx, running_out, port_out, reqs_out, errs_out);
+}
+
+static int session_proxy_start_cb(void *ctx, uint16_t port, char *errbuf, size_t errlen) {
+    return nt_session_proxy_start((NtAgentSession *)ctx, port, errbuf, errlen);
+}
+
+static void session_proxy_stop_cb(void *ctx) {
+    nt_session_proxy_stop((NtAgentSession *)ctx);
+}
+
 static void auto_connect_idle_mcp(NtAgentSession *s) {
     if (!s || s->is_subagent || !s->cfg || s->cfg->mcp_server_count == 0) return;
     NtMcpRegistry *reg = s->mcp_ptr ? s->mcp_ptr : &s->mcp;
@@ -1390,6 +1425,10 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
     tctx.is_subagent = s->is_subagent;
     tctx.should_cancel = tool_should_cancel;
     tctx.cancel_ctx = s;
+    tctx.proxy_status = session_proxy_status_cb;
+    tctx.proxy_start = session_proxy_start_cb;
+    tctx.proxy_stop = session_proxy_stop_cb;
+    tctx.proxy_ctx = s;
     nt_sb_init(&tctx.attached_image_url);
 
     auto_connect_idle_mcp(s);
