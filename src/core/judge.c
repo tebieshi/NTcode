@@ -197,7 +197,7 @@ int nt_judge_evaluate(const NtConfig *cfg,
     if (!cfg || !tool_name) return -1;
 
     /* Security: never silently truncate large tool arguments (prevents hidden-payload blind spots). */
-    if (args_json && strlen(args_json) > 1600u) {
+    if (args_json && strlen(args_json) > 8192u) {
         if (reason_out && reason_len) {
             copy_str(reason_out, reason_len, "arguments too large for automatic judge (confirm manually)");
         }

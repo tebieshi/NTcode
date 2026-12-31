@@ -2,6 +2,22 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.10.0] - 2026-12-30
+
+### Added
+- **System Tray Balloon Notifications, Alert Sounds & Taskbar Flash (`src/platform/win32_gui.c`):** Upgraded the tray icon to `NOTIFYICONDATAW_V2_SIZE` (`NIF_INFO` / `NIN_BALLOONUSERCLICK`, stock Win2K `shell32.dll` v5.0 — zero new DLLs) with balloons for **turn completed**, **tool approval required**, **desktop / UI control active** (`win32_ui` / `input_send`, 15s debounce), and **background task / subagent finished**, plus click-balloon-to-focus, unfocused-only filter, selectable `MessageBeep` sound styles (`none`, `default`, `asterisk`, `exclamation`), approval prompt alert sound, and `FlashWindowEx` taskbar flashing.
+- **4th Settings Tab — `Notifications` (`src/core/config.h/.c`, `src/platform/win32_gui.c`):** Added global-only `notify_*` config keys and a new **Settings → Notifications** tab with checkboxes, sound style picker, and a live **Test** button (workspace config cannot override notification settings).
+- **Host Unit Test (`tests/test_m1_host.c`):** Added `notifications_config_v110` (`48/48` total).
+
+### Fixed
+- **Approval Dialog Dynamic Height (`src/platform/win32_gui.c`):** Measured wrapped `Tool: ...\nReason: ...` height with `DrawTextW(..., DT_CALCRECT | DT_WORDBREAK)` and expanded the dialog/controls dynamically (`head[320]` → `head[512]`) so multi-line Stage-2 Judge reasons never clip.
+- **Stage-2 Judge Rationale Truncation & Payload Ceiling (`src/core/agent_loop.c`, `src/core/judge.c`):** Expanded `reason` / `jreason` buffers from `160` to `384` bytes (`jline` `220` → `440`) and raised the untruncated Judge argument ceiling from `1,600` to `8,192` bytes while keeping the fail-safe *"never judge truncated arguments"* invariant.
+- **`fs_read` GIF Clickable Link (`src/platform/win32_gui.c`):** Added `"GIF,"` to the tool-result image tag check so `fs_read` GIF lines render as clickable `[View <file>.gif]` links + inline thumbnails.
+- **Same-Turn Inline Thumbnail Deduplication (`src/platform/win32_gui.c`):** Avoided re-embedding the exact same image OLE thumbnail twice in one turn when the assistant links a file already shown by `screen_capture` or `fs_read` (keeping the clickable link intact).
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.10.0`.
+
 ## [1.9.3] - 2026-12-30
 
 ### Security & Dependencies

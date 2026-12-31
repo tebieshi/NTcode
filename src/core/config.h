@@ -26,6 +26,13 @@ typedef enum NtUiTheme {
     NT_THEME_CRT_AMBER = 2
 } NtUiTheme;
 
+typedef enum NtNotifySound {
+    NT_SOUND_NONE = 0,
+    NT_SOUND_DEFAULT = 1,
+    NT_SOUND_ASTERISK = 2,
+    NT_SOUND_EXCLAMATION = 3
+} NtNotifySound;
+
 typedef struct NtProviderConfig {
     char name[64];
     char base_url[256];
@@ -88,6 +95,15 @@ typedef struct NtConfig {
     int approval_judge;
     char judge_provider[64];
     char judge_model[128];
+    int notify_balloon_turn;
+    int notify_balloon_approval;
+    int notify_balloon_control;
+    int notify_balloon_bg;
+    int notify_only_unfocused;
+    int notify_sound_turn;
+    int notify_sound_approval;
+    int notify_flash_taskbar;
+    NtNotifySound notify_sound_style;
     NtMcpServerConfig *mcp_servers;
     size_t mcp_server_count;
 
@@ -145,9 +161,11 @@ int nt_config_load_defaults(NtConfig *cfg, const char *explicit_path,
 int nt_config_parse_mode(const char *s, NtApprovalMode *out);
 int nt_config_parse_reasoning_history(const char *s, NtReasoningHistory *out);
 int nt_config_parse_theme(const char *s, NtUiTheme *out);
+int nt_config_parse_notify_sound(const char *s, NtNotifySound *out);
 const char *nt_config_mode_name(NtApprovalMode mode);
 const char *nt_config_reasoning_history_name(NtReasoningHistory rh);
 const char *nt_config_theme_name(NtUiTheme t);
+const char *nt_config_notify_sound_name(NtNotifySound s);
 
 /* Write a clean starter ntcode.json file. */
 int nt_config_write_starter(const char *path, char *errbuf, size_t errlen);

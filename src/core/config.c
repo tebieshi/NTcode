@@ -46,6 +46,15 @@ void nt_config_init(NtConfig *cfg) {
     cfg->approval_mode = NT_APPROVAL_CONFIRM;
     cfg->ui_theme = NT_THEME_PAPER;
     cfg->show_inline_images = 1;
+    cfg->notify_balloon_turn = 1;
+    cfg->notify_balloon_approval = 1;
+    cfg->notify_balloon_control = 1;
+    cfg->notify_balloon_bg = 1;
+    cfg->notify_only_unfocused = 1;
+    cfg->notify_sound_turn = 1;
+    cfg->notify_sound_approval = 1;
+    cfg->notify_flash_taskbar = 1;
+    cfg->notify_sound_style = NT_SOUND_ASTERISK;
     cfg->trust_cwd = 0;
     cfg->plain_ui = 0;
 #ifdef _WIN32
@@ -467,6 +476,24 @@ const char *nt_config_theme_name(NtUiTheme t) {
     }
 }
 
+int nt_config_parse_notify_sound(const char *s, NtNotifySound *out) {
+    if (!s || !out) return -1;
+    if (nt_stricmp(s, "none") == 0)        { *out = NT_SOUND_NONE;        return 0; }
+    if (nt_stricmp(s, "default") == 0)     { *out = NT_SOUND_DEFAULT;     return 0; }
+    if (nt_stricmp(s, "asterisk") == 0)    { *out = NT_SOUND_ASTERISK;    return 0; }
+    if (nt_stricmp(s, "exclamation") == 0) { *out = NT_SOUND_EXCLAMATION; return 0; }
+    return -1;
+}
+
+const char *nt_config_notify_sound_name(NtNotifySound s) {
+    switch (s) {
+        case NT_SOUND_NONE:        return "none";
+        case NT_SOUND_DEFAULT:     return "default";
+        case NT_SOUND_EXCLAMATION: return "exclamation";
+        default:                   return "asterisk";
+    }
+}
+
 static char *read_text_file_small(const char *path, size_t *out_len) {
     if (!path || !path[0]) return NULL;
 #ifdef _WIN32
@@ -616,6 +643,26 @@ int nt_config_load_file(NtConfig *cfg, const char *path, char *errbuf, size_t er
         cfg->show_inline_images = yyjson_get_bool(v) ? 1 : 0;
     if ((v = yyjson_obj_get(root, "encrypt_sessions")) && yyjson_is_bool(v))
         cfg->encrypt_sessions = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_balloon_turn")) && yyjson_is_bool(v))
+        cfg->notify_balloon_turn = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_balloon_approval")) && yyjson_is_bool(v))
+        cfg->notify_balloon_approval = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_balloon_control")) && yyjson_is_bool(v))
+        cfg->notify_balloon_control = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_balloon_bg")) && yyjson_is_bool(v))
+        cfg->notify_balloon_bg = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_only_unfocused")) && yyjson_is_bool(v))
+        cfg->notify_only_unfocused = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_sound_turn")) && yyjson_is_bool(v))
+        cfg->notify_sound_turn = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_sound_approval")) && yyjson_is_bool(v))
+        cfg->notify_sound_approval = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_flash_taskbar")) && yyjson_is_bool(v))
+        cfg->notify_flash_taskbar = yyjson_get_bool(v) ? 1 : 0;
+    if ((v = yyjson_obj_get(root, "notify_sound_style")) && yyjson_is_str(v)) {
+        NtNotifySound ns;
+        if (nt_config_parse_notify_sound(yyjson_get_str(v), &ns) == 0) cfg->notify_sound_style = ns;
+    }
     if ((v = yyjson_obj_get(root, "trust_cwd")) && yyjson_is_bool(v))
         cfg->trust_cwd = yyjson_get_bool(v) ? 1 : 0;
     if ((v = yyjson_obj_get(root, "plain_ui")) && yyjson_is_bool(v))
@@ -1120,6 +1167,15 @@ int nt_config_save_file(const NtConfig *cfg, const char *path, char *errbuf, siz
     yyjson_mut_obj_add_str(doc, root, "ui_theme", nt_config_theme_name(cfg->ui_theme));
     yyjson_mut_obj_add_bool(doc, root, "show_inline_images", cfg->show_inline_images ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "encrypt_sessions", cfg->encrypt_sessions ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_balloon_turn", cfg->notify_balloon_turn ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_balloon_approval", cfg->notify_balloon_approval ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_balloon_control", cfg->notify_balloon_control ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_balloon_bg", cfg->notify_balloon_bg ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_only_unfocused", cfg->notify_only_unfocused ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_sound_turn", cfg->notify_sound_turn ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_sound_approval", cfg->notify_sound_approval ? true : false);
+    yyjson_mut_obj_add_bool(doc, root, "notify_flash_taskbar", cfg->notify_flash_taskbar ? true : false);
+    yyjson_mut_obj_add_str(doc, root, "notify_sound_style", nt_config_notify_sound_name(cfg->notify_sound_style));
     yyjson_mut_obj_add_bool(doc, root, "trust_cwd", cfg->trust_cwd ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "verify_tls", cfg->verify_tls ? true : false);
     yyjson_mut_obj_add_bool(doc, root, "tls_proxy_enabled", cfg->tls_proxy_enabled ? true : false);

@@ -60,6 +60,24 @@
 #ifndef NOTIFYICONDATAW_V1_SIZE
 #define NOTIFYICONDATAW_V1_SIZE FIELD_OFFSET(NOTIFYICONDATAW, szTip[64])
 #endif
+#ifndef NOTIFYICONDATAW_V2_SIZE
+#define NOTIFYICONDATAW_V2_SIZE (FIELD_OFFSET(NOTIFYICONDATAW, dwInfoFlags) + sizeof(DWORD))
+#endif
+#ifndef NIF_INFO
+#define NIF_INFO 0x00000010
+#endif
+#ifndef NIIF_INFO
+#define NIIF_INFO 0x00000001
+#endif
+#ifndef NIIF_WARNING
+#define NIIF_WARNING 0x00000002
+#endif
+#ifndef NIIF_ERROR
+#define NIIF_ERROR 0x00000003
+#endif
+#ifndef NIN_BALLOONUSERCLICK
+#define NIN_BALLOONUSERCLICK (WM_USER + 5)
+#endif
 #ifndef IDC_HAND
 #define IDC_HAND MAKEINTRESOURCE(32649)
 #endif
@@ -206,6 +224,16 @@ enum {
     ID_SET_THEME,
     ID_SET_INLINE_IMG,
     ID_SET_ENC_SESS,
+    ID_SET_N_TURN,
+    ID_SET_N_APPR,
+    ID_SET_N_CTRL,
+    ID_SET_N_BG,
+    ID_SET_N_UNFOCUS,
+    ID_SET_N_SND_TURN,
+    ID_SET_N_SND_STYLE,
+    ID_SET_N_TEST,
+    ID_SET_N_SND_APPR,
+    ID_SET_N_FLASH,
     ID_SET_GLOBAL_PATH,
     ID_SET_WS_PATH,
     ID_SET_SAVE,
@@ -308,9 +336,10 @@ typedef struct ApprovalState {
 } ApprovalState;
 
 typedef struct SettingsState {
+    struct GuiState *gui;
     NtConfig *cfg;
     HWND h_tab;
-    HWND h_page[3];
+    HWND h_page[4];
     int active_tab;
     HWND h_base_url;
     HWND h_api_key;
@@ -330,6 +359,16 @@ typedef struct SettingsState {
     HWND h_theme;
     HWND h_inline_img;
     HWND h_enc_sess;
+    HWND h_n_turn;
+    HWND h_n_appr;
+    HWND h_n_ctrl;
+    HWND h_n_bg;
+    HWND h_n_unfocus;
+    HWND h_n_snd_turn;
+    HWND h_n_snd_style;
+    HWND h_n_test;
+    HWND h_n_snd_appr;
+    HWND h_n_flash;
     HWND h_global_path;
     HWND h_ws_path;
     int ok_pressed;
@@ -448,7 +487,9 @@ typedef struct GuiState {
     size_t link_count;
     size_t link_cap;
     int inline_thumb_count;
+    char last_turn_thumb_path[MAX_PATH * 2];
     const char *pressed_thumb_url;
+    DWORD last_ctrl_notify_tick;
     HWND h_find_dlg;
     HWND h_find_edit;
     HWND h_find_case;
@@ -607,6 +648,7 @@ static void free_transcript_links(GuiState *g) {
     g->link_count = 0;
     g->link_cap = 0;
     g->inline_thumb_count = 0;
+    g->last_turn_thumb_path[0] = '\0';
     g->pressed_thumb_url = NULL;
 }
 
@@ -1054,7 +1096,7 @@ static void riched_emit_inline_spans(GuiState *g, const NtMdParsedLine *pl, int 
     }
 }
 
-static void riched_append_inline_thumb(GuiState *g, const char *raw_target) {
+static void riched_append_inline_thumb_ex(GuiState *g, const char *raw_target, int dedupe_same_turn) {
     if (!g || !g->h_transcript || !g->use_riched || !raw_target || !raw_target[0]) return;
     if (!g->cfg || !g->cfg->show_inline_images) return;
     if (g->inline_thumb_count >= GUI_MAX_INLINE_THUMBS) return;
@@ -1063,6 +1105,10 @@ static void riched_append_inline_thumb(GuiState *g, const char *raw_target) {
     if (!nt_md_is_local_image_target(raw_target, strlen(raw_target), img_norm, sizeof(img_norm))) return;
     char full[MAX_PATH * 2];
     resolve_workspace_path(g, img_norm, full, sizeof(full));
+    if (dedupe_same_turn && g->last_turn_thumb_path[0] &&
+        nt_stricmp(g->last_turn_thumb_path, full) == 0) {
+        return;
+    }
     wchar_t *wfull = nt_utf8_to_utf16(full);
     DWORD attr = INVALID_FILE_ATTRIBUTES;
     if (wfull) {
@@ -1086,9 +1132,14 @@ static void riched_append_inline_thumb(GuiState *g, const char *raw_target) {
         record_transcript_link_ex(g, cp_start, cp_start + 1, raw_target, strlen(raw_target),
                                   0, 1, tw, th);
         g->inline_thumb_count++;
+        snprintf(g->last_turn_thumb_path, sizeof(g->last_turn_thumb_path), "%s", full);
         const GuiThemePalette *p = get_theme_palette(g);
         riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 120);
     }
+}
+
+static void riched_append_inline_thumb(GuiState *g, const char *raw_target) {
+    riched_append_inline_thumb_ex(g, raw_target, 0);
 }
 
 static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int add_newline) {
@@ -1127,7 +1178,7 @@ static void riched_emit_md_line(GuiState *g, const char *line, size_t len, int a
             if (!add_newline) {
                 riched_append_fmt(g, "\r\n", 2, p->def_fg, 0, 0, 0, 0, 0, 0, 120);
             }
-            riched_append_inline_thumb(g, imgs[k]);
+            riched_append_inline_thumb_ex(g, imgs[k], 1);
         }
     }
     nt_md_line_free(&pl);
@@ -1427,6 +1478,7 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
                 for (size_t k = 0; k + 4 <= lb; ++k) {
                     if (memcmp(data + k, "PNG,", 4) == 0 ||
                         memcmp(data + k, "BMP,", 4) == 0 ||
+                        memcmp(data + k, "GIF,", 4) == 0 ||
                         (k + 5 <= lb && memcmp(data + k, "JPEG,", 5) == 0) ||
                         (k + 6 <= lb && memcmp(data + k, "Image,", 6) == 0)) {
                         has_img_tag = 1;
@@ -1623,6 +1675,55 @@ static void remove_tray_icon(GuiState *g) {
     nid.uID = NTCODE_TRAY_ID;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     g->tray_added = 0;
+}
+
+static int is_ntcode_foreground(GuiState *g) {
+    if (!g || !g->hwnd) return 0;
+    if (!IsWindowVisible(g->hwnd) || IsIconic(g->hwnd)) return 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    if (fg == g->hwnd) return 1;
+    HWND ow = GetWindow(fg, GW_OWNER);
+    return (ow == g->hwnd) ? 1 : 0;
+}
+
+static void play_notify_sound(NtNotifySound style) {
+    switch (style) {
+        case NT_SOUND_DEFAULT:     MessageBeep(MB_OK);              break;
+        case NT_SOUND_ASTERISK:    MessageBeep(MB_ICONASTERISK);    break;
+        case NT_SOUND_EXCLAMATION: MessageBeep(MB_ICONEXCLAMATION); break;
+        default: break;
+    }
+}
+
+static void flash_if_unfocused(GuiState *g) {
+    if (!g || !g->hwnd || !g->cfg || !g->cfg->notify_flash_taskbar) return;
+    if (is_ntcode_foreground(g)) return;
+    FLASHWINFO fi;
+    memset(&fi, 0, sizeof(fi));
+    fi.cbSize = sizeof(fi);
+    fi.hwnd = g->hwnd;
+    fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+    fi.uCount = 3;
+    fi.dwTimeout = 0;
+    FlashWindowEx(&fi);
+}
+
+static void show_tray_balloon(GuiState *g, const char *title, const char *body,
+                              DWORD info_flags, int force_even_if_focused) {
+    if (!g || !g->hwnd || !g->tray_added || !g->cfg) return;
+    if (!force_even_if_focused && g->cfg->notify_only_unfocused && is_ntcode_foreground(g)) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = NOTIFYICONDATAW_V2_SIZE;
+    nid.hWnd = g->hwnd;
+    nid.uID = NTCODE_TRAY_ID;
+    nid.uFlags = NIF_INFO;
+    copy_wstr_trunc(nid.szInfoTitle, 64, (title && title[0]) ? title : "NTcode");
+    copy_wstr_trunc(nid.szInfo, 256, (body && body[0]) ? body : "");
+    nid.uTimeout = 6000;
+    nid.dwInfoFlags = info_flags;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 static void update_status_bar(GuiState *g) {
@@ -2446,6 +2547,8 @@ static void start_worker(GuiState *g, const char *text, int is_slash) {
     }
 
     InterlockedExchange(&g->cancel_flag, 0);
+    g->last_turn_thumb_path[0] = '\0';
+    g->last_ctrl_notify_tick = 0;
     if (g->cancel_event) ResetEvent(g->cancel_event);
     set_busy_ui(g, 1);
     set_status_text(g, is_slash ? "Running command..." : "Thinking...");
@@ -2533,9 +2636,31 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
     as.reply = NT_REPLY_NO;
     as.done = 0;
 
+    char head[512];
+    snprintf(head, sizeof(head), "Tool: %s\nReason: %s",
+             req->tool_name ? req->tool_name : "?",
+             (req->reason && req->reason[0]) ? req->reason : "requires confirmation");
+
+    wchar_t *wh = nt_utf8_to_utf16(head);
+    int head_h = 34;
+    if (wh) {
+        HDC hdc = GetDC(NULL);
+        if (hdc) {
+            HGDIOBJ old_f = SelectObject(hdc, g->font_bold);
+            RECT mrc = { 0, 0, 464, 0 };
+            DrawTextW(hdc, wh, -1, &mrc, DT_CALCRECT | DT_WORDBREAK);
+            SelectObject(hdc, old_f);
+            ReleaseDC(NULL, hdc);
+            int calc_h = (mrc.bottom - mrc.top) + 4;
+            if (calc_h > head_h) head_h = calc_h;
+            if (head_h > 140) head_h = 140;
+        }
+    }
+    int extra = head_h - 34;
+
     DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD dlg_ex = WS_EX_DLGMODALFRAME;
-    RECT wr = { 0, 0, 492, 264 };
+    RECT wr = { 0, 0, 492, 264 + extra };
     AdjustWindowRectEx(&wr, dlg_style, FALSE, dlg_ex);
     int win_w = wr.right - wr.left;
     int win_h = wr.bottom - wr.top;
@@ -2547,23 +2672,20 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
         dlg_style,
         0, 0, win_w, win_h,
         g->hwnd, NULL, g->hinst, &as);
-    if (!dlg) return NT_REPLY_NO;
+    if (!dlg) {
+        free(wh);
+        return NT_REPLY_NO;
+    }
 
-    char head[320];
-    snprintf(head, sizeof(head), "Tool: %s\nReason: %s",
-             req->tool_name ? req->tool_name : "?",
-             (req->reason && req->reason[0]) ? req->reason : "requires confirmation");
-
-    wchar_t *wh = nt_utf8_to_utf16(head);
     HWND h_head = CreateWindowExW(0, L"STATIC", wh ? wh : L"",
                                   WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                  14, 12, 464, 34, dlg, NULL, g->hinst, NULL);
+                                  14, 12, 464, head_h, dlg, NULL, g->hinst, NULL);
     free(wh);
     SendMessageW(h_head, WM_SETFONT, (WPARAM)g->font_bold, TRUE);
 
     HWND h_lbl = CreateWindowExW(0, L"STATIC", L"Arguments:",
                                  WS_CHILD | WS_VISIBLE,
-                                 14, 52, 120, 16, dlg, NULL, g->hinst, NULL);
+                                 14, 52 + extra, 120, 16, dlg, NULL, g->hinst, NULL);
     SendMessageW(h_lbl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     NtStrBuf args_crlf;
@@ -2575,7 +2697,7 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
 
     HWND h_args = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", wa ? wa : L"{}",
                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                  14, 70, 464, 140, dlg, NULL, g->hinst, NULL);
+                                  14, 70 + extra, 464, 140, dlg, NULL, g->hinst, NULL);
     free(wa);
     SendMessageW(h_args, WM_SETFONT, (WPARAM)g->font_mono, TRUE);
 
@@ -2586,7 +2708,7 @@ static NtApprovalReply show_approval_dialog(GuiState *g, const ApprovalReq *req)
         DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ((i == 0) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON);
         int bw = (i == 1) ? 100 : 88;
         HWND hb = CreateWindowExW(0, L"BUTTON", btexts[i], style,
-                                  bx, 224, bw, 26, dlg, (HMENU)(intptr_t)bids[i], g->hinst, NULL);
+                                  bx, 224 + extra, bw, 26, dlg, (HMENU)(intptr_t)bids[i], g->hinst, NULL);
         SendMessageW(hb, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
         bx += bw + 10;
     }
@@ -2644,9 +2766,9 @@ static LRESULT CALLBACK settings_tabpage_proc(HWND hwnd, UINT msg, WPARAM wp, LP
 static void settings_select_tab(SettingsState *ss, int tab) {
     if (!ss) return;
     if (tab < 0) tab = 0;
-    if (tab > 2) tab = 2;
+    if (tab > 3) tab = 3;
     ss->active_tab = tab;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (ss->h_page[i]) ShowWindow(ss->h_page[i], tab == i ? SW_SHOW : SW_HIDE);
     }
 }
@@ -2761,6 +2883,26 @@ static void settings_apply_to_cfg(SettingsState *ss) {
     if (ss->h_enc_sess) {
         ss->cfg->encrypt_sessions = (SendMessageW(ss->h_enc_sess, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     }
+    if (ss->h_n_turn)
+        ss->cfg->notify_balloon_turn = (SendMessageW(ss->h_n_turn, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_appr)
+        ss->cfg->notify_balloon_approval = (SendMessageW(ss->h_n_appr, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_ctrl)
+        ss->cfg->notify_balloon_control = (SendMessageW(ss->h_n_ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_bg)
+        ss->cfg->notify_balloon_bg = (SendMessageW(ss->h_n_bg, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_unfocus)
+        ss->cfg->notify_only_unfocused = (SendMessageW(ss->h_n_unfocus, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_snd_turn)
+        ss->cfg->notify_sound_turn = (SendMessageW(ss->h_n_snd_turn, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_snd_style) {
+        int ns = (int)SendMessageW(ss->h_n_snd_style, CB_GETCURSEL, 0, 0);
+        if (ns >= 0 && ns <= 3) ss->cfg->notify_sound_style = (NtNotifySound)ns;
+    }
+    if (ss->h_n_snd_appr)
+        ss->cfg->notify_sound_approval = (SendMessageW(ss->h_n_snd_appr, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (ss->h_n_flash)
+        ss->cfg->notify_flash_taskbar = (SendMessageW(ss->h_n_flash, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 }
 
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2788,6 +2930,17 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 int show = (SendMessageW(ss->h_show_key, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 SendMessageW(ss->h_api_key, EM_SETPASSWORDCHAR, (WPARAM)(show ? 0 : L'*'), 0);
                 InvalidateRect(ss->h_api_key, NULL, TRUE);
+                return 0;
+            }
+            if (id == ID_SET_N_TEST) {
+                int ns = ss->h_n_snd_style ? (int)SendMessageW(ss->h_n_snd_style, CB_GETCURSEL, 0, 0) : NT_SOUND_ASTERISK;
+                if (ns < 0 || ns > 3) ns = NT_SOUND_ASTERISK;
+                play_notify_sound((NtNotifySound)ns);
+                if (ss->gui) {
+                    show_tray_balloon(ss->gui, "NTcode Notifications Test",
+                                      "Windows tray balloons and alert sounds are working!",
+                                      NIIF_INFO, 1);
+                }
                 return 0;
             }
             if (id == ID_SET_SAVE) {
@@ -2842,6 +2995,7 @@ static void show_settings_dialog(GuiState *g) {
 
     SettingsState ss;
     memset(&ss, 0, sizeof(ss));
+    ss.gui = g;
     ss.cfg = g->cfg;
 
     DWORD dlg_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
@@ -2874,13 +3028,15 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 1, (LPARAM)&tci);
     tci.pszText = L"Appearance";
     SendMessageW(ss.h_tab, TCM_INSERTITEMW, 2, (LPARAM)&tci);
+    tci.pszText = L"Notifications";
+    SendMessageW(ss.h_tab, TCM_INSERTITEMW, 3, (LPARAM)&tci);
 
     RECT trc = { 10, 10, 462, 332 };
     SendMessageW(ss.h_tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
     int pw = trc.right - trc.left;
     int ph = trc.bottom - trc.top;
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         ss.h_page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, NTCODE_TABPAGE_CLASS, L"",
                                        WS_CHILD | WS_CLIPSIBLINGS,
                                        trc.left, trc.top, pw, ph, dlg, NULL, g->hinst, NULL);
@@ -3138,6 +3294,84 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(ss.h_ws_path, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_ws_path, g->cfg->workspace_config_path[0] ? g->cfg->workspace_config_path : "(none)");
 
+    /* --- Tab 3: Notifications --- */
+    HWND p3 = ss.h_page[3];
+    HWND hg5 = CreateWindowExW(0, L"BUTTON", L"System Tray Balloons (Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 4, pw - 12, 142, p3, NULL, g->hinst, NULL);
+    SendMessageW(hg5, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    ss.h_n_turn = CreateWindowExW(0, L"BUTTON", L"Turn completed",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                  16, 24, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_TURN, g->hinst, NULL);
+    SendMessageW(ss.h_n_turn, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_turn, BM_SETCHECK, g->cfg->notify_balloon_turn ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_n_appr = CreateWindowExW(0, L"BUTTON", L"Tool approval required",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                  16, 46, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_APPR, g->hinst, NULL);
+    SendMessageW(ss.h_n_appr, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_appr, BM_SETCHECK, g->cfg->notify_balloon_approval ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_n_ctrl = CreateWindowExW(0, L"BUTTON", L"Desktop / UI control active (win32_ui, input_send)",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                  16, 68, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_CTRL, g->hinst, NULL);
+    SendMessageW(ss.h_n_ctrl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_ctrl, BM_SETCHECK, g->cfg->notify_balloon_control ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_n_bg = CreateWindowExW(0, L"BUTTON", L"Background task or subagent finished",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                16, 90, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_BG, g->hinst, NULL);
+    SendMessageW(ss.h_n_bg, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_bg, BM_SETCHECK, g->cfg->notify_balloon_bg ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_n_unfocus = CreateWindowExW(0, L"BUTTON", L"Only show balloons when NTcode is unfocused / minimized",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                     16, 116, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_UNFOCUS, g->hinst, NULL);
+    SendMessageW(ss.h_n_unfocus, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_unfocus, BM_SETCHECK, g->cfg->notify_only_unfocused ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    HWND hg6 = CreateWindowExW(0, L"BUTTON", L"Sounds && Taskbar Alerts (Global)",
+                               WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                               6, 154, pw - 12, 126, p3, NULL, g->hinst, NULL);
+    SendMessageW(hg6, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    ss.h_n_snd_turn = CreateWindowExW(0, L"BUTTON", L"Play sound when turn completes",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      16, 174, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_SND_TURN, g->hinst, NULL);
+    SendMessageW(ss.h_n_snd_turn, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_snd_turn, BM_SETCHECK, g->cfg->notify_sound_turn ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    hl = CreateWindowExW(0, L"STATIC", L"Turn sound:", WS_CHILD | WS_VISIBLE,
+                         16, 201, 78, 18, p3, NULL, g->hinst, NULL);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    ss.h_n_snd_style = CreateWindowExW(0, L"COMBOBOX", L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                       98, 198, 156, 110, p3, (HMENU)(intptr_t)ID_SET_N_SND_STYLE, g->hinst, NULL);
+    SendMessageW(ss.h_n_snd_style, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    const wchar_t *snd_labels[4] = { L"None (Silent)", L"Default Beep", L"Info / Asterisk", L"Exclamation" };
+    for (int i = 0; i < 4; ++i) SendMessageW(ss.h_n_snd_style, CB_ADDSTRING, 0, (LPARAM)snd_labels[i]);
+    int ssel = (int)g->cfg->notify_sound_style;
+    if (ssel < 0 || ssel > 3) ssel = (int)NT_SOUND_ASTERISK;
+    SendMessageW(ss.h_n_snd_style, CB_SETCURSEL, (WPARAM)ssel, 0);
+
+    ss.h_n_test = CreateWindowExW(0, L"BUTTON", L"Test",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                  264, 197, 72, 23, p3, (HMENU)(intptr_t)ID_SET_N_TEST, g->hinst, NULL);
+    SendMessageW(ss.h_n_test, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+
+    ss.h_n_snd_appr = CreateWindowExW(0, L"BUTTON", L"Play sound when approval is needed",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      16, 226, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_SND_APPR, g->hinst, NULL);
+    SendMessageW(ss.h_n_snd_appr, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_snd_appr, BM_SETCHECK, g->cfg->notify_sound_approval ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    ss.h_n_flash = CreateWindowExW(0, L"BUTTON", L"Flash taskbar button when unfocused",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                   16, 248, pw - 36, 20, p3, (HMENU)(intptr_t)ID_SET_N_FLASH, g->hinst, NULL);
+    SendMessageW(ss.h_n_flash, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
+    SendMessageW(ss.h_n_flash, BM_SETCHECK, g->cfg->notify_flash_taskbar ? BST_CHECKED : BST_UNCHECKED, 0);
+
     /* --- Bottom buttons --- */
     HWND hb_save = CreateWindowExW(0, L"BUTTON", L"Save Global Config",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -3181,7 +3415,7 @@ static void show_settings_dialog(GuiState *g) {
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000)) {
             int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
-            int next_tab = (ss.active_tab + dir + 3) % 3;
+            int next_tab = (ss.active_tab + dir + 4) % 4;
             SendMessageW(ss.h_tab, TCM_SETCURSEL, (WPARAM)next_tab, 0);
             settings_select_tab(&ss, next_tab);
             continue;
@@ -6823,6 +7057,17 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_APP_STATUS: {
             char *st = (char *)lp;
             if (st) {
+                if (g->cfg && g->cfg->notify_balloon_control &&
+                    (strncmp(st, "Running win32_ui", 16) == 0 ||
+                     strncmp(st, "Running input_send", 18) == 0)) {
+                    DWORD now = GetTickCount();
+                    if (g->last_ctrl_notify_tick == 0 || (now - g->last_ctrl_notify_tick) >= 15000u) {
+                        g->last_ctrl_notify_tick = now;
+                        show_tray_balloon(g, "NTcode Controlling Desktop",
+                                          "Automating Windows UI / input — click Stop or press Esc in NTcode to cancel.",
+                                          NIIF_INFO, 1);
+                    }
+                }
                 set_status_text(g, st);
                 free(st);
             }
@@ -6846,6 +7091,17 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (req) {
                 if (InterlockedCompareExchange(&g->closing, 0, 0) == 0 &&
                     InterlockedCompareExchange(&g->cancel_flag, 0, 0) == 0) {
+                    if (g->cfg && g->cfg->notify_balloon_approval) {
+                        char bmsg[256];
+                        snprintf(bmsg, sizeof(bmsg), "Tool: %s — %s",
+                                 req->tool_name ? req->tool_name : "?",
+                                 (req->reason && req->reason[0]) ? req->reason : "requires confirmation");
+                        show_tray_balloon(g, "NTcode — Approval Needed", bmsg, NIIF_WARNING, 0);
+                    }
+                    if (g->cfg && g->cfg->notify_sound_approval) {
+                        MessageBeep(MB_ICONEXCLAMATION);
+                    }
+                    flash_if_unfocused(g);
                     rep = show_approval_dialog(g, req);
                 }
                 free(req->tool_name);
@@ -6874,6 +7130,14 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 append_transcript_line(g, col, line);
                 refresh_activity_lists(g);
                 update_status_bar(g);
+
+                if (g->cfg && g->cfg->notify_balloon_bg) {
+                    int is_err = (strcmp(ev->state_name, "failed") == 0 || strcmp(ev->state_name, "timed_out") == 0);
+                    show_tray_balloon(g,
+                                      ev->is_subagent ? "NTcode Subagent Finished" : "NTcode Background Task Finished",
+                                      line, is_err ? NIIF_ERROR : NIIF_INFO, 0);
+                }
+                flash_if_unfocused(g);
 
                 if (ev->want_wakeup && InterlockedCompareExchange(&g->closing, 0, 0) == 0) {
                     NtStrBuf wp_buf;
@@ -6938,12 +7202,22 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             }
+            if (InterlockedCompareExchange(&g->cancel_flag, 0, 0) == 0 && g->cfg) {
+                if (g->cfg->notify_balloon_turn) {
+                    show_tray_balloon(g, "NTcode — Turn Complete",
+                                      "Ready for your next prompt.", NIIF_INFO, 0);
+                }
+                if (g->cfg->notify_sound_turn) {
+                    play_notify_sound(g->cfg->notify_sound_style);
+                }
+                flash_if_unfocused(g);
+            }
             SetFocus(g->h_input);
             return 0;
         }
 
         case WM_APP_TRAY:
-            if (lp == WM_LBUTTONDBLCLK || lp == WM_LBUTTONUP) {
+            if (lp == WM_LBUTTONDBLCLK || lp == WM_LBUTTONUP || lp == NIN_BALLOONUSERCLICK) {
                 restore_from_tray(g);
             } else if (lp == WM_RBUTTONUP) {
                 show_tray_menu(g);

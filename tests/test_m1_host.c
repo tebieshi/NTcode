@@ -2054,6 +2054,72 @@ static int test_http_redirect_helpers(void) {
     return 0;
 }
 
+static int test_notifications_config_v110(void) {
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    CHECK(cfg.notify_balloon_turn == 1, "default balloon turn");
+    CHECK(cfg.notify_balloon_approval == 1, "default balloon approval");
+    CHECK(cfg.notify_balloon_control == 1, "default balloon control");
+    CHECK(cfg.notify_balloon_bg == 1, "default balloon bg");
+    CHECK(cfg.notify_only_unfocused == 1, "default only unfocused");
+    CHECK(cfg.notify_sound_turn == 1, "default sound turn");
+    CHECK(cfg.notify_sound_approval == 1, "default sound approval");
+    CHECK(cfg.notify_flash_taskbar == 1, "default flash taskbar");
+    CHECK(cfg.notify_sound_style == NT_SOUND_ASTERISK, "default sound asterisk");
+
+    NtNotifySound parsed = NT_SOUND_NONE;
+    CHECK(nt_config_parse_notify_sound("none", &parsed) == 0 && parsed == NT_SOUND_NONE, "parse none");
+    CHECK(nt_config_parse_notify_sound("default", &parsed) == 0 && parsed == NT_SOUND_DEFAULT, "parse default");
+    CHECK(nt_config_parse_notify_sound("EXCLAMATION", &parsed) == 0 && parsed == NT_SOUND_EXCLAMATION, "parse excl");
+    CHECK(nt_config_parse_notify_sound("bogus", &parsed) != 0, "reject bogus sound");
+    CHECK(strcmp(nt_config_notify_sound_name(NT_SOUND_ASTERISK), "asterisk") == 0, "name asterisk");
+
+    cfg.notify_balloon_turn = 0;
+    cfg.notify_balloon_approval = 1;
+    cfg.notify_balloon_control = 0;
+    cfg.notify_balloon_bg = 0;
+    cfg.notify_only_unfocused = 0;
+    cfg.notify_sound_turn = 1;
+    cfg.notify_sound_approval = 0;
+    cfg.notify_flash_taskbar = 0;
+    cfg.notify_sound_style = NT_SOUND_EXCLAMATION;
+
+    const char *p = "/tmp/ntcode_test_notify_v110.json";
+    char err[128] = {0};
+    CHECK(nt_config_save_file(&cfg, p, err, sizeof(err)) == 0, "save notify cfg");
+
+    NtConfig loaded;
+    nt_config_init(&loaded);
+    CHECK(nt_config_load_file(&loaded, p, err, sizeof(err)) == 0, "load notify cfg");
+    CHECK(loaded.notify_balloon_turn == 0, "rt balloon turn");
+    CHECK(loaded.notify_balloon_approval == 1, "rt balloon approval");
+    CHECK(loaded.notify_balloon_control == 0, "rt balloon control");
+    CHECK(loaded.notify_balloon_bg == 0, "rt balloon bg");
+    CHECK(loaded.notify_only_unfocused == 0, "rt only unfocused");
+    CHECK(loaded.notify_sound_turn == 1, "rt sound turn");
+    CHECK(loaded.notify_sound_approval == 0, "rt sound approval");
+    CHECK(loaded.notify_flash_taskbar == 0, "rt flash taskbar");
+    CHECK(loaded.notify_sound_style == NT_SOUND_EXCLAMATION, "rt sound style");
+
+    /* Workspace config must NOT override global notification preferences. */
+    const char *wp = "/tmp/ntcode_test_notify_ws_v110.json";
+    FILE *f = fopen(wp, "wb");
+    CHECK(f != NULL, "create ws json");
+    fprintf(f, "{\"notify_balloon_turn\":true,\"notify_sound_style\":\"none\",\"model\":\"ws-m\"}");
+    fclose(f);
+    CHECK(nt_config_load_workspace(&loaded, wp, err, sizeof(err)) == 0, "load ws");
+    CHECK(loaded.notify_balloon_turn == 0, "ws ignored balloon turn");
+    CHECK(loaded.notify_sound_style == NT_SOUND_EXCLAMATION, "ws ignored sound style");
+    CHECK(strcmp(loaded.model, "ws-m") == 0, "ws model applied");
+
+    remove(p);
+    remove(wp);
+    nt_config_free(&cfg);
+    nt_config_free(&loaded);
+    printf("[PASS] notifications_config_v110\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2103,8 +2169,9 @@ int main(void) {
     fails += test_builtin_playbooks_v192();
     fails += test_md_gif_image_target();
     fails += test_http_redirect_helpers();
+    fails += test_notifications_config_v110();
     if (fails == 0) {
-        printf("All 47 v1.9.3 host tests PASSED.\n");
+        printf("All 48 v1.10.0 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

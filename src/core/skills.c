@@ -269,10 +269,10 @@ static const NtBuiltinPlaybook BUILTIN_PLAYBOOKS[] = {
         "---\r\n\r\n"
         "# Wayback Machine / Archive.org Retrieval Playbook\r\n\r\n"
         "- Query the CDX JSON API first to locate clean HTTP 200 captures and exact `original` URLs:\r\n"
-        "  `curl -sSL -A \"NTcode/1.9.3\" \"https://web.archive.org/cdx/search/cdx?url=<target>&output=json&filter=statuscode:200&collapse=digest&limit=10\" | jq`\r\n"
+        "  `curl -sSL -A \"NTcode/1.10.0\" \"https://web.archive.org/cdx/search/cdx?url=<target>&output=json&filter=statuscode:200&collapse=digest&limit=10\" | jq`\r\n"
         "- Fetch raw unmodified HTML/CSS/JS using the `id_` flag (strips Wayback `wm-ipp` toolbar and rewritten URLs): `https://web.archive.org/web/<timestamp>id_/<original>`.\r\n"
         "- Fetch raw original images using the `im_` flag: `https://web.archive.org/web/<timestamp>im_/<asset-url>`.\r\n"
-        "- Built-in `curl -sSL -A \"NTcode/1.9.3\" -o <file>` speaks modern TLS 1.3 and follows up to 5 HTTP 3xx redirects automatically (stripping auth/cookies cross-origin).\r\n"
+        "- Built-in `curl -sSL -A \"NTcode/1.10.0\" -o <file>` speaks modern TLS 1.3 and follows up to 5 HTTP 3xx redirects automatically (stripping auth/cookies cross-origin).\r\n"
         "- Be polite to `web.archive.org`: pause 1-2 seconds (`ping -n 2 127.0.0.1 >nul`) between multi-asset downloads to avoid HTTP 429 rate limits.\r\n"
         "- Save reference screenshots and downloaded `.png`/`.jpg`/`.bmp`/`.gif` assets into the workspace and inspect them visually with `fs_read`.\r\n"
     },

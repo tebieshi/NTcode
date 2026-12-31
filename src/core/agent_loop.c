@@ -23,7 +23,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.9.3 (i686-nt5.0)"
+#define AGENT_VERSION "1.10.0 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -1507,7 +1507,7 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
             }
             emit_println(s, NT_COL_DEFAULT, "");
 
-            char reason[160] = {0};
+            char reason[384] = {0};
             NtPolicyDecision dec;
             if (nt_config_is_tool_disabled(s->cfg, names[i])) {
                 dec = NT_DECISION_DENY;
@@ -1523,13 +1523,13 @@ int nt_session_run_turn(NtAgentSession *s, const char *prompt, int interactive) 
                 !nt_policy_is_hard_danger(s->cwd, names[i], args[i])) {
                 emit_status(s, "Judging tool call...");
                 NtPolicyDecision jdec = NT_DECISION_ASK;
-                char jreason[160] = {0};
+                char jreason[384] = {0};
                 nt_judge_evaluate(s->cfg, s->caps, s->cwd, prompt, names[i], args[i], reason,
                                   s->cbs.should_cancel, s->cbs.ctx,
                                   &jdec, jreason, sizeof(jreason));
                 const char *jlbl = (jdec == NT_DECISION_ALLOW) ? "allow" : (jdec == NT_DECISION_DENY ? "deny" : "ask");
                 NtColor jcol = (jdec == NT_DECISION_ALLOW) ? NT_COL_GREEN : (jdec == NT_DECISION_DENY ? NT_COL_RED : NT_COL_CYAN);
-                char jline[220];
+                char jline[440];
                 snprintf(jline, sizeof(jline), "  [judge -> %s] %s", jlbl, jreason[0] ? jreason : "");
                 emit_println(s, jcol, jline);
                 dec = jdec;
