@@ -104,6 +104,16 @@ int nt_memory_sync_workspace(NtStore *store,
                              int max_files,
                              int *indexed_out);
 
+/* Embed existing mem_docs rows missing a vector for the active embedding model.
+ * Returns 0 on success, 1 if embeddings disabled ("none"), -1 on error. */
+int nt_memory_backfill_vectors(NtStore *store,
+                               const NtConfig *cfg,
+                               NtStaticEmbedModel **static_cache,
+                               int max_docs,
+                               int *embedded_out,
+                               char *errbuf,
+                               size_t errlen);
+
 /* Search memory using FTS5 BM25 and optional RRF hybrid vector ranking.
  * scope: NULL/""/"all" | "session" | "notes" | "workspace".
  * Caller frees *hits_out. */

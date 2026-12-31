@@ -2561,7 +2561,7 @@ static int test_static_embed_and_rrf_v112(void) {
     const char *mode = NULL;
     CHECK(nt_memory_search(st, &cfg, &cache, "win2k", "all", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "hybrid search");
     CHECK(mode && strcmp(mode, "hybrid") == 0, "mode reported hybrid");
-    CHECK(cnt >= 1 && strcmp(hits[0].doc_key, "doc:kernel") == 0, "vector recall surfaces kernel for win2k");
+    CHECK(cnt == 1 && strcmp(hits[0].doc_key, "doc:kernel") == 0, "vector recall surfaces kernel and filters orthogonal apple");
     free(hits);
 
     nt_static_embed_free(cache);
@@ -2627,6 +2627,64 @@ static int test_policy_and_config_memory_v112(void) {
     return 0;
 }
 
+static int test_memory_v1121_fixes(void) {
+    char err[256] = {0};
+    const char *mpath = "/tmp/ntcode_test_v1121.nte1";
+    FILE *f = fopen(mpath, "wb");
+    CHECK(f != NULL, "create NTE1 fixture v1121");
+    fwrite("NTE1", 1, 4, f);
+    uint32_t ver = 1, vocab = 2, dims = 4;
+    fwrite(&ver, 4, 1, f);
+    fwrite(&vocab, 4, 1, f);
+    fwrite(&dims, 4, 1, f);
+    const int8_t v_apple[4]  = { 0, 127, 0, 0 };
+    const int8_t v_kernel[4] = { 127, 0, 0, 0 };
+    write_nte1_entry(f, "apple",  1.0f / 127.0f, v_apple);
+    write_nte1_entry(f, "kernel", 1.0f / 127.0f, v_kernel);
+    fclose(f);
+
+    NtStore *st = nt_store_open(":memory:", err, sizeof(err));
+    CHECK(st != NULL, err);
+    NtConfig cfg;
+    nt_config_init(&cfg);
+    snprintf(cfg.embed_mode, sizeof(cfg.embed_mode), "none");
+
+    /* 1-doc FTS5 corpus: df == N so bm25() >= 0; score must remain strictly positive. */
+    CHECK(nt_memory_upsert_doc(st, &cfg, NULL, "doc:one", "note_ws", "Only Doc", NULL, NULL, 0, 0, "ac97 audio kernel", err, sizeof(err)) == 0, "upsert doc one");
+    NtMemoryHit *hits = NULL;
+    size_t cnt = 0;
+    const char *mode = NULL;
+    CHECK(nt_memory_search(st, &cfg, NULL, "ac97", "all", 5, &hits, &cnt, &mode, err, sizeof(err)) == 0, "fts5 search 1-doc");
+    CHECK(cnt == 1 && mode && strcmp(mode, "fts5") == 0, "1-doc hit found");
+    CHECK(hits[0].score > 0.0, "1-doc FTS5 score strictly positive");
+    free(hits);
+
+    /* Add a second doc while embed_mode == "none" -> 0 vectors. */
+    CHECK(nt_memory_upsert_doc(st, &cfg, NULL, "doc:two", "note_ws", "Fruit Doc", NULL, NULL, 0, 0, "apple pie", err, sizeof(err)) == 0, "upsert doc two");
+    NtMemoryStats stats;
+    CHECK(nt_memory_stats(st, &cfg, &stats) == 0 && stats.vector_docs == 0, "zero vectors before backfill");
+
+    /* Missing static file reports error cleanly. */
+    snprintf(cfg.embed_mode, sizeof(cfg.embed_mode), "static");
+    snprintf(cfg.embed_static_path, sizeof(cfg.embed_static_path), "/tmp/does_not_exist_v1121.nte1");
+    int embedded = -1;
+    CHECK(nt_memory_backfill_vectors(st, &cfg, NULL, 50, &embedded, err, sizeof(err)) == -1 && err[0] != '\0', "missing static model fails with error");
+
+    /* Valid static model backfills both docs once, then 0 on repeat. */
+    snprintf(cfg.embed_static_path, sizeof(cfg.embed_static_path), "%s", mpath);
+    NtStaticEmbedModel *cache = NULL;
+    CHECK(nt_memory_backfill_vectors(st, &cfg, &cache, 50, &embedded, err, sizeof(err)) == 0 && embedded == 2, "backfill embeds 2 docs");
+    CHECK(nt_memory_stats(st, &cfg, &stats) == 0 && stats.vector_docs == 2, "stats reports 2 vectors");
+    CHECK(nt_memory_backfill_vectors(st, &cfg, &cache, 50, &embedded, err, sizeof(err)) == 0 && embedded == 0, "repeat backfill embeds 0 docs");
+
+    nt_static_embed_free(cache);
+    nt_config_free(&cfg);
+    nt_store_close(st);
+    remove(mpath);
+    printf("[PASS] memory_v1121_fixes\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2686,8 +2744,9 @@ int main(void) {
     fails += test_memory_workspace_sync_v112();
     fails += test_static_embed_and_rrf_v112();
     fails += test_policy_and_config_memory_v112();
+    fails += test_memory_v1121_fixes();
     if (fails == 0) {
-        printf("All 57 v1.12.0 host tests PASSED.\n");
+        printf("All 58 v1.12.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

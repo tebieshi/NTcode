@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <objbase.h>
 #include <richedit.h>
 #include <shellapi.h>
@@ -247,6 +248,7 @@ enum {
     ID_SET_EMBED_PROV,
     ID_SET_EMBED_MODEL,
     ID_SET_EMBED_STATIC,
+    ID_SET_EMBED_BROWSE,
     ID_SET_GLOBAL_PATH,
     ID_SET_WS_PATH,
     ID_SET_SAVE,
@@ -3145,6 +3147,87 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 }
                 return 0;
             }
+            if (id == ID_SET_EMBED_BROWSE) {
+                HMODULE h_cd = LoadLibraryA("comdlg32.dll");
+                typedef BOOL (WINAPI *GetOpenFileNameWFn)(LPOPENFILENAMEW);
+                GetOpenFileNameWFn pGetOpen = h_cd
+                    ? (GetOpenFileNameWFn)(void *)GetProcAddress(h_cd, "GetOpenFileNameW")
+                    : NULL;
+                if (!pGetOpen) {
+                    if (h_cd) FreeLibrary(h_cd);
+                    MessageBoxW(hwnd, L"Unable to load comdlg32.dll file picker.",
+                                L"NTcode Settings", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                wchar_t wfile[MAX_PATH * 2];
+                memset(wfile, 0, sizeof(wfile));
+                wchar_t winit[MAX_PATH * 2];
+                memset(winit, 0, sizeof(winit));
+                if (ss->h_embed_static) {
+                    char *cur = get_window_utf8(ss->h_embed_static);
+                    if (cur && cur[0]) {
+                        wchar_t *wcur = nt_utf8_to_utf16(cur);
+                        if (wcur) {
+                            wchar_t *sep = wcsrchr(wcur, L'\\');
+                            wchar_t *fsep = wcsrchr(wcur, L'/');
+                            if (fsep && (!sep || fsep > sep)) sep = fsep;
+                            if (sep) {
+                                size_t dlen = (size_t)(sep - wcur);
+                                if (dlen > 0 && dlen < MAX_PATH * 2 - 1) {
+                                    memcpy(winit, wcur, dlen * sizeof(wchar_t));
+                                    winit[dlen] = L'\0';
+                                }
+                            }
+                            free(wcur);
+                        }
+                    }
+                    free(cur);
+                }
+                if (!winit[0]) {
+                    char gdir[MAX_PATH * 2];
+                    if (nt_install_get_global_dir(gdir, sizeof(gdir)) == 0 && gdir[0]) {
+                        char mdir[MAX_PATH * 2 + 16];
+                        snprintf(mdir, sizeof(mdir), "%s\\models", gdir);
+                        wchar_t *wmdir = nt_utf8_to_utf16(mdir);
+                        DWORD attr = wmdir ? GetFileAttributesW(wmdir) : INVALID_FILE_ATTRIBUTES;
+                        if (wmdir && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                            wcsncpy(winit, wmdir, MAX_PATH * 2 - 1);
+                            winit[MAX_PATH * 2 - 1] = L'\0';
+                        } else {
+                            wchar_t *wgdir = nt_utf8_to_utf16(gdir);
+                            if (wgdir) {
+                                wcsncpy(winit, wgdir, MAX_PATH * 2 - 1);
+                                winit[MAX_PATH * 2 - 1] = L'\0';
+                                free(wgdir);
+                            }
+                        }
+                        free(wmdir);
+                    }
+                }
+                OPENFILENAMEW ofn;
+                memset(&ofn, 0, sizeof(ofn));
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"NTcode Embedding Tables (*.nte1;*.bin)\0*.nte1;*.bin\0All Files (*.*)\0*.*\0";
+                ofn.lpstrFile = wfile;
+                ofn.nMaxFile = MAX_PATH * 2;
+                ofn.lpstrInitialDir = winit[0] ? winit : NULL;
+                ofn.lpstrTitle = L"Select Offline Static Embedding Table (.nte1 / .bin)";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+                if (pGetOpen(&ofn) && wfile[0]) {
+                    char *picked = nt_utf16_to_utf8(wfile);
+                    if (picked) {
+                        if (ss->h_embed_static) set_window_utf8(ss->h_embed_static, picked);
+                        if (ss->h_embed_mode) {
+                            int em = (int)SendMessageW(ss->h_embed_mode, CB_GETCURSEL, 0, 0);
+                            if (em == 0) SendMessageW(ss->h_embed_mode, CB_SETCURSEL, 2, 0);
+                        }
+                        free(picked);
+                    }
+                }
+                FreeLibrary(h_cd);
+                return 0;
+            }
             if (id == ID_SET_SAVE) {
                 settings_apply_to_cfg(ss);
                 char gpath[MAX_PATH * 3];
@@ -3644,9 +3727,14 @@ static void show_settings_dialog(GuiState *g) {
     SendMessageW(hl, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     ss.h_embed_static = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                        112, 213, pw - 132, 22, p4, (HMENU)(intptr_t)ID_SET_EMBED_STATIC, g->hinst, NULL);
+                                        112, 213, pw - 208, 22, p4, (HMENU)(intptr_t)ID_SET_EMBED_STATIC, g->hinst, NULL);
     SendMessageW(ss.h_embed_static, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
     set_window_utf8(ss.h_embed_static, g->cfg->embed_static_path);
+
+    HWND hb_embed_browse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                           pw - 90, 212, 70, 24, p4, (HMENU)(intptr_t)ID_SET_EMBED_BROWSE, g->hinst, NULL);
+    SendMessageW(hb_embed_browse, WM_SETFONT, (WPARAM)g->font_ui, TRUE);
 
     hl = CreateWindowExW(0, L"STATIC",
                          L"DPAPI-encrypted sessions stay out of plaintext FTS5. --ephemeral never indexes.",
@@ -5668,8 +5756,10 @@ static void pick_and_switch_workspace(GuiState *g) {
 
     char err[256] = {0};
     if (nt_session_set_cwd(g->session, picked_u, err, sizeof(err)) == 0) {
+        clear_pending_wakeups(g);
+        clear_transcript_ui(g);
         char msg[MAX_PATH * 3 + 64];
-        snprintf(msg, sizeof(msg), "\n--- Workspace: %s (conversation reset) ---",
+        snprintf(msg, sizeof(msg), "--- Workspace: %s (conversation reset) ---",
                  nt_session_cwd(g->session));
         append_transcript_line(g, NT_COL_CYAN, msg);
         sync_mode_ui(g);

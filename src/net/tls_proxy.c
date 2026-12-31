@@ -739,7 +739,7 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
                      "code{background:#F0ECE4;padding:1px 3px;}"
                      "ul{margin:6px 0 0 18px;padding:0;}"
                      "</style></head><body><div class=\"box\">\r\n"
-                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.12.0</h2>\r\n"
+                     "<h2>NTcode TLS 1.3 Proxy Bridge v1.12.1</h2>\r\n"
                      "<table>\r\n"
                      "<tr><td class=\"k\">Listening</td><td><code>http://127.0.0.1:%u/</code> (loopback only)</td></tr>\r\n"
                      "<tr><td class=\"k\">Proxied Requests</td><td>%lu</td></tr>\r\n"
@@ -760,7 +760,7 @@ static void handle_client_socket(NtTlsProxy *p, SOCKET c) {
         }
         char jbuf[512];
         snprintf(jbuf, sizeof(jbuf),
-                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.12.0\","
+                 "{\"ok\":true,\"service\":\"ntcode-tls-proxy\",\"version\":\"1.12.1\","
                  "\"port\":%u,\"requests\":%lu,\"errors\":%lu,\"verify_tls\":%s,"
                  "\"usage\":\"http://127.0.0.1:%u/https://example.com/path\"}",
                  (unsigned)port, rc, ec, vt ? "true" : "false", (unsigned)port);

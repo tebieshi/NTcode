@@ -174,12 +174,33 @@ float nt_vec_dot_i8(const int8_t *a, float scale_a, const int8_t *b, float scale
     return (float)acc * scale_a * scale_b;
 }
 
-static FILE *portable_fopen_rb(const char *path) {
+static FILE *portable_fopen_rb(const char *path, char *resolved_out, size_t resolved_cap) {
+    if (resolved_out && resolved_cap > 0) snprintf(resolved_out, resolved_cap, "%s", path ? path : "");
     if (!path || !path[0]) return NULL;
 #ifdef _WIN32
     wchar_t *wp = nt_utf8_to_utf16(path);
     if (!wp) return NULL;
-    FILE *fp = _wfopen(wp, L"rb");
+    wchar_t *wopen = wp;
+    wchar_t *wexp = NULL;
+    DWORD need = ExpandEnvironmentStringsW(wp, NULL, 0);
+    if (need > 0 && need < 4096u) {
+        wexp = (wchar_t *)malloc((size_t)(need + 1) * sizeof(wchar_t));
+        if (wexp) {
+            DWORD got = ExpandEnvironmentStringsW(wp, wexp, need + 1);
+            if (got > 0 && got <= need + 1) {
+                wopen = wexp;
+                if (resolved_out && resolved_cap > 0) {
+                    char *uexp = nt_utf16_to_utf8(wexp);
+                    if (uexp) {
+                        snprintf(resolved_out, resolved_cap, "%s", uexp);
+                        free(uexp);
+                    }
+                }
+            }
+        }
+    }
+    FILE *fp = _wfopen(wopen, L"rb");
+    free(wexp);
     free(wp);
     return fp;
 #else
@@ -205,9 +226,10 @@ NtStaticEmbedModel *nt_static_embed_load(const char *path, char *errbuf, size_t 
         return NULL;
     }
 
-    FILE *fp = portable_fopen_rb(path);
+    char resolved_path[1024];
+    FILE *fp = portable_fopen_rb(path, resolved_path, sizeof(resolved_path));
     if (!fp) {
-        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot open static model: %s", path);
+        if (errbuf && errlen) snprintf(errbuf, errlen, "cannot open static model: %.200s", resolved_path);
         return NULL;
     }
 
@@ -652,6 +674,28 @@ static int embed_via_api(const NtConfig *cfg, const char *text, NtEmbedVec *out,
     return 0;
 }
 #endif
+
+int nt_embed_expected_sig(const NtConfig *cfg, char *sig_out, size_t sig_cap) {
+    if (sig_out && sig_cap > 0) sig_out[0] = '\0';
+    if (!cfg || !cfg->embed_mode[0] || nt_stricmp(cfg->embed_mode, "none") == 0) {
+        return 1;
+    }
+    if (nt_stricmp(cfg->embed_mode, "static") == 0) {
+        if (!cfg->embed_static_path[0]) return -1;
+        if (sig_out && sig_cap > 0) {
+            snprintf(sig_out, sig_cap, "static:%s", path_basename(cfg->embed_static_path));
+        }
+        return 0;
+    }
+    if (nt_stricmp(cfg->embed_mode, "api") == 0) {
+        const char *model = cfg->embed_model[0] ? cfg->embed_model : "text-embedding-3-small";
+        if (sig_out && sig_cap > 0) {
+            snprintf(sig_out, sig_cap, "api:%s", model);
+        }
+        return 0;
+    }
+    return -1;
+}
 
 int nt_embed_text(const NtConfig *cfg, NtStaticEmbedModel **static_cache,
                   const char *text, NtEmbedVec *out,

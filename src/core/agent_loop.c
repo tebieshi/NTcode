@@ -26,7 +26,7 @@
 #include "tools/os_tools.h"
 #include "tools/proc_tools.h"
 
-#define AGENT_VERSION "1.12.0 (i686-nt5.0)"
+#define AGENT_VERSION "1.12.1 (i686-nt5.0)"
 
 const char *nt_session_version(void) {
     return AGENT_VERSION;
@@ -1973,14 +1973,30 @@ int nt_session_handle_slash(NtAgentSession *s, const char *line) {
                 return 0;
             }
             emit_status(s, "Indexing memory...");
-            int n_notes = 0, n_ws = 0;
+            int n_notes = 0, n_ws = 0, n_vecs = 0;
             nt_memory_sync_notes(s->store, s->cfg, &s->embed_cache, s->cwd, s->global_dir, &n_notes);
             if (s->cfg->memory_index_workspace) {
                 nt_memory_sync_workspace(s->store, s->cfg, &s->embed_cache, s->cwd, 200, &n_ws);
             }
-            char msg[160];
-            snprintf(msg, sizeof(msg), "Memory reindexed: %d note(s), %d workspace file(s) updated.", n_notes, n_ws);
+            char embed_err[256] = {0};
+            int brc = nt_memory_backfill_vectors(s->store, s->cfg, &s->embed_cache, 500,
+                                                 &n_vecs, embed_err, sizeof(embed_err));
+            char msg[320];
+            if (brc == 0) {
+                snprintf(msg, sizeof(msg),
+                         "Memory reindexed: %d note(s), %d workspace file(s), %d vector(s) updated.",
+                         n_notes, n_ws, n_vecs);
+            } else {
+                snprintf(msg, sizeof(msg),
+                         "Memory reindexed: %d note(s), %d workspace file(s) updated.",
+                         n_notes, n_ws);
+            }
             emit_println(s, NT_COL_GREEN, msg);
+            if (brc < 0) {
+                snprintf(msg, sizeof(msg), "Embedding backfill failed: %.240s",
+                         embed_err[0] ? embed_err : "unknown error");
+                emit_println(s, NT_COL_YELLOW, msg);
+            }
             emit_status(s, "Ready");
             return 0;
         }

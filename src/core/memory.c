@@ -1201,7 +1201,190 @@ int nt_memory_sync_workspace(NtStore *store,
     return 0;
 }
 
+/* --- Backfill missing vectors for existing mem_docs --- */
+
+typedef struct BackfillRow {
+    char *doc_key;
+    char *title;
+    char *content;
+} BackfillRow;
+
+static void free_backfill_rows(BackfillRow *rows, size_t count) {
+    if (!rows) return;
+    for (size_t i = 0; i < count; ++i) {
+        free(rows[i].doc_key);
+        free(rows[i].title);
+        free(rows[i].content);
+    }
+    free(rows);
+}
+
+static char *dup_cstr(const char *s) {
+    if (!s) s = "";
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, s, n + 1);
+    return out;
+}
+
+int nt_memory_backfill_vectors(NtStore *store,
+                               const NtConfig *cfg,
+                               NtStaticEmbedModel **static_cache,
+                               int max_docs,
+                               int *embedded_out,
+                               char *errbuf,
+                               size_t errlen) {
+    if (embedded_out) *embedded_out = 0;
+    if (errbuf && errlen > 0) errbuf[0] = '\0';
+
+    sqlite3 *db = nt_store_raw_db(store);
+    if (!db) {
+        set_err(errbuf, errlen, "database unavailable");
+        return -1;
+    }
+
+    char expected_sig[160] = {0};
+    int sig_rc = nt_embed_expected_sig(cfg, expected_sig, sizeof(expected_sig));
+    if (sig_rc == 1) return 1;
+    if (sig_rc != 0) {
+        set_err(errbuf, errlen, "embedding mode enabled but model/path is not configured");
+        return -1;
+    }
+
+    int is_static = (nt_stricmp(cfg->embed_mode, "static") == 0);
+    NtStaticEmbedModel *local_cache = NULL;
+    NtStaticEmbedModel **active_cache = static_cache ? static_cache : &local_cache;
+
+    /* Preload & validate static model before scanning docs so load errors surface immediately. */
+    if (is_static) {
+        NtEmbedVec probe = {0, 0.0f, NULL};
+        char probe_err[256] = {0};
+        if (!*active_cache) {
+            *active_cache = nt_static_embed_load(cfg->embed_static_path, probe_err, sizeof(probe_err));
+            if (!*active_cache) {
+                set_err(errbuf, errlen, probe_err[0] ? probe_err : "failed to load static embedding model");
+                return -1;
+            }
+        } else {
+            /* Trigger cache reload if path changed via nt_embed_text on a tiny probe. */
+            int prc = nt_embed_text(cfg, active_cache, "a", &probe, NULL, 0, probe_err, sizeof(probe_err));
+            nt_embed_vec_free(&probe);
+            if (prc != 0 && !*active_cache) {
+                set_err(errbuf, errlen, probe_err[0] ? probe_err : "failed to load static embedding model");
+                return -1;
+            }
+        }
+    }
+
+    int limit = (max_docs > 0) ? max_docs : 500;
+    const char *sql =
+        "SELECT d.doc_key, d.title, d.content "
+        "FROM mem_docs d "
+        "LEFT JOIN mem_vecs v ON v.doc_key = d.doc_key AND v.model_sig = ? "
+        "WHERE v.doc_key IS NULL "
+        "ORDER BY d.updated_at DESC "
+        "LIMIT ?;";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        set_err(errbuf, errlen, sqlite3_errmsg(db));
+        if (local_cache) nt_static_embed_free(local_cache);
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, expected_sig, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, limit);
+
+    BackfillRow *rows = NULL;
+    size_t row_count = 0, row_cap = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *dk = (const char *)sqlite3_column_text(st, 0);
+        const char *tt = (const char *)sqlite3_column_text(st, 1);
+        const char *ct = (const char *)sqlite3_column_text(st, 2);
+        if (!dk || !dk[0]) continue;
+        if (row_count >= row_cap) {
+            size_t nc = row_cap ? row_cap * 2 : 32;
+            BackfillRow *tmp = (BackfillRow *)realloc(rows, nc * sizeof(BackfillRow));
+            if (!tmp) break;
+            rows = tmp;
+            row_cap = nc;
+        }
+        rows[row_count].doc_key = dup_cstr(dk);
+        rows[row_count].title = dup_cstr(tt ? tt : "");
+        rows[row_count].content = dup_cstr(ct ? ct : "");
+        if (!rows[row_count].doc_key || !rows[row_count].title || !rows[row_count].content) {
+            free(rows[row_count].doc_key);
+            free(rows[row_count].title);
+            free(rows[row_count].content);
+            break;
+        }
+        ++row_count;
+    }
+    sqlite3_finalize(st);
+
+    int embedded = 0;
+    int fatal_rc = 0;
+    const char *ins_vec =
+        "INSERT OR REPLACE INTO mem_vecs (doc_key, model_sig, dims, scale, vec) "
+        "VALUES (?, ?, ?, ?, ?);";
+
+    for (size_t i = 0; i < row_count; ++i) {
+        NtStrBuf embed_input;
+        nt_sb_init(&embed_input);
+        if (rows[i].title[0]) {
+            nt_sb_append_str(&embed_input, rows[i].title);
+            nt_sb_append_char(&embed_input, '\n');
+        }
+        nt_sb_append_str(&embed_input, rows[i].content);
+
+        NtEmbedVec vec = {0, 0.0f, NULL};
+        char sig[160] = {0};
+        char ebuf[256] = {0};
+        int erc = nt_embed_text(cfg, active_cache,
+                                embed_input.data ? embed_input.data : "",
+                                &vec, sig, sizeof(sig), ebuf, sizeof(ebuf));
+        nt_sb_free(&embed_input);
+
+        if (erc == 0 && vec.data && vec.dims > 0 && vec.dims <= (size_t)INT_MAX) {
+            sqlite3_stmt *ist = NULL;
+            if (sqlite3_prepare_v2(db, ins_vec, -1, &ist, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(ist, 1, rows[i].doc_key, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(ist, 2, sig[0] ? sig : expected_sig, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(ist, 3, (int)vec.dims);
+                sqlite3_bind_double(ist, 4, (double)vec.scale);
+                sqlite3_bind_blob(ist, 5, vec.data, (int)vec.dims, SQLITE_TRANSIENT);
+                if (sqlite3_step(ist) == SQLITE_DONE) {
+                    ++embedded;
+                }
+                sqlite3_finalize(ist);
+            }
+        } else if (erc < 0) {
+            if (!is_static) {
+                /* API error: stop immediately rather than hammering a failing endpoint. */
+                set_err(errbuf, errlen, ebuf[0] ? ebuf : "API embedding request failed");
+                nt_embed_vec_free(&vec);
+                fatal_rc = -1;
+                break;
+            }
+            /* Static mode: skip docs with zero matching vocab tokens; fail if model itself failed. */
+            if (strstr(ebuf, "no matching vocabulary") == NULL) {
+                set_err(errbuf, errlen, ebuf[0] ? ebuf : "static embedding failed");
+                nt_embed_vec_free(&vec);
+                fatal_rc = -1;
+                break;
+            }
+        }
+        nt_embed_vec_free(&vec);
+    }
+
+    free_backfill_rows(rows, row_count);
+    if (local_cache) nt_static_embed_free(local_cache);
+    if (embedded_out) *embedded_out = embedded;
+    return fatal_rc;
+}
+
 /* --- Search (FTS5 BM25 + optional RRF hybrid vector ranking) --- */
+
+#define MEM_VEC_MIN_COSINE 0.10f
 
 typedef struct SearchCandidate {
     NtMemoryHit hit;
@@ -1429,6 +1612,7 @@ int nt_memory_search(NtStore *store,
                     int blen = sqlite3_column_bytes(st, 2);
                     if (!dk || !dk[0] || !blob || blen != (int)qvec.dims) continue;
                     float dot = nt_vec_dot_i8(qvec.data, qvec.scale, (const int8_t *)blob, scale, qvec.dims);
+                    if (dot < MEM_VEC_MIN_COSINE) continue;
                     if (vcount >= vcap) {
                         size_t nc = vcap ? vcap * 2 : 64;
                         VecHit *tmp = (VecHit *)realloc(vhits, nc * sizeof(VecHit));
@@ -1475,9 +1659,10 @@ int nt_memory_search(NtStore *store,
             if (cands[i].vec_rank >= 0) s += 1.0 / (60.0 + (double)(cands[i].vec_rank + 1));
             cands[i].hit.score = s;
         } else {
-            double s = -cands[i].bm25_score;
-            if (s < 0.0) s = 0.0;
-            cands[i].hit.score = s;
+            /* SQLite FTS5 bm25() is negative when rare and >= 0 when df >= N/2 on tiny corpora.
+             * Map strictly monotonically into (0, +inf) so valid matches never display score=0.000. */
+            double x = -cands[i].bm25_score;
+            cands[i].hit.score = (x >= 0.0) ? (1.0 + x) : (1.0 / (1.0 - x));
         }
     }
 
