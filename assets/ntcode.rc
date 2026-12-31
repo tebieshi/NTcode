@@ -27,12 +27,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "tebieshi\0"
             VALUE "FileDescription",  "NTcode - Native AI coding & legacy Windows automation harness\0"
-            VALUE "FileVersion",      "1.10.0.0\0"
+            VALUE "FileVersion",      "1.10.1.0\0"
             VALUE "InternalName",     "ntcode\0"
             VALUE "LegalCopyright",   "Copyright (c) 2026 tebieshi\0"
             VALUE "OriginalFilename", "ntcode.exe\0"
             VALUE "ProductName",      "NTcode\0"
-            VALUE "ProductVersion",   "1.10.0\0"
+            VALUE "ProductVersion",   "1.10.1\0"
         END
     END
     BLOCK "VarFileInfo"

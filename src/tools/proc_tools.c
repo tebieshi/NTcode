@@ -7,6 +7,7 @@
 
 #include "yyjson.h"
 
+#include "core/bg_tasks.h"
 #include "core/sec.h"
 #include "core/strbuf.h"
 #include "platform/utf.h"
@@ -151,6 +152,41 @@ wchar_t *nt_proc_build_shim_env(const char *shim_dir) {
     return out;
 }
 
+static volatile LONG g_tmp_cmd_seq = 0;
+
+int nt_proc_write_temp_cmd(const char *command, char *path_out, size_t path_cap) {
+    if (!command || !path_out || path_cap == 0) return -1;
+    path_out[0] = '\0';
+    wchar_t wtmp[MAX_PATH];
+    DWORD tlen = GetTempPathW(MAX_PATH, wtmp);
+    if (tlen == 0 || tlen >= MAX_PATH) return -1;
+    char *tmp_u8 = nt_utf16_to_utf8(wtmp);
+    if (!tmp_u8) return -1;
+    LONG seq = InterlockedIncrement(&g_tmp_cmd_seq);
+    size_t tl = strlen(tmp_u8);
+    int has_sep = (tl > 0 && (tmp_u8[tl - 1] == '\\' || tmp_u8[tl - 1] == '/'));
+    int n = snprintf(path_out, path_cap, "%s%sntcode_cmd_%lu_%ld.cmd",
+                     tmp_u8, has_sep ? "" : "\\",
+                     (unsigned long)GetCurrentProcessId(), (long)seq);
+    free(tmp_u8);
+    if (n <= 0 || (size_t)n >= path_cap) {
+        path_out[0] = '\0';
+        return -1;
+    }
+    NtStrBuf script;
+    nt_sb_init(&script);
+    int ok = (nt_proc_format_batch_script(command, &script) == 0 &&
+              nt_fs_write_raw(path_out, script.data ? script.data : "", script.len) == 0);
+    nt_sb_free(&script);
+    if (!ok) {
+        nt_fs_delete_raw(path_out);
+        path_out[0] = '\0';
+        return -1;
+    }
+    nt_sec_restrict_file_acl(path_out);
+    return 0;
+}
+
 char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     yyjson_doc *doc = yyjson_read(args_json ? args_json : "", args_json ? strlen(args_json) : 0, 0);
     if (!doc) return make_proc_error("invalid arguments JSON");
@@ -199,15 +235,28 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     si.hStdError = write_pipe;
     si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
 
+    char tmp_cmd[MAX_PATH] = {0};
+    int use_tmp = 0;
+    if (nt_proc_needs_temp_script(command)) {
+        if (nt_proc_write_temp_cmd(command, tmp_cmd, sizeof(tmp_cmd)) == 0) {
+            use_tmp = 1;
+        }
+    }
+
     NtStrBuf cmdline;
     nt_sb_init(&cmdline);
     wchar_t wcmd_exe[MAX_PATH];
     if (nt_sec_resolve_system_exe(L"cmd.exe", 0, wcmd_exe, MAX_PATH) == 0) {
         char *cmd_u8 = nt_utf16_to_utf8(wcmd_exe);
-        nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"", cmd_u8 ? cmd_u8 : "cmd.exe", command);
+        if (use_tmp) {
+            nt_sb_appendf(&cmdline, "\"%s\" /D /C call \"%s\"", cmd_u8 ? cmd_u8 : "cmd.exe", tmp_cmd);
+        } else {
+            nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"", cmd_u8 ? cmd_u8 : "cmd.exe", command);
+        }
         free(cmd_u8);
     } else {
-        nt_sb_appendf(&cmdline, "cmd.exe /D /C \"%s\"", command);
+        if (use_tmp) nt_sb_appendf(&cmdline, "cmd.exe /D /C call \"%s\"", tmp_cmd);
+        else nt_sb_appendf(&cmdline, "cmd.exe /D /C \"%s\"", command);
     }
     wchar_t *wcmd = nt_utf8_to_utf16(cmdline.data);
     nt_sb_free(&cmdline);
@@ -226,6 +275,7 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
 
     if (!created) {
         DWORD err = GetLastError();
+        if (tmp_cmd[0]) nt_fs_delete_raw(tmp_cmd);
         CloseHandle(read_pipe);
         yyjson_doc_free(doc);
         char ebuf[128];
@@ -317,6 +367,7 @@ char *nt_tool_proc_exec(const char *args_json, const NtOsCaps *caps) {
     }
     CloseHandle(pi.hProcess);
     CloseHandle(read_pipe);
+    if (tmp_cmd[0]) nt_fs_delete_raw(tmp_cmd);
 
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);

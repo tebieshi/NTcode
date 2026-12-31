@@ -2,6 +2,17 @@
 
 All notable changes to NTcode are documented in this file.
 
+## [1.10.1] - 2026-12-30
+
+### Fixed & Improved
+- **Multi-Line `proc_exec` & Background Tasks (`src/core/bg_tasks.h/.c`, `src/tools/proc_tools.h/.c`):** Commands containing `\n`/`\r` are now written to an owner-only temporary `.cmd` script (`@echo off` + CRLF normalization), executed via `cmd.exe /D /C call "<temp.cmd>"`, and cleaned up automatically on exit — preventing `cmd.exe /C` from silently dropping lines after the first newline.
+- **Upgraded `rg` Applet (`src/applets/applets.c`):** Added piped `stdin` search (`curl ... | rg ...` or `-`) plus `-m`/`--max-count`, `-o`/`--only-matching`, `-n`/`-N`, `-c`/`--count`, `-e`/`--regexp`, `--max-columns`, `--no-filename`, `-H`, `--no-heading`, `--color`, combined short flags, and `--` handling.
+- **Bold (`**...**`) Formatting in GUI Thinking Blocks (`src/platform/win32_gui.c`):** Added line-buffered `NT_COL_DIM` thinking-block rendering so `**bold**` spans render in bold dim monospace live while streaming and after theme switches (without touching non-thinking `NT_COL_DIM` lines such as tool arg previews).
+- **Host Unit Test (`tests/test_m1_host.c`):** Added `multiline_proc_batch_v1101` (`49/49` total).
+
+### Changed
+- Bumped version strings, `User-Agent`, MCP `clientInfo.version`, help banners, and Win32 `VS_VERSION_INFO` to `1.10.1`.
+
 ## [1.10.0] - 2026-12-30
 
 ### Added

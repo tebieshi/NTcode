@@ -7,7 +7,7 @@
 </head>
 <body>
 <div class="banner">
-  <div class="banner-kicker">NTcode 1.10.0 Help</div>
+  <div class="banner-kicker">NTcode 1.10.1 Help</div>
   <h1>CLI Flags, Slash Commands &amp; Applets</h1>
 </div>
 <div class="content">
@@ -49,7 +49,7 @@
   <h2>Built-in CLI Applets (Auto-Shimmed on PATH)</h2>
   <table>
     <tr><th style="width:90px;">Applet</th><th>Key Flags &amp; Notes</th></tr>
-    <tr><td><b><code>rg</code></b></td><td>PCRE2 recursive regex grep: <code>-i</code>, <code>-g &lt;glob&gt;</code>, <code>-n</code>.</td></tr>
+    <tr><td><b><code>rg</code></b></td><td>PCRE2 recursive regex grep + piped <code>stdin</code>: <code>-i</code>, <code>-g &lt;glob&gt;</code>, <code>-m N</code>, <code>-o</code>, <code>-n</code>/<code>-N</code>, <code>-c</code>, <code>-e</code>, <code>--max-columns N</code>.</td></tr>
     <tr class="alt"><td><b><code>curl</code></b></td><td>Modern TLS 1.3 HTTP/1.1 client: <code>-X</code>, <code>-A/--user-agent</code>, <code>-H</code>, <code>-d</code>, <code>-o</code>, <code>-m/--max-time</code>, <code>--connect-timeout</code>, <code>-i</code>, <code>-k</code>, <code>-f</code>, <code>-s</code>, <code>-S</code>, <code>-L/--location</code> (follows up to 5 HTTP 3xx redirects; strips auth/cookies cross-origin).</td></tr>
     <tr><td><b><code>jq</code></b></td><td>JSON pretty-printer and dotted/indexed path extractor.</td></tr>
   </table>

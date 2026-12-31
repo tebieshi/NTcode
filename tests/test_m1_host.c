@@ -2120,6 +2120,24 @@ static int test_notifications_config_v110(void) {
     return 0;
 }
 
+static int test_multiline_proc_batch_v1101(void) {
+    CHECK(nt_proc_needs_temp_script("dir /b") == 0, "single line does not need temp script");
+    CHECK(nt_proc_needs_temp_script("mkdir a\ncurl -sSL http://x") == 1, "LF triggers temp script");
+    CHECK(nt_proc_needs_temp_script("mkdir a\r\necho ok") == 1, "CRLF triggers temp script");
+    CHECK(nt_proc_needs_temp_script(NULL) == 0, "NULL safe");
+
+    NtStrBuf out;
+    nt_sb_init(&out);
+    CHECK(nt_proc_format_batch_script("mkdir a\necho ok", &out) == 0, "format LF script");
+    CHECK(out.data && strcmp(out.data, "@echo off\r\nmkdir a\r\necho ok\r\n") == 0, "LF normalized to CRLF with @echo off");
+    CHECK(nt_proc_format_batch_script("echo one\r\necho two\r\n", &out) == 0, "format CRLF script");
+    CHECK(out.data && strcmp(out.data, "@echo off\r\necho one\r\necho two\r\n") == 0, "existing CRLF preserved");
+    nt_sb_free(&out);
+
+    printf("[PASS] multiline_proc_batch_v1101\n");
+    return 0;
+}
+
 int main(void) {
     int fails = 0;
     fails += test_sha256();
@@ -2170,8 +2188,9 @@ int main(void) {
     fails += test_md_gif_image_target();
     fails += test_http_redirect_helpers();
     fails += test_notifications_config_v110();
+    fails += test_multiline_proc_batch_v1101();
     if (fails == 0) {
-        printf("All 48 v1.10.0 host tests PASSED.\n");
+        printf("All 49 v1.10.1 host tests PASSED.\n");
         return 0;
     }
     fprintf(stderr, "%d test(s) FAILED.\n", fails);

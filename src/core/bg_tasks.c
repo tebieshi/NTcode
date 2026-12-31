@@ -15,6 +15,27 @@
 
 /* Portable ring buffer implementation. */
 
+int nt_proc_needs_temp_script(const char *command) {
+    if (!command) return 0;
+    for (const char *p = command; *p; ++p) {
+        if (*p == '\n' || *p == '\r') return 1;
+    }
+    return 0;
+}
+
+int nt_proc_format_batch_script(const char *command, NtStrBuf *out) {
+    if (!out) return -1;
+    nt_sb_clear(out);
+    if (nt_sb_append_str(out, "@echo off\r\n") != 0) return -1;
+    if (command && command[0]) {
+        if (nt_normalize_line_endings(command, strlen(command), 1, out) != 0) return -1;
+    }
+    if (out->len < 2 || out->data[out->len - 2] != '\r' || out->data[out->len - 1] != '\n') {
+        if (nt_sb_append_str(out, "\r\n") != 0) return -1;
+    }
+    return 0;
+}
+
 int nt_ring_init(NtRingBuf *rb, size_t cap) {
     if (!rb || cap == 0) return -1;
     rb->buf = (char *)malloc(cap);
@@ -140,6 +161,7 @@ typedef struct NtBgTaskSlot {
     HANDLE hReadPipe;
     HANDLE hLogFile;
     HANDLE hThread;
+    char temp_script[MAX_PATH];
     NtBgTaskMgr *mgr;
 } NtBgTaskSlot;
 
@@ -330,6 +352,10 @@ static DWORD WINAPI bg_task_drain_thread(LPVOID param) {
         FlushFileBuffers(s->hLogFile);
         CloseHandle(s->hLogFile);
         s->hLogFile = NULL;
+    }
+    if (s->temp_script[0]) {
+        nt_fs_delete_raw(s->temp_script);
+        s->temp_script[0] = '\0';
     }
 
     NtBgTaskState final_st;
@@ -577,16 +603,30 @@ int nt_bg_task_start(NtBgTaskMgr *mgr, const NtBgTaskStartOpts *opts,
     si.hStdError = write_pipe;
     si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
 
+    char tmp_cmd[MAX_PATH] = {0};
+    int use_tmp = 0;
+    if (nt_proc_needs_temp_script(opts->command)) {
+        if (nt_proc_write_temp_cmd(opts->command, tmp_cmd, sizeof(tmp_cmd)) == 0) {
+            use_tmp = 1;
+        }
+    }
+
     NtStrBuf cmdline;
     nt_sb_init(&cmdline);
     wchar_t wcmd_exe[MAX_PATH];
     if (nt_sec_resolve_system_exe(L"cmd.exe", 0, wcmd_exe, MAX_PATH) == 0) {
         char *cmd_u8 = nt_utf16_to_utf8(wcmd_exe);
-        nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"",
-                      cmd_u8 ? cmd_u8 : "cmd.exe", opts->command);
+        if (use_tmp) {
+            nt_sb_appendf(&cmdline, "\"%s\" /D /C call \"%s\"",
+                          cmd_u8 ? cmd_u8 : "cmd.exe", tmp_cmd);
+        } else {
+            nt_sb_appendf(&cmdline, "\"%s\" /D /C \"%s\"",
+                          cmd_u8 ? cmd_u8 : "cmd.exe", opts->command);
+        }
         free(cmd_u8);
     } else {
-        nt_sb_appendf(&cmdline, "cmd.exe /D /C \"%s\"", opts->command);
+        if (use_tmp) nt_sb_appendf(&cmdline, "cmd.exe /D /C call \"%s\"", tmp_cmd);
+        else nt_sb_appendf(&cmdline, "cmd.exe /D /C \"%s\"", opts->command);
     }
     wchar_t *wcmd = nt_utf8_to_utf16(cmdline.data);
     nt_sb_free(&cmdline);
@@ -604,6 +644,7 @@ int nt_bg_task_start(NtBgTaskMgr *mgr, const NtBgTaskStartOpts *opts,
 
     if (!created) {
         DWORD err = GetLastError();
+        if (tmp_cmd[0]) nt_fs_delete_raw(tmp_cmd);
         CloseHandle(read_pipe);
         if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
         EnterCriticalSection(&mgr->cs);
@@ -645,6 +686,7 @@ int nt_bg_task_start(NtBgTaskMgr *mgr, const NtBgTaskStartOpts *opts,
     s->end_tick = s->start_tick;
     s->hProcess = pi.hProcess;
     s->hJob = hJob;
+    if (tmp_cmd[0]) copy_str(s->temp_script, sizeof(s->temp_script), tmp_cmd);
     s->hReadPipe = read_pipe;
     s->hLogFile = (hLog != INVALID_HANDLE_VALUE) ? hLog : NULL;
 

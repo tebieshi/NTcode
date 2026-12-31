@@ -479,6 +479,10 @@ typedef struct GuiState {
     NtStrBuf md_line_buf;
     int md_line_active;
     long md_line_start;
+    int in_thinking_block;
+    NtStrBuf dim_line_buf;
+    int dim_line_active;
+    long dim_line_start;
     char **md_tbl_rows;
     size_t md_tbl_count;
     size_t md_tbl_cap;
@@ -1354,8 +1358,71 @@ static void riched_process_bright_line(GuiState *g, const char *line, size_t len
     riched_emit_md_line(g, line, len, 1);
 }
 
+static void riched_emit_dim_thinking_line(GuiState *g, const char *line, size_t len, int add_newline) {
+    const GuiThemePalette *p = get_theme_palette(g);
+    size_t i = 0;
+    size_t run_start = 0;
+    while (i < len) {
+        if (i + 3 < len && line[i] == '*' && line[i + 1] == '*') {
+            size_t close = i + 2;
+            int found = 0;
+            while (close + 1 < len) {
+                if (line[close] == '*' && line[close + 1] == '*') {
+                    found = 1;
+                    break;
+                }
+                ++close;
+            }
+            if (found && close > i + 2) {
+                int all_ws = 1;
+                for (size_t k = i + 2; k < close; ++k) {
+                    if (line[k] != ' ' && line[k] != '\t') { all_ws = 0; break; }
+                }
+                if (!all_ws) {
+                    if (i > run_start) {
+                        riched_append_fmt(g, line + run_start, i - run_start,
+                                          p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+                    }
+                    riched_append_fmt(g, line + i + 2, close - (i + 2),
+                                      p->dim_fg, 0, 0, 1, 0, 0, 1, 180);
+                    i = close + 2;
+                    run_start = i;
+                    continue;
+                }
+            }
+        }
+        ++i;
+    }
+    if (len > run_start) {
+        riched_append_fmt(g, line + run_start, len - run_start,
+                          p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+    }
+    if (add_newline) {
+        riched_append_fmt(g, "\r\n", 2, p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+    }
+}
+
+static void flush_dim_pending_line(GuiState *g, int reset_thinking) {
+    if (!g || !g->use_riched) return;
+    if (g->dim_line_active) {
+        CHARRANGE cr = { g->dim_line_start, -1 };
+        SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+        SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)L"");
+        if (g->dim_line_buf.len > 0) {
+            riched_emit_dim_thinking_line(g, g->dim_line_buf.data, g->dim_line_buf.len, 0);
+        }
+        nt_sb_clear(&g->dim_line_buf);
+        g->dim_line_active = 0;
+        g->dim_line_start = 0;
+    }
+    if (reset_thinking) {
+        g->in_thinking_block = 0;
+    }
+}
+
 static void flush_md_pending_line(GuiState *g, int reset_fence) {
     if (!g || !g->use_riched) return;
+    flush_dim_pending_line(g, reset_fence);
     if (g->md_line_active) {
         prune_transcript_links_from(g, g->md_line_start);
         CHARRANGE cr = { g->md_line_start, -1 };
@@ -1395,6 +1462,7 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
     }
 
     if (col == NT_COL_BRIGHT) {
+        flush_dim_pending_line(g, 1);
         size_t pos = 0;
         while (pos < len) {
             const char *nl = (const char *)memchr(data + pos, '\n', len - pos);
@@ -1436,6 +1504,62 @@ static void render_transcript_chunk(GuiState *g, NtColor col, const char *data, 
         return;
     }
 
+    if (col == NT_COL_DIM) {
+        if (g->md_line_active) flush_md_pending_line(g, 0);
+        const GuiThemePalette *p = get_theme_palette(g);
+        size_t pos = 0;
+        while (pos < len) {
+            const char *nl = (const char *)memchr(data + pos, '\n', len - pos);
+            if (!g->in_thinking_block) {
+                size_t seg = nl ? (size_t)(nl - (data + pos)) : (len - pos);
+                size_t clean = seg;
+                while (clean > 0 && data[pos + clean - 1] == '\r') --clean;
+                if (clean == 10 && memcmp(data + pos, "[thinking]", 10) == 0) {
+                    riched_append_fmt(g, data + pos, seg, p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+                    if (nl) {
+                        riched_append_fmt(g, "\r\n", 2, p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+                        pos = (size_t)(nl - data) + 1;
+                    } else {
+                        pos = len;
+                    }
+                    g->in_thinking_block = 1;
+                    continue;
+                }
+                riched_append_fmt(g, data + pos, len - pos, p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+                break;
+            }
+            if (nl) {
+                size_t seg = (size_t)(nl - (data + pos));
+                while (seg > 0 && data[pos + seg - 1] == '\r') --seg;
+                if (g->dim_line_active) {
+                    if (seg > 0) nt_sb_append(&g->dim_line_buf, data + pos, seg);
+                    CHARRANGE cr = { g->dim_line_start, -1 };
+                    SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
+                    SendMessageW(g->h_transcript, EM_REPLACESEL, (WPARAM)FALSE, (LPARAM)L"");
+                    riched_emit_dim_thinking_line(g, g->dim_line_buf.data, g->dim_line_buf.len, 1);
+                    nt_sb_clear(&g->dim_line_buf);
+                    g->dim_line_active = 0;
+                    g->dim_line_start = 0;
+                } else {
+                    riched_emit_dim_thinking_line(g, data + pos, seg, 1);
+                }
+                pos = (size_t)(nl - data) + 1;
+            } else {
+                size_t seg = len - pos;
+                if (!g->dim_line_active) {
+                    CHARRANGE end_cr = { -1, -1 };
+                    SendMessageW(g->h_transcript, EM_EXSETSEL, 0, (LPARAM)&end_cr);
+                    SendMessageW(g->h_transcript, EM_EXGETSEL, 0, (LPARAM)&end_cr);
+                    g->dim_line_start = end_cr.cpMax;
+                    g->dim_line_active = 1;
+                }
+                nt_sb_append(&g->dim_line_buf, data + pos, seg);
+                riched_append_fmt(g, data + pos, seg, p->dim_fg, 0, 0, 0, 0, 0, 1, 180);
+                break;
+            }
+        }
+        return;
+    }
     flush_md_pending_line(g, 1);
     if (col == NT_COL_DEFAULT) {
         const GuiThemePalette *p = get_theme_palette(g);
@@ -1526,6 +1650,10 @@ static void clear_transcript_ui(GuiState *g) {
     nt_sb_clear(&g->md_line_buf);
     g->md_line_active = 0;
     g->md_line_start = 0;
+    nt_sb_clear(&g->dim_line_buf);
+    g->dim_line_active = 0;
+    g->dim_line_start = 0;
+    g->in_thinking_block = 0;
     nt_md_state_init(&g->md_state);
     if (g->h_transcript) SetWindowTextW(g->h_transcript, L"");
 }
@@ -1575,6 +1703,10 @@ static void apply_transcript_theme(GuiState *g) {
     nt_sb_clear(&g->md_line_buf);
     g->md_line_active = 0;
     g->md_line_start = 0;
+    nt_sb_clear(&g->dim_line_buf);
+    g->dim_line_active = 0;
+    g->dim_line_start = 0;
+    g->in_thinking_block = 0;
     nt_md_state_init(&g->md_state);
     for (size_t i = 0; i < g->chunk_count; ++i) {
         render_transcript_chunk(g, g->chunks[i].col, g->chunks[i].text, g->chunks[i].len);
@@ -7280,6 +7412,7 @@ int nt_gui_run(NtConfig *cfg, const NtOsCaps *caps, int keep_console, const char
     strcpy(g.status_text, "Ready");
     nt_sb_init(&g.transcript_log);
     nt_sb_init(&g.md_line_buf);
+    nt_sb_init(&g.dim_line_buf);
     nt_md_state_init(&g.md_state);
 
     /* Load 16x16 custom Win2K pixel-art icons for the Capabilities TreeView. */
@@ -7602,6 +7735,7 @@ cleanup:
     free_transcript_links(&g);
     free_md_table(&g);
     nt_sb_free(&g.md_line_buf);
+    nt_sb_free(&g.dim_line_buf);
     nt_sb_free(&g.transcript_log);
     if (g.font_ui) DeleteObject(g.font_ui);
     if (g.font_bold) DeleteObject(g.font_bold);

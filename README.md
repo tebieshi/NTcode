@@ -124,7 +124,7 @@ Config file discovery order (unless `--config` is passed):
 ### Built-in CLI Applets (also auto-shimmed onto `PATH` in `proc_exec`)
 
 ```bat
-ntcode.exe --applet rg [-i] [-g *.c] <pattern> [path]
+ntcode.exe --applet rg [-i] [-g *.c] [-m N] [-o] [-n|-N] [-c] [--max-columns N] [-e <pat>] [pattern] [path|-]
 ntcode.exe --applet curl [-X METHOD] [-H "K: V"] [-d DATA] [-o FILE] [-f] [-s] [-S] [-L] [-i] [-k] <url>
 ntcode.exe --applet jq [-r] [-e] [query] [file]
 ```

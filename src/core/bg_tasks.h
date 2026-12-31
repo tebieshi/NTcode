@@ -11,7 +11,10 @@
 extern "C" {
 #endif
 
-/* Portable fixed-capacity circular byte buffer (unit-tested on host & Win32). */
+/* Portable ring buffer and multi-line batch helpers (unit-tested on host & Win32). */
+int    nt_proc_needs_temp_script(const char *command);
+int    nt_proc_format_batch_script(const char *command, NtStrBuf *out);
+
 typedef struct NtRingBuf {
     char *buf;
     size_t cap;
